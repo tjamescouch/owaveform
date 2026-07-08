@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>WAVE/FORM — verilog logic analyzer</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:ital,wght@0,400;0,500;0,700;1,400&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body>
+    <header>
+      <div class="wordmark">WAVE<span class="slash">/</span>FORM</div>
+      <div class="tagline">
+        verilog subset &middot; peggy-generated parser &middot; three.js raster
+      </div>
+      <div class="spacer"></div>
+      <div class="ctrl">
+        <label for="cycles">CYCLES</label>
+        <input id="cycles" type="number" min="1" max="4000" value="96" />
+      </div>
+      <button id="run" title="Ctrl+Enter">RUN</button>
+      <button id="fit" class="ghost">FIT</button>
+      <div id="status"></div>
+    </header>
+    <main>
+      <section id="editorPane">
+        <div class="paneHead">
+          SOURCE
+          <span class="k"
+            >— assign / always @(posedge) / if-else / NBA &amp; BA / sized literals / selects /
+            concat</span
+          >
+        </div>
+        <textarea id="src" spellcheck="false" aria-label="Verilog source"></textarea>
+        <div id="parseErr"></div>
+      </section>
+      <div id="dragbar" role="separator" aria-orientation="vertical"></div>
+      <section id="wavePane"></section>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
