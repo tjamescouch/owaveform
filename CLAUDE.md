@@ -1,0 +1,46 @@
+# owaveform — working agreements
+
+## Non-negotiables
+
+1. **The semantics test suite is the constitution.** Never merge with it red. Every
+   language feature lands as: grammar tests + simulator unit tests + at least one
+   differential test against Icarus Verilog (once Phase 2 lands).
+2. **Icarus is the oracle.** When our simulator and `iverilog` disagree on a legal
+   program in our supported subset, Icarus is right until proven otherwise (document
+   exceptions in `SEMANTICS.md`).
+3. **Small PRs, one concern each.** Grammar changes never mixed with renderer changes.
+4. **Keep the single-file build alive.** `pnpm build:single` must always emit a
+   dependency-free `dist/waveform.html` (parser pre-generated, three.js inlined). This
+   is the shareable demo and a regression anchor.
+5. **Performance changes require benchmarks** (`pnpm bench`), recorded in the PR
+   description.
+6. **Document deviations from the LRM** in `SEMANTICS.md` the moment they are made,
+   not later.
+
+## Commands
+
+- `pnpm test` — all vitest suites (grammar, kernel, wave-view, app boot)
+- `pnpm test:sem` — kernel semantics suite only
+- `pnpm typecheck` — `tsc -b` across the workspace
+- `pnpm lint` / `pnpm format` — prettier check / write
+- `pnpm dev` — app dev server
+- `pnpm build` — all packages
+- `pnpm build:single` — standalone `dist/waveform.html`
+- `pnpm diffuzz -n 100` — differential fuzz vs Icarus (Phase 2, not yet built)
+- `pnpm bench` — perf benchmarks (Phase 3, not yet built)
+
+## Layout
+
+- `packages/grammar` — `verilog.pegjs` (source of truth) + peggy build + AST types.
+  The generated parser (`src/generated/parser.js`) is not committed; it is produced by
+  the `prepare` script on `pnpm install`.
+- `packages/kernel` — simulation kernel, no DOM. The interpreted evaluator is the
+  reference; the compiled one (D5, Phase 1) must match it in tests.
+- `packages/wave-view` — three.js viewer as a framework-free embeddable component.
+- `packages/app` — thin web shell over the packages.
+- `DECISIONS.md` — append-only decision log. `SEMANTICS.md` — LRM deviations.
+- `waveform.html` at the repo root is the frozen original prototype; don't edit it.
+
+## Git
+
+- Short commit messages. Never push to a remote without explicit authorization.

@@ -1,0 +1,49 @@
+# Architecture decision log
+
+Append-only. Newest entries at the bottom. Do not relitigate without a new entry.
+
+## D1 — Parser: peggy grammar is the source of truth (2026-07-08)
+
+`packages/grammar/verilog.pegjs` is the canonical definition of the language subset. The
+parser is generated at install/build time (`pnpm generate`); generated output is not
+committed. Rationale: grammar readability is a feature; a runtime peggy dependency is not.
+
+## D2 — Kernel: migrate to an event-driven kernel in Phase 1 (2026-07-08)
+
+The prototype's fixed half-cycle loop (ported as-is in Phase 0) is replaced by a proper
+event-driven kernel (time wheel + delta cycles, active region → NBA region) in Phase 1.
+Rationale: `initial` blocks, `#` delays, multiple clocks, and Icarus-comparable semantics
+all require it; retrofitting later is costlier than doing it second.
+
+## D3 — Value representation: 2-state through v1, width-aware layout now (2026-07-08)
+
+Stay 2-state through v1, but move values to a width-aware representation: `Uint32Array`
+word vectors keyed by signal, supporting widths > 32. Reserve the layout for a second
+"X/Z plane" array so 4-state is an additive change (v2), not a rewrite.
+
+## D4 — Traces: change-lists, not dense samples (2026-07-08)
+
+Per-signal `(time, value)` pair arrays in typed storage. Rationale: memory scales with
+activity, maps 1:1 to VCD, and is the natural geometry input for the renderer.
+(Phase 0 still uses the prototype's dense per-half-cycle arrays; switch with the kernel.)
+
+## D5 — Execution: compile processes to JS closures (2026-07-08)
+
+Compile elaborated processes to JS closures (`new Function`) instead of tree-walking;
+expect ~10–50× sim throughput. Keep the tree-walking evaluator as an `--interpret`
+fallback and as the reference implementation in tests (compiled vs. interpreted must
+agree — free differential testing).
+
+## D6 — Renderer: keep three.js (2026-07-08)
+
+Keep three.js (r150+, modules — currently pinned at r128 pending the Phase 3 upgrade).
+The prototype's approach (batched line geometry + HTML overlay labels) is sound;
+productionize rather than replace.
+
+## D7 — Phase 0 extraction shape (2026-07-08)
+
+Workspace packages consume each other's TypeScript sources directly (`exports` →
+`src/index.ts`); Vite/vitest handle transpilation and `tsc -b` handles typechecking.
+Publishable `dist/` builds are deferred to Phase 4. The wave-view component builds its
+own DOM using the prototype's element ids so the prototype stylesheet applies unchanged;
+ids become classes when the viewer is productionized in Phase 3.
