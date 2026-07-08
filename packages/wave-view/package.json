@@ -1,0 +1,20 @@
+{
+  "name": "@owaveform/wave-view",
+  "version": "0.0.1",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "three": "0.128.0"
+  },
+  "devDependencies": {
+    "@types/three": "0.128.0",
+    "typescript": "^5.6.3",
+    "vitest": "^2.1.9"
+  }
+}
