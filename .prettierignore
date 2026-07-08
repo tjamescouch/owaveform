@@ -1,0 +1,5 @@
+node_modules/
+dist/
+waveform.html
+packages/grammar/src/generated/
+pnpm-lock.yaml

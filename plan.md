@@ -79,12 +79,14 @@ Turn the single file into the monorepo without changing behavior.
 The event-driven kernel and the language features that make real RTL parse.
 
 Kernel (D2):
+
 - Time wheel + delta cycles; NBA region distinct from active region (IEEE 1364 stratified event queue, simplified: active → NBA → next delta).
 - Sensitivity: edge lists and `always @(*)` / `@(a or b)` combinational sensitivity (infer `@(*)` from read set).
 - `initial` blocks with `#n` delays and blocking assigns — this replaces the prototype's hardcoded clk/rst driver. Ship a default testbench template; keep auto-clk/rst as a convenience when no `initial` block drives them.
 - Compiled evaluators (D5) with interpreted reference kept in tests.
 
 Language (grammar + elaboration), in priority order:
+
 1. `parameter` / `localparam` + parameter override on instantiation
 2. `case` / `casez` / `casex` (casex with 2-state semantics documented)
 3. **Module instantiation + hierarchy** (named and positional ports; flatten at elaboration; hierarchical names `top.u0.q` in the trace)
@@ -153,4 +155,4 @@ Section 2 verbatim, plus: `pnpm test` (all), `pnpm test:sem` (semantics only), `
 
 ## Appendix B — Prototype test harness (port, don't discard)
 
-The prototype validated: (1) grammar acceptance cases including NBA-vs-`<=` ambiguity, else-if chains, part-select LHS, `rst_n` async reset, concat/reduction, non-ANSI ports, block comments; (2) semantic invariants — gray-code comb correctness, tick timing at `count[3:0]==15`, state advancing on the edge *after* tick (NBA ordering), BCD digit rollover capping at 9, comb-loop guard firing on `a=~b; b=a`; (3) a headless boot test running the full app scripts against DOM/THREE stubs. All three layers become vitest suites in Phase 0. The DOM-stub e2e trick (universal element factory + minimal THREE classes) is cheap and catches integration breaks — keep it alongside any future Playwright tests, not replaced by them.
+The prototype validated: (1) grammar acceptance cases including NBA-vs-`<=` ambiguity, else-if chains, part-select LHS, `rst_n` async reset, concat/reduction, non-ANSI ports, block comments; (2) semantic invariants — gray-code comb correctness, tick timing at `count[3:0]==15`, state advancing on the edge _after_ tick (NBA ordering), BCD digit rollover capping at 9, comb-loop guard firing on `a=~b; b=a`; (3) a headless boot test running the full app scripts against DOM/THREE stubs. All three layers become vitest suites in Phase 0. The DOM-stub e2e trick (universal element factory + minimal THREE classes) is cheap and catches integration breaks — keep it alongside any future Playwright tests, not replaced by them.

@@ -1,0 +1,25 @@
+{
+  "name": "owaveform-monorepo",
+  "private": true,
+  "version": "0.0.1",
+  "packageManager": "pnpm@9.15.9",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "pnpm -r build",
+    "build:single": "pnpm --filter @owaveform/app build:single",
+    "dev": "pnpm --filter @owaveform/app dev",
+    "test": "vitest run",
+    "test:sem": "vitest run --project kernel",
+    "typecheck": "tsc -b",
+    "lint": "prettier --check .",
+    "format": "prettier --write ."
+  },
+  "devDependencies": {
+    "prettier": "^3.3.3",
+    "typescript": "^5.6.3",
+    "vitest": "^2.1.9",
+    "jsdom": "^25.0.1"
+  }
+}

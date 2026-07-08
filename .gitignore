@@ -1,0 +1,8 @@
+node_modules/
+dist/
+*.log
+*.tsbuildinfo
+dist-single/
+dist-types/
+.DS_Store
+packages/grammar/src/generated/parser.js
