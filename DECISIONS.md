@@ -173,7 +173,10 @@ x-vs-Icarus control-flow diff test. The viewer half of Stage B landed the same
 day: x runs render as red double-rails (one shared red batch per rebuild), bus
 labels and gutter values show per-digit `x`, and an "X propagation" example
 leads the gallery (geom fit bench 15.1ms, still under the 16ms budget). Stage B
-remainder: VCD reader stops folding x, `$display`/`$monitor` x-awareness. Bench cost of dual-plane evaluation: sim
+completed 2026-07-09: the VCD reader preserves x/z in the xmask (with VCD
+left-extension), so imported dumps render red too, and `$display`/`$monitor`
+are x-aware with Icarus-matched formatting (x/X digits) and x-plane
+retriggering. Next: Stage C — diffuzz drops x-avoidance. Bench cost of dual-plane evaluation: sim
 425k cycles/s interpreted / 365k compiled (from 557k/472k, D10) — ~24%, accepted;
 7.5 is the recovery path. Also fixed en route: the app's CYCLES input now bounds
 testbench-mode runs via `maxTime` (it was silently ignored whenever a design had

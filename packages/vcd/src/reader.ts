@@ -5,9 +5,10 @@
  * var-name suffixes, values before the first #time, non-monotonic timestamps,
  * $dumpall/$dumpon/$dumpoff blocks, real-valued vars (skipped).
  *
- * 2-state mapping: x/z bits read as 0; signals that ever carried x/z are
- * listed in sawXZ. Vectors wider than 32 bits keep their low 32 bits and are
- * listed in truncated. (See SEMANTICS.md.)
+ * 4-state mapping (D13): x and z bits land in the change entry's xmask (value
+ * bits are 0 there); signals that ever carried x/z are also listed in sawXZ.
+ * Vectors wider than 32 bits keep their low 32 bits and are listed in
+ * truncated. (See SEMANTICS.md.)
  */
 
 export interface VcdVar {
@@ -30,8 +31,9 @@ export interface VcdDoc {
   version: string | null;
   timescale: VcdTimescale | null;
   vars: VcdVar[];
-  /** change lists keyed by var path (aliases each get a copy by reference) */
-  changes: Map<string, [number, number][]>;
+  /** change lists keyed by var path (aliases each get a copy by reference);
+   *  entries are [time, value, xmask] with xmask omitted when 0 */
+  changes: Map<string, [number, number, number?][]>;
   sawXZ: Set<string>;
   truncated: Set<string>;
   endTime: number;
@@ -48,7 +50,7 @@ export class VcdParser {
   private scopeStack: string[] = [];
   private pendingVector: { kind: 'b' | 'r'; digits: string } | null = null;
   private time = 0;
-  private idChanges = new Map<string, [number, number][]>();
+  private idChanges = new Map<string, [number, number, number?][]>();
   private idInfo = new Map<string, { width: number; paths: string[] }>();
   private idSawXZ = new Set<string>();
 
@@ -181,7 +183,8 @@ export class VcdParser {
       const { kind, digits } = this.pendingVector;
       this.pendingVector = null;
       if (kind === 'r') return; // real values: skipped (id consumed)
-      this.record(tok, this.parseBits(tok, digits));
+      const [v, x] = this.parseBits(tok, digits);
+      this.record(tok, v, x);
       return;
     }
     const c = tok[0];
@@ -209,27 +212,37 @@ export class VcdParser {
       }
       const isXZ = c !== '0' && c !== '1';
       if (isXZ) this.idSawXZ.add(id);
-      this.record(id, c === '1' ? 1 : 0);
+      this.record(id, c === '1' ? 1 : 0, isXZ ? 1 : 0);
       return;
     }
     this.doc.warnings.push(`unrecognized token: ${tok.slice(0, 20)}`);
   }
 
-  private parseBits(id: string, digits: string): number {
+  /** returns [value, xmask]; x and z digits set xmask bits (value bits 0) */
+  private parseBits(id: string, digits: string): [number, number] {
+    // VCD left-extension: short vectors extend with 0, or with the leftmost
+    // digit when it is x/z (so `bZ` on an 8-bit var is all-z)
+    const width = Math.min(32, this.idInfo.get(id)?.width ?? digits.length);
+    const lead = digits[0]?.toLowerCase();
+    if (digits.length < width && (lead === 'x' || lead === 'z'))
+      digits = digits[0].repeat(width - digits.length) + digits;
     let sawXZ = false;
-    let v = 0;
+    let v = 0,
+      x = 0;
     const start = Math.max(0, digits.length - 32);
     for (let i = start; i < digits.length; i++) {
       const ch = digits[i];
+      const unknown = ch !== '0' && ch !== '1';
       v = ((v << 1) | (ch === '1' ? 1 : 0)) >>> 0;
-      if (ch !== '0' && ch !== '1') sawXZ = true;
+      x = ((x << 1) | (unknown ? 1 : 0)) >>> 0;
+      if (unknown) sawXZ = true;
     }
     for (let i = 0; i < start; i++) if (digits[i] !== '0' && digits[i] !== '1') sawXZ = true;
     if (sawXZ) this.idSawXZ.add(id);
-    return v;
+    return [v, x];
   }
 
-  private record(id: string, value: number): void {
+  private record(id: string, value: number, xmask = 0): void {
     let list = this.idChanges.get(id);
     if (!list) {
       list = [];
@@ -238,10 +251,12 @@ export class VcdParser {
     const last = list[list.length - 1];
     if (last && last[0] === this.time) {
       last[1] = value;
+      if (xmask) last[2] = xmask;
+      else if (last.length > 2) (last as number[]).length = 2;
       const prev = list[list.length - 2];
-      if ((prev ? prev[1] : null) === value) list.pop();
-    } else if (!last || last[1] !== value) {
-      list.push([this.time, value]);
+      if (prev && prev[1] === value && (prev[2] ?? 0) === xmask) list.pop();
+    } else if (!last || last[1] !== value || (last[2] ?? 0) !== xmask) {
+      list.push(xmask ? [this.time, value, xmask] : [this.time, value]);
     }
   }
 }

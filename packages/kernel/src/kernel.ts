@@ -7,6 +7,7 @@ import type { Str } from '@owaveform/grammar';
 import {
   formatDisplay,
   type Design,
+  type DisplayArg,
   type KernelApi,
   type Listener,
   type Memory,
@@ -24,6 +25,7 @@ import {
   evalConst,
   evalExpr,
   evalZ,
+  exprWidth,
   makeInterpretedFn,
   maskOf,
   parity,
@@ -59,7 +61,7 @@ export class Kernel {
   private nba: (() => void)[] = [];
   private future = new Map<number, Wakeable[]>();
   private futureTimes: number[] = []; // sorted ascending
-  private monitors: { fmt: string; args: RtExpr[]; lastVals: number[] | null }[] = [];
+  private monitors: { fmt: string; args: RtExpr[]; lastVals: DisplayArg[] | null }[] = [];
   private combLoopWarned = false;
   private unknownTasks = new Set<string>();
   private readonly ctx: EvalCtx;
@@ -437,14 +439,20 @@ export class Kernel {
     }
   }
 
+  /** evaluate a $display/$monitor argument with x plane and static width */
+  private dispArg(e: RtExpr): DisplayArg {
+    const r = this.eval4(e);
+    return { v: r.v, x: r.x, w: exprWidth(e, this.ctx) };
+  }
+
   private formatArgs(args: (RtExpr | Str)[]): string {
     if (args.length === 0) return '';
     const first = args[0];
     if ((first as Str).type === 'str') {
-      const vals = args.slice(1).map((a) => this.eval(a as RtExpr));
+      const vals = args.slice(1).map((a) => this.dispArg(a as RtExpr));
       return formatDisplay((first as Str).value, vals);
     }
-    return args.map((a) => String(this.eval(a as RtExpr))).join(' ');
+    return args.map((a) => formatDisplay('%0d', [this.dispArg(a as RtExpr)])).join(' ');
   }
 
   /** Run one full time step: active/NBA delta loop, then $monitor checks. */
@@ -480,9 +488,10 @@ export class Kernel {
       } else break;
     }
     for (const mon of this.monitors) {
-      const vals = mon.args.map((a) => this.eval(a));
+      const vals = mon.args.map((a) => this.dispArg(a));
       // $time does not trigger $monitor (LRM 1364-2005 §17.1.4); it only
-      // formats. Compare the non-$time argument values against last print.
+      // formats. Compare the non-$time argument values (and x planes) against
+      // the last print — an x→0 transition must retrigger.
       const trig = vals.filter((_, i) => {
         const a = mon.args[i];
         return !(a.type === 'sys' && a.name === 'time');
@@ -490,11 +499,13 @@ export class Kernel {
       const changed =
         mon.lastVals === null ||
         trig.length !== mon.lastVals.length ||
-        trig.some((v, i) => v !== mon.lastVals![i]);
+        trig.some((p, i) => p.v !== mon.lastVals![i].v || p.x !== mon.lastVals![i].x);
       if (changed) {
         mon.lastVals = trig;
         this.output.push(
-          mon.fmt ? formatDisplay(mon.fmt, vals) : vals.map((v) => String(v)).join(' '),
+          mon.fmt
+            ? formatDisplay(mon.fmt, vals)
+            : vals.map((p) => formatDisplay('%0d', [p])).join(' '),
         );
       }
     }

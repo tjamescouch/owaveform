@@ -59,13 +59,14 @@ describe('VCD reader', () => {
     expect(doc.endTime).toBe(20);
   });
 
-  it('builds change lists, mapping x/z to 0 and flagging sawXZ', () => {
+  it('builds change lists, preserving x/z in the xmask and flagging sawXZ', () => {
     const doc = parseVcd(QUIRKY);
-    // bus: x0z1 -> 0b0001=1 at t0, 0b1010 at t5, Z -> 0 at t12
+    // bus: x0z1 left-extends to xxxxx0z1 at t0; defined 0b1010 at t5;
+    // Z left-extends to all-z at t12
     expect(doc.changes.get('top.bus')).toEqual([
-      [0, 1],
+      [0, 1, 0xfa],
       [5, 10],
-      [12, 0],
+      [12, 0, 0xff],
     ]);
     expect(doc.sawXZ.has('top.bus')).toBe(true);
     expect(doc.changes.get('top.clk')).toEqual([

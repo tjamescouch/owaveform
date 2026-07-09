@@ -175,6 +175,30 @@ describe('stuck-x clock diagnosis', () => {
   });
 });
 
+describe('$display/$monitor x-awareness vs Icarus', () => {
+  it.skipIf(!hasIcarus())('formats x like Icarus and retriggers $monitor on x->defined', () => {
+    const src = `
+      module tb;
+        reg a;
+        reg [3:0] v;
+        reg [7:0] w;
+        initial begin
+          $monitor("mon v=%0d", v);
+          $display("d=%0d h=%0h b=%0b", a, v, w);
+          #1 v[1:0] = 2'b01;
+          $display("h=%0h d=%0d b=%0b", v, v, v);
+          #1 v = 4'd0;
+          #1 v = 4'd7;
+          #1 $finish;
+        end
+      endmodule
+    `;
+    const oracle = runIcarus(src);
+    expect(runOurs(src, false)).toEqual(oracle);
+    expect(runOurs(src, true)).toEqual(oracle);
+  });
+});
+
 describe('x-propagation vs Icarus (control-flow visible)', () => {
   it.skipIf(!hasIcarus())('agrees with Icarus where x steers control flow', () => {
     const src = `

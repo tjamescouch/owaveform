@@ -132,22 +132,51 @@ export interface SimResult {
   finished: boolean;
 }
 
-/** Format a $display value (subset: %d %h %x %b %0d %t, \n \t escapes). */
-export function formatDisplay(fmt: string, args: number[]): string {
+/** One $display argument: value, xmask, and static width (for x digits). */
+export interface DisplayArg {
+  v: number;
+  x: number;
+  w: number;
+}
+
+/**
+ * Format a $display value (subset: %d %h %x %b %0d %t, \n \t escapes).
+ * Unknown bits print like Icarus: all-x decimal is `x`, partial is `X`; hex
+ * digits are `x` when the whole nibble is unknown, `X` when part of it is.
+ */
+export function formatDisplay(fmt: string, args: (DisplayArg | number)[]): string {
   let i = 0;
   return fmt
-    .replace(/%(0?)([dhxbt])/gi, (_m, zero, conv) => {
-      const v = args[i++] ?? 0;
+    .replace(/%(0?)([dhxbt])/gi, (_m, _zero, conv) => {
+      const raw = args[i++] ?? 0;
+      const a: DisplayArg = typeof raw === 'number' ? { v: raw, x: 0, w: 32 } : raw;
       switch (conv.toLowerCase()) {
         case 'h':
-        case 'x':
-          return v.toString(16);
-        case 'b':
-          return v.toString(2);
+        case 'x': {
+          if (!a.x) return a.v.toString(16);
+          let s = '';
+          for (let n = Math.ceil(a.w / 4) - 1; n >= 0; n--) {
+            const nib = Math.min(4, a.w - n * 4);
+            const xm = (a.x >>> (n * 4)) & ((1 << nib) - 1);
+            if (!xm) s += ((a.v >>> (n * 4)) & 0xf).toString(16);
+            else s += xm === ((1 << nib) - 1) ? 'x' : 'X';
+          }
+          return s.replace(/^0+(?=.)/, '');
+        }
+        case 'b': {
+          if (!a.x) return a.v.toString(2);
+          let s = '';
+          for (let n = a.w - 1; n >= 0; n--)
+            s += (a.x >>> n) & 1 ? 'x' : String((a.v >>> n) & 1);
+          return s.replace(/^0+(?=.)/, '');
+        }
         case 't':
         case 'd':
-        default:
-          return String(v);
+        default: {
+          if (!a.x) return String(a.v);
+          const full = a.w >= 32 ? 0xffffffff : ((1 << a.w) - 1) >>> 0;
+          return (a.x & full) === full ? 'x' : 'X';
+        }
       }
     })
     .replace(/\\n/g, '\n')

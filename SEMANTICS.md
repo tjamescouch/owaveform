@@ -17,13 +17,15 @@ documented here. The seed differential corpus lives in
   unknown condition does the LRM bitwise branch merge. Traces record
   `[time, value, xmask]` with a seeded t=0 entry per signal; the VCD writer emits
   `x` bits.
-- **Deliberate 2-state islands**, each folding x pessimistically (D13 stages B/C
-  shrink this list): function bodies (an x argument returns all-x without
+- **Deliberate 2-state islands**, each folding x pessimistically (D13 stage C
+  shrinks this list): function bodies (an x argument returns all-x without
   executing the body), memories (uninitialized words read 0; an x-valued write
   stores the value plane), wide (>32-bit) signals (initialize to 0, reads are
-  definite), write-side select indices (evaluated on the value plane),
-  `$display`/`$monitor` formatting and `$monitor` triggering (an x→0 transition
-  with an unchanged value plane doesn't print).
+  definite), write-side select indices (evaluated on the value plane).
+- **`$display`/`$monitor` are x-aware** (Icarus-matched): fully-unknown decimal
+  prints `x`, partially-unknown `X`; hex digits are `x`/`X` per nibble; binary
+  is per-bit. `$monitor` retriggers on x-plane changes (x→0 prints even though
+  the value plane is unchanged).
 - **z folds to x inside expressions.** True z survives only through the D11
   z-lite path (whole-signal continuous assigns and their z-transparent shapes),
   so outside that path `=== 1'bz` and `=== 1'bx` are indistinguishable, a
@@ -126,9 +128,12 @@ settle…`) and moves on instead of hanging.
 
 ## VCD import (Phase 2)
 
-- x/z value bits read as 0; affected signals are flagged (`sawXZ`) and surfaced in
-  the app status line. Vectors wider than 32 bits keep their low 32 bits and are
-  flagged as truncated.
+- x and z value bits land in the change entry's xmask and render red in the
+  viewer (z is not distinguished from x on import); signals that ever carried
+  x/z are additionally flagged (`sawXZ`) in the app status line. Short vector
+  values left-extend per the VCD spec (`bZ` on an 8-bit var is all-z; leading
+  0/1 extends with 0). Vectors wider than 32 bits keep their low 32 bits and
+  are flagged as truncated.
 - Real-valued (`$var real`) signals are skipped.
 - Time is displayed in raw VCD ticks; `$timescale` is parsed and shown but not yet
   used to scale the axis (Phase 3).
