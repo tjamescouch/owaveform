@@ -30,7 +30,15 @@ export interface Signal {
   widthSet: boolean;
   dir: 'input' | 'output' | 'inout' | null;
   kind: 'wire' | 'reg' | null;
+  signed: boolean;
   value: number;
+  /** bits currently at high-impedance (tristate nets only; value bits are 0 there) */
+  zmask: number;
+  /** false until the first driven write — the first write fires edges per the
+   * 4-state x→value rule (x→0 negedge, x→1 posedge) like Icarus does */
+  written: boolean;
+  /** word storage for widths > 32 (select-only access, see SEMANTICS.md) */
+  wide: Uint32Array | null;
   /** wakeups registered by processes and continuous assigns */
   listeners: Listener[];
 }
@@ -81,6 +89,8 @@ export interface ProcDef {
 
 export interface Design {
   name: string;
+  /** alias -> canonical signal name (inout port connections) */
+  aliases: Map<string, string>;
   signals: Map<string, Signal>;
   memories: Map<string, Memory>;
   order: string[];

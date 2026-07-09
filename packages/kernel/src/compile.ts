@@ -5,7 +5,7 @@
  */
 import type { Case, Num } from '@owaveform/grammar';
 import type { CompiledExpr, Design, RtExpr, RtFunction, RtStmt } from './types.js';
-import { evalConst, exprWidth, maskOf } from './eval.js';
+import { evalConst, exprSigned, exprWidth, maskOf } from './eval.js';
 
 interface CompileScope {
   design: Design;
@@ -23,14 +23,23 @@ function exprSrc(e: RtExpr, sc: CompileScope): string {
       return lit(e.value & maskOf(e.width));
     case 'id':
       if (sc.locals && e.name in sc.locals) return `L[${JSON.stringify(e.name)}]`;
+      if (sc.design.signals.get(e.name)?.wide) throw new Error('not compilable: wide signal read');
       return `S[${JSON.stringify(e.name)}].value`;
     case 'sel': {
+      if (!sc.locals?.[e.name] && sc.design.signals.get(e.name)?.wide)
+        throw new Error('not compilable: wide signal select');
       const base = exprSrc({ type: 'id', name: e.name }, sc);
       if (e.sel.type === 'bit') return `(((${base}) >>> (${exprSrc(e.sel.idx, sc)})) & 1)`;
-      const c = new Map<string, number>();
-      const msb = evalConst(e.sel.msb, c),
-        lsb = evalConst(e.sel.lsb, c);
-      return `(((${base}) >>> ${lit(lsb)}) & ${lit(maskOf(msb - lsb + 1))})`;
+      if (e.sel.type === 'part') {
+        const c = new Map<string, number>();
+        const msb = evalConst(e.sel.msb, c),
+          lsb = evalConst(e.sel.lsb, c);
+        return `(((${base}) >>> ${lit(lsb)}) & ${lit(maskOf(msb - lsb + 1))})`;
+      }
+      if (e.sel.type === 'minus') throw new Error('not compilable: unnormalized -: select');
+      const w = evalConst(e.sel.width, new Map());
+      const b = exprSrc(e.sel.base, sc);
+      return `(((${b}) >= 32) ? 0 : (((${base}) >>> (${b})) & ${lit(maskOf(w))}))`;
     }
     case 'memread': {
       const m = `M[${JSON.stringify(e.name)}]`;
@@ -76,17 +85,37 @@ function exprSrc(e: RtExpr, sc: CompileScope): string {
         case '!=':
           return `(${l} !== ${r} ? 1 : 0)`;
         case '<':
-          return `(${l} < ${r} ? 1 : 0)`;
         case '>':
-          return `(${l} > ${r} ? 1 : 0)`;
         case '<=':
-          return `(${l} <= ${r} ? 1 : 0)`;
-        case '>=':
-          return `(${l} >= ${r} ? 1 : 0)`;
+        case '>=': {
+          const jsOp = e.op;
+          if (
+            exprSigned(e.l, { design: sc.design, LW: sc.locals }) &&
+            exprSigned(e.r, { design: sc.design, LW: sc.locals })
+          ) {
+            const wl = widthOf(e.l, sc),
+              wr = widthOf(e.r, sc);
+            const sxl = wl >= 32 ? `(${l} | 0)` : `((${l} << ${32 - wl}) >> ${32 - wl})`;
+            const sxr = wr >= 32 ? `(${r} | 0)` : `((${r} << ${32 - wr}) >> ${32 - wr})`;
+            return `(${sxl} ${jsOp} ${sxr} ? 1 : 0)`;
+          }
+          return `(${l} ${jsOp} ${r} ? 1 : 0)`;
+        }
+        case '===':
+        case '!==':
+          throw new Error('not compilable: case equality needs z masks');
         case '<<':
+        case '<<<':
           return `((${r}) >= 32 ? 0 : ((${l} << ${r}) >>> 0))`;
         case '>>':
           return `((${r}) >= 32 ? 0 : (${l} >>> ${r}))`;
+        case '>>>': {
+          if (!exprSigned(e.l, { design: sc.design, LW: sc.locals }))
+            return `((${r}) >= 32 ? 0 : (${l} >>> ${r}))`;
+          const wl = widthOf(e.l, sc);
+          const sxl = wl >= 32 ? `(${l} | 0)` : `((${l} << ${32 - wl}) >> ${32 - wl})`;
+          return `((${sxl} >> Math.min(31, ${r})) >>> 0)`;
+        }
         case '+':
           return `((${l} + ${r}) >>> 0)`;
         case '-':
@@ -180,11 +209,18 @@ function fnStmtSrc(s: RtStmt, sc: CompileScope, fname: string): string {
         const i = `(${exprSrc(s.lv.sel.idx, sc)})`;
         return `${tgt} = ((${tgt} & ~(1 << ${i})) | (((${v}) & 1) << ${i})) >>> 0;`;
       }
-      const c = new Map<string, number>();
-      const msb = evalConst(s.lv.sel.msb, c),
-        lsb = evalConst(s.lv.sel.lsb, c);
-      const m = lit(maskOf(msb - lsb + 1));
-      return `${tgt} = ((${tgt} & ~(${m} << ${lit(lsb)})) | (((${v}) & ${m}) << ${lit(lsb)})) >>> 0;`;
+      if (s.lv.sel.type === 'part') {
+        const c = new Map<string, number>();
+        const msb = evalConst(s.lv.sel.msb, c),
+          lsb = evalConst(s.lv.sel.lsb, c);
+        const m = lit(maskOf(msb - lsb + 1));
+        return `${tgt} = ((${tgt} & ~(${m} << ${lit(lsb)})) | (((${v}) & ${m}) << ${lit(lsb)})) >>> 0;`;
+      }
+      if (s.lv.sel.type !== 'plus') throw new Error('not compilable: select form');
+      const bw = evalConst(s.lv.sel.width, new Map());
+      const bsrc = `(${exprSrc(s.lv.sel.base, sc)})`;
+      const bm = lit(maskOf(bw));
+      return `${tgt} = ((${tgt} & ~(${bm} << ${bsrc})) | (((${v}) & ${bm}) << ${bsrc})) >>> 0;`;
     }
     case 'syscall':
       return '/* $-task in function: ignored */';

@@ -223,6 +223,86 @@ const CASES: Record<string, string> = {
   `,
 };
 
+CASES['signed alu ops (>>> and signed compares)'] = `
+    module tb;
+      reg signed [15:0] a;
+      reg [15:0] sr, tcp;
+      reg gz, lz;
+      initial begin
+        a = 16'h8001; sr = 0; tcp = 0; gz = 0; lz = 0;
+        #1 sr = a >>> 1; tcp = ~a + 1'b1; gz = a > 0; lz = a < 0;
+        $display("sr=%0h tcp=%0h gz=%0b lz=%0b", sr, tcp, gz, lz);
+        a = 16'd42;
+        #1 sr = a >>> 1; gz = a > 0; lz = a < 0;
+        $display("sr=%0h gz=%0b lz=%0b", sr, gz, lz);
+        $finish;
+      end
+    endmodule
+  `;
+
+CASES['wide register file with indexed part-selects'] = `
+    module tb;
+      reg clk;
+      reg [63:0] register;
+      reg [1:0] a1, a3;
+      reg [15:0] d3;
+      wire [15:0] data1 = register[16*a1 +: 16];
+      always @(posedge clk) register[16*a3 +: 16] <= d3;
+      always #1 clk = ~clk;
+      initial begin
+        clk = 0; register = 64'b0; a1 = 0; a3 = 3; d3 = 16'hBEEF;
+        #2 a3 = 1; d3 = 16'h1234;
+        #2 a1 = 3;
+        #1 $display("d1=%0h", data1);
+        #1 a1 = 1;
+        #1 $display("d1=%0h", data1);
+        $finish;
+      end
+    endmodule
+  `;
+
+CASES['replication, for loops, integers'] = `
+    module tb;
+      reg [7:0] imm;
+      wire [15:0] sx = {{8{imm[7]}}, imm[7:0]};
+      reg [15:0] mem [0:31];
+      reg [15:0] sum;
+      integer i;
+      initial begin
+        imm = 8'h80; sum = 0;
+        for (i = 0; i < 32; i = i + 1) mem[i] = i * 5;
+        for (i = 0; i < 32; i = i + 1) sum = sum + mem[i];
+        #1 $display("sx=%0h sum=%0d", sx, sum);
+        imm = 8'h7f;
+        #1 $display("sx=%0h", sx);
+        $finish;
+      end
+    endmodule
+  `;
+
+CASES['tristate bus handshake with case equality'] = `
+    module tb;
+      reg drv_a, drv_b;
+      reg [15:0] da, db;
+      wire [15:0] bus;
+      assign bus = drv_a ? da : 16'bz;
+      assign bus = drv_b ? db : 16'bz;
+      wire idle = bus === 16'bz;
+      initial begin
+        drv_a = 0; drv_b = 0; da = 16'h9006; db = 16'hCAFE;
+        #1 $display("idle=%0b", idle);
+        #1 drv_a = 1;
+        #1 $display("bus=%0h idle=%0b", bus, idle);
+        #1 drv_a = 0;
+        #1 drv_b = 1;
+        #1 $display("bus=%0h idle=%0b", bus, idle);
+        #1 drv_b = 0;
+        #1 $display("idle=%0b", idle);
+        $finish;
+      end
+    endmodule
+  `;
+
 describe.skipIf(!hasIcarus())('differential: our kernel vs Icarus Verilog', () => {
   for (const [name, src] of Object.entries(CASES)) {
     it(name, () => {

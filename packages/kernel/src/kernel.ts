@@ -19,7 +19,18 @@ import {
   type SignalTable,
   type Wakeable,
 } from './types.js';
-import { caseMatches, evalExpr, makeInterpretedFn, maskOf, parity, type EvalCtx } from './eval.js';
+import {
+  caseMatches,
+  evalConst,
+  evalExpr,
+  evalZ,
+  makeInterpretedFn,
+  maskOf,
+  parity,
+  readWideBits,
+  writeWideBits,
+  type EvalCtx,
+} from './eval.js';
 import { compileExpr, compileFunction } from './compile.js';
 import { collectReads } from './elaborate.js';
 
@@ -68,30 +79,77 @@ export class Kernel {
     if (opts.interpret) {
       this.evalE = (e) => evalExpr(e, this.ctx);
     } else {
-      const cache = new WeakMap<object, ReturnType<typeof compileExpr>>();
+      // compile lazily; expressions the compiler can't handle (wide signals,
+      // case equality) fall back to the interpreted reference permanently
+      const cache = new Map<object, ReturnType<typeof compileExpr> | null>();
       this.evalE = (e) => {
         let c = cache.get(e);
-        if (!c) {
-          c = compileExpr(e, design);
+        if (c === undefined) {
+          try {
+            c = compileExpr(e, design);
+          } catch {
+            c = null;
+          }
           cache.set(e, c);
         }
-        return c(this.S, this.M, this.K);
+        return c ? c(this.S, this.M, this.K) : evalExpr(e, this.ctx);
       };
     }
 
-    // continuous assigns: level-sensitive pseudo-processes
+    // continuous assigns. Whole-signal drivers that use z literals — or that
+    // share a net with other whole-signal drivers — go through tristate
+    // resolution; everything else is a plain level-sensitive pseudo-process.
+    const wholeBySig = new Map<Signal, typeof design.assigns>();
+    const selective: typeof design.assigns = [];
     for (const a of design.assigns) {
-      const proc = new ContAssignProc(this, a.lv, a.expr);
+      const sig = !a.lv.mem && !a.lv.sel ? this.S[a.lv.name] : undefined;
+      if (sig) {
+        let list = wholeBySig.get(sig);
+        if (!list) wholeBySig.set(sig, (list = []));
+        list.push(a);
+      } else selective.push(a);
+    }
+    const listenAssign = (a: (typeof design.assigns)[number], proc: Wakeable) => {
       const reads = collectReads(a.expr, design, new Set());
       if (a.lv.sel) {
-        if (a.lv.sel.type === 'bit') collectReads(a.lv.sel.idx, design, reads);
-        else {
-          collectReads(a.lv.sel.msb, design, reads);
-          collectReads(a.lv.sel.lsb, design, reads);
-        }
+        const sel = a.lv.sel as {
+          type: string;
+          idx?: RtExpr;
+          msb?: RtExpr;
+          lsb?: RtExpr;
+          base?: RtExpr;
+        };
+        if (sel.type === 'bit') collectReads(sel.idx!, design, reads);
+        else if (sel.type === 'part') {
+          collectReads(sel.msb!, design, reads);
+          collectReads(sel.lsb!, design, reads);
+        } else collectReads(sel.base!, design, reads);
       }
       this.listen(reads, { edge: null, wake: proc });
       this.enqueue(proc); // initial evaluation at t=0
+    };
+    for (const [sig, drivers] of wholeBySig) {
+      // every whole-signal assign resolves through the z-aware path so high
+      // impedance propagates through plain copies (e.g. port connections)
+      if (sig.wide) {
+        if (drivers.length > 1 || drivers.some((a) => hasZLiteral(a.expr)))
+          throw new Error(`tristate drivers on wide signal ${sig.name} are not supported`);
+        const a = drivers[0];
+        const proc = new ContAssignProc(this, a.lv, a.expr);
+        listenAssign(a, proc);
+        continue;
+      }
+      const net = new TristateNet(this, sig, drivers.length);
+      drivers.forEach((a, i) => {
+        const proc = new TristateDriverProc(this, net, i, a.expr);
+        listenAssign(a, proc);
+      });
+      // publish the initial all-z state so === z watchers see it before t=0
+      net.resolve();
+    }
+    for (const a of selective) {
+      const proc = new ContAssignProc(this, a.lv, a.expr);
+      listenAssign(a, proc);
     }
 
     // behavioral processes
@@ -137,6 +195,11 @@ export class Kernel {
     return this.evalE(e);
   }
 
+  /** dual (value, zmask) evaluation — tristate drivers are always interpreted */
+  evalWithZ(e: RtExpr): { v: number; z: number } {
+    return evalZ(e, this.ctx);
+  }
+
   enqueue(w: Wakeable): void {
     if (w.queued) return;
     w.queued = true;
@@ -167,16 +230,72 @@ export class Kernel {
   }
 
   writeSignal(sig: Signal, value: number): void {
+    if (sig.wide) {
+      this.writeWide(sig, 0, sig.width, value, true);
+      return;
+    }
     const v = (value & maskOf(sig.width)) >>> 0;
-    if (sig.value === v) return;
+    const first = !sig.written;
+    sig.written = true;
+    if (sig.value === v) {
+      // x -> v on the first write: no value change, but edges fire (LRM)
+      if (first) this.wake(sig, v & 1 ? 0 : 1, v & 1);
+      return;
+    }
     const old = sig.value;
     sig.value = v;
     this.recordChange(sig.name, v);
+    this.wake(sig, first ? (v & 1 ? 0 : 1) : old & 1, v & 1);
+  }
+
+  /** tristate resolution result: value (z bits already 0) + zmask */
+  writeResolved(sig: Signal, value: number, zmask: number): void {
+    const m = maskOf(sig.width);
+    const z = (zmask & m) >>> 0;
+    const v = (value & ~z & m) >>> 0;
+    const driven = z !== m;
+    const first = driven && !sig.written;
+    if (driven) sig.written = true;
+    if (sig.value === v && sig.zmask === z) {
+      if (first) this.wake(sig, v & 1 ? 0 : 1, v & 1);
+      return;
+    }
+    const old = sig.value;
+    const valueChanged = sig.value !== v;
+    sig.value = v;
+    sig.zmask = z;
+    if (valueChanged) this.recordChange(sig.name, v);
+    this.wake(sig, first ? (v & 1 ? 0 : 1) : old & 1, v & 1);
+  }
+
+  /** write bits [lo, lo+w) of a wide signal (whole=true zeroes the rest) */
+  private writeWide(sig: Signal, lo: number, w: number, value: number, whole = false): void {
+    const words = sig.wide!;
+    const oldLsb = words[0] & 1;
+    let changed = false;
+    if (whole) {
+      for (let i = 1; i < words.length; i++) {
+        if (words[i] !== 0) {
+          words[i] = 0;
+          changed = true;
+        }
+      }
+      changed = writeWideBits(words, 0, Math.min(32, sig.width), value) || changed;
+    } else {
+      changed = writeWideBits(words, lo, w, value);
+    }
+    if (!changed) return;
+    sig.value = words[0] >>> 0; // low word mirrors for traces/plain reads
+    this.recordChange(sig.name, words[0] >>> 0);
+    this.wake(sig, oldLsb, words[0] & 1);
+  }
+
+  private wake(sig: Signal, oldLsb: number, newLsb: number): void {
     for (const l of sig.listeners) {
       if (
         l.edge === null ||
-        (l.edge === 'posedge' && (old & 1) === 0 && (v & 1) === 1) ||
-        (l.edge === 'negedge' && (old & 1) === 1 && (v & 1) === 0)
+        (l.edge === 'posedge' && oldLsb === 0 && newLsb === 1) ||
+        (l.edge === 'negedge' && oldLsb === 1 && newLsb === 0)
       )
         this.enqueue(l.wake);
     }
@@ -203,15 +322,31 @@ export class Kernel {
       this.writeSignal(sig, value);
       return;
     }
-    if (lv.sel.type === 'bit') {
-      const i = this.eval(lv.sel.idx);
-      this.writeSignal(sig, ((sig.value & ~(1 << i)) | ((value & 1) << i)) >>> 0);
-    } else {
-      const msb = this.eval(lv.sel.msb),
-        lsb = this.eval(lv.sel.lsb);
-      const m = maskOf(msb - lsb + 1);
-      this.writeSignal(sig, ((sig.value & ~(m << lsb)) | ((value & m) << lsb)) >>> 0);
+    const [lo, w] = this.selRange(lv.sel as never);
+    if (sig.wide) {
+      this.writeWide(sig, lo, w, value);
+      return;
     }
+    const m = maskOf(w);
+    this.writeSignal(sig, ((sig.value & ~(m << lo)) | ((value & m) << lo)) >>> 0);
+  }
+
+  /** resolve a select to [low bit, width] with runtime index evaluation */
+  private selRange(sel: {
+    type: string;
+    idx?: RtExpr;
+    msb?: RtExpr;
+    lsb?: RtExpr;
+    base?: RtExpr;
+    width?: RtExpr;
+  }): [number, number] {
+    if (sel.type === 'bit') return [this.eval(sel.idx!), 1];
+    if (sel.type === 'part') {
+      const msb = this.eval(sel.msb!),
+        lsb = this.eval(sel.lsb!);
+      return [lsb, msb - lsb + 1];
+    }
+    return [this.eval(sel.base!), evalConst(sel.width!, new Map())];
   }
 
   /** NBA: RHS and target indices evaluate now, the write commits in the NBA region. */
@@ -225,19 +360,17 @@ export class Kernel {
     const sig = this.sigOrThrow(lv.name);
     if (!lv.sel) {
       this.nba.push(() => this.writeSignal(sig, value));
-    } else if (lv.sel.type === 'bit') {
-      const i = this.eval(lv.sel.idx);
-      this.nba.push(() =>
-        this.writeSignal(sig, ((sig.value & ~(1 << i)) | ((value & 1) << i)) >>> 0),
-      );
-    } else {
-      const msb = this.eval(lv.sel.msb),
-        lsb = this.eval(lv.sel.lsb);
-      const m = maskOf(msb - lsb + 1);
-      this.nba.push(() =>
-        this.writeSignal(sig, ((sig.value & ~(m << lsb)) | ((value & m) << lsb)) >>> 0),
-      );
+      return;
     }
+    const [lo, w] = this.selRange(lv.sel as never);
+    this.nba.push(() => {
+      if (sig.wide) {
+        this.writeWide(sig, lo, w, value);
+        return;
+      }
+      const m = maskOf(w);
+      this.writeSignal(sig, ((sig.value & ~(m << lo)) | ((value & m) << lo)) >>> 0);
+    });
   }
 
   private recordChange(name: string, value: number): void {
@@ -403,6 +536,16 @@ export class Kernel {
         if (!matched && dflt) yield* this.exec(dflt);
         break;
       }
+      case 'for': {
+        this.writeLValue(s.init.lv as RtLValue, this.eval(s.init.expr) >>> 0);
+        let guard = 0;
+        while (this.eval(s.cond) !== 0) {
+          yield* this.exec(s.body);
+          this.writeLValue(s.step.lv as RtLValue, this.eval(s.step.expr) >>> 0);
+          if (++guard > 1_000_000) throw new Error('for loop exceeded 1M iterations');
+        }
+        break;
+      }
       case 'delay':
         yield s.n;
         if (s.stmt) yield* this.exec(s.stmt);
@@ -514,5 +657,70 @@ class ContAssignProc implements Wakeable {
 
   run(): void {
     this.kernel.writeLValue(this.lv, this.kernel.eval(this.expr) >>> 0);
+  }
+}
+
+/** does this expression contain an x/z literal anywhere? */
+function hasZLiteral(e: RtExpr): boolean {
+  if (!e || typeof e !== 'object') return false;
+  if (e.type === 'num') return !!(e.zmask || e.xmask);
+  for (const k of ['l', 'r', 'e', 'c', 't', 'f', 'idx'] as const) {
+    const sub = (e as unknown as Record<string, RtExpr>)[k];
+    if (sub && hasZLiteral(sub)) return true;
+  }
+  if ('parts' in e && Array.isArray(e.parts)) return e.parts.some(hasZLiteral);
+  if ('args' in e && Array.isArray((e as { args?: RtExpr[] }).args))
+    return (e as { args: RtExpr[] }).args.some(hasZLiteral);
+  if ('sel' in e && e.sel) {
+    const sel = e.sel as unknown as Record<string, RtExpr>;
+    for (const k of ['idx', 'msb', 'lsb', 'base', 'width'])
+      if (sel[k] && hasZLiteral(sel[k])) return true;
+  }
+  return false;
+}
+
+/** resolution state for a net with tristate / multiple whole-signal drivers */
+class TristateNet {
+  slots: { v: number; z: number }[];
+
+  constructor(
+    private kernel: Kernel,
+    private sig: Signal,
+    nDrivers: number,
+  ) {
+    const full = maskOf(sig.width);
+    this.slots = Array.from({ length: nDrivers }, () => ({ v: 0, z: full }));
+  }
+
+  resolve(): void {
+    const full = maskOf(this.sig.width);
+    let value = 0;
+    let z = full;
+    for (const s of this.slots) {
+      const drive = (~s.z & full) >>> 0;
+      value = ((value & ~drive) | (s.v & drive)) >>> 0;
+      z = (z & s.z) >>> 0;
+    }
+    this.kernel.writeResolved(this.sig, value, z);
+  }
+}
+
+class TristateDriverProc implements Wakeable {
+  queued = false;
+
+  constructor(
+    private kernel: Kernel,
+    private net: TristateNet,
+    private index: number,
+    private expr: RtExpr,
+  ) {}
+
+  run(): void {
+    const { v, z } = this.kernel.evalWithZ(this.expr);
+    const slot = this.net.slots[this.index];
+    if (slot.v === v && slot.z === z) return;
+    slot.v = v;
+    slot.z = z;
+    this.net.resolve();
   }
 }

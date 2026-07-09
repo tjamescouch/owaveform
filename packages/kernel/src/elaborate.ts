@@ -48,6 +48,7 @@ export function elaborate(ast: AstDesign, topName?: string): Design {
 
   const out: Design = {
     name: top.name,
+    aliases: new Map(),
     signals: new Map(),
     memories: new Map(),
     order: [],
@@ -67,7 +68,7 @@ function rangeWidth(range: Range | null, params: Map<string, number>): number {
   if (!range) return 1;
   const w = evalConst(range.msb, params) - evalConst(range.lsb, params) + 1;
   if (w < 1) throw new Error('invalid range width: ' + w);
-  if (w > 32) throw new Error('signal widths > 32 are not supported yet (see SEMANTICS.md)');
+  if (w > 1024) throw new Error('signal widths > 1024 are not supported');
   return w;
 }
 
@@ -77,14 +78,17 @@ function declareSignal(
   dir: 'input' | 'output' | 'inout' | null,
   kind: 'wire' | 'reg' | null,
   width: number,
+  signed = false,
 ): void {
   const prev = out.signals.get(flat);
   if (prev) {
     if (dir) prev.dir = dir;
     if (kind) prev.kind = kind;
+    if (signed) prev.signed = true;
     if (width > 1 || !prev.widthSet) {
       prev.width = width;
       prev.widthSet = width > 1 || prev.widthSet;
+      prev.wide = width > 32 ? new Uint32Array(Math.ceil(width / 32)) : null;
     }
     return;
   }
@@ -94,7 +98,11 @@ function declareSignal(
     widthSet: width > 1,
     dir: dir || null,
     kind: kind || null,
+    signed,
     value: 0,
+    zmask: 0,
+    written: false,
+    wide: width > 32 ? new Uint32Array(Math.ceil(width / 32)) : null,
     listeners: [],
   });
   out.order.push(flat);
@@ -144,19 +152,23 @@ function instantiate(
     dir: 'input' | 'output' | 'inout' | null,
     kind: 'wire' | 'reg' | null,
     width: number,
+    signed = false,
   ) => {
     const flat = flatName(path, name);
-    declareSignal(out, flat, dir, kind, width);
+    declareSignal(out, flat, dir, kind, width, signed);
     if (!scope.names.has(name)) scope.names.set(name, { kind: 'sig', flat });
   };
 
   for (const p of mod.ports) {
-    if (p.type === 'ansi') declare(p.name, p.dir, p.kind, rangeWidth(p.range, scope.params));
+    if (p.type === 'ansi')
+      declare(p.name, p.dir, p.kind, rangeWidth(p.range, scope.params), !!p.signed);
     else declare(p.name, null, null, 1);
   }
   for (const item of mod.items) {
     if (item.type !== 'decl') continue;
-    const w = rangeWidth(item.range, scope.params);
+    const isInteger = item.kind === 'integer';
+    const w = isInteger ? 32 : rangeWidth(item.range, scope.params);
+    const kind = isInteger ? 'reg' : (item.kind as 'wire' | 'reg' | null);
     item.names.forEach((n, i) => {
       const dim = item.dims?.[i] ?? null;
       if (dim) {
@@ -176,7 +188,7 @@ function instantiate(
         });
         scope.names.set(n, { kind: 'mem', flat });
       } else {
-        declare(n, item.dir, item.kind, w);
+        declare(n, item.dir, kind, w, !!item.signed || isInteger);
       }
     });
   }
@@ -218,15 +230,7 @@ function instantiate(
             throw new Error('part-select on memory is not supported: ' + e.name);
           return { type: 'memread', name: r.flat, idx: cloneExpr(e.sel.idx, locals) };
         }
-        const sel =
-          e.sel.type === 'bit'
-            ? { type: 'bit' as const, idx: cloneExpr(e.sel.idx, locals) as Expr }
-            : {
-                type: 'part' as const,
-                msb: cloneExpr(e.sel.msb, locals) as Expr,
-                lsb: cloneExpr(e.sel.lsb, locals) as Expr,
-              };
-        return { type: 'sel', name: r.flat, sel };
+        return { type: 'sel', name: r.flat, sel: cloneSel(e.sel, locals) };
       }
       case 'un':
         return { ...e, e: cloneExpr(e.e, locals) as Expr };
@@ -241,6 +245,14 @@ function instantiate(
         };
       case 'concat':
         return { ...e, parts: e.parts.map((p) => cloneExpr(p, locals) as Expr) };
+      case 'repl': {
+        const count = evalConst(cloneExpr(e.count, locals), new Map());
+        if (count < 1 || count > 1024) throw new Error('invalid replication count: ' + count);
+        const inner = e.parts.map((p) => cloneExpr(p, locals) as Expr);
+        const parts: Expr[] = [];
+        for (let i = 0; i < count; i++) parts.push(...inner);
+        return { type: 'concat', parts };
+      }
       case 'call': {
         const ent = scope.names.get(e.name);
         if (!ent || ent.kind !== 'fn') throw new Error('unknown function: ' + e.name);
@@ -250,6 +262,33 @@ function instantiate(
         return e;
     }
     throw new Error('cannot elaborate expression: ' + (e as { type?: string })?.type);
+  }
+
+  function cloneSel(sel: Expr extends never ? never : any, locals?: Set<string>): any {
+    if (sel.type === 'bit') return { type: 'bit', idx: cloneExpr(sel.idx, locals) };
+    if (sel.type === 'part')
+      return {
+        type: 'part',
+        msb: cloneExpr(sel.msb, locals),
+        lsb: cloneExpr(sel.lsb, locals),
+      };
+    // normalize [base +: w] / [base -: w] to plus-form with a constant width
+    const width = {
+      type: 'num',
+      width: 32,
+      value: evalConst(cloneExpr(sel.width, locals), new Map()),
+    };
+    if (sel.type === 'plus') return { type: 'plus', base: cloneExpr(sel.base, locals), width };
+    return {
+      type: 'plus',
+      base: {
+        type: 'bin',
+        op: '-',
+        l: cloneExpr(sel.base, locals),
+        r: { type: 'num', width: 32, value: width.value - 1 },
+      },
+      width,
+    };
   }
 
   function cloneLValue(
@@ -272,16 +311,7 @@ function instantiate(
       };
     }
     if (!l.sel) return { name: r.flat, sel: null };
-    if (l.sel.type === 'bit')
-      return { name: r.flat, sel: { type: 'bit', idx: cloneExpr(l.sel.idx!, locals) as Expr } };
-    return {
-      name: r.flat,
-      sel: {
-        type: 'part',
-        msb: cloneExpr(l.sel.msb!, locals) as Expr,
-        lsb: cloneExpr(l.sel.lsb!, locals) as Expr,
-      },
-    };
+    return { name: r.flat, sel: cloneSel(l.sel, locals) };
   }
 
   function cloneStmt(s: Stmt, locals?: Set<string>): RtStmt {
@@ -303,6 +333,20 @@ function instantiate(
             exprs: it.exprs ? it.exprs.map((e) => cloneExpr(e, locals) as Expr) : null,
             body: cloneStmt(it.body, locals),
           })),
+        };
+      case 'for':
+        return {
+          ...s,
+          init: {
+            lv: cloneLValue(s.init.lv as never, locals) as never,
+            expr: cloneExpr(s.init.expr, locals) as Expr,
+          },
+          cond: cloneExpr(s.cond, locals) as Expr,
+          step: {
+            lv: cloneLValue(s.step.lv as never, locals) as never,
+            expr: cloneExpr(s.step.expr, locals) as Expr,
+          },
+          body: cloneStmt(s.body, locals),
         };
       case 'delay':
         return { ...s, stmt: s.stmt ? cloneStmt(s.stmt, locals) : null };
@@ -416,7 +460,20 @@ function instantiate(
     }
     for (const { port, expr } of pairs) {
       if (!expr) continue; // unconnected: inputs stay 0, outputs float
-      if (port.dir === 'inout') throw new Error('inout ports are not supported');
+      if (port.dir === 'inout') {
+        const cloned = cloneExpr(expr);
+        if (cloned.type !== 'id')
+          throw new Error(`inout port .${port.name} must connect to a plain signal`);
+        // alias both names to one net (bidirectional bus)
+        const parent = out.signals.get(cloned.name)!;
+        const child = out.signals.get(port.flat)!;
+        parent.width = Math.max(parent.width, child.width);
+        parent.wide = parent.width > 32 ? new Uint32Array(Math.ceil(parent.width / 32)) : null;
+        parent.signed = parent.signed || child.signed;
+        out.signals.set(port.flat, parent);
+        out.aliases.set(port.flat, parent.name);
+        continue;
+      }
       const cloned = cloneExpr(expr);
       if (port.dir === 'input') {
         out.assigns.push({ lv: { name: port.flat, sel: null }, expr: cloned });
@@ -466,9 +523,11 @@ export function collectReads(
       case 'sel':
         if (!locals?.has(e.name) && !skip?.has(e.name)) into.add(e.name);
         if (e.sel.type === 'bit') walkExpr(e.sel.idx, locals);
-        else {
+        else if (e.sel.type === 'part') {
           walkExpr(e.sel.msb, locals);
           walkExpr(e.sel.lsb, locals);
+        } else {
+          walkExpr((e.sel as { base: RtExpr }).base, locals);
         }
         return;
       case 'memread':
@@ -522,6 +581,12 @@ export function collectReads(
           walkStmt(it.body, locals);
         });
         return;
+      case 'for':
+        walkExpr(s.init.expr, locals);
+        walkExpr(s.cond, locals);
+        walkExpr(s.step.expr, locals);
+        walkStmt(s.body, locals);
+        return;
       case 'delay':
         walkStmt(s.stmt, locals);
         return;
@@ -536,9 +601,11 @@ export function collectReads(
         const sel = (s.lv as RtLValue).sel;
         if (sel) {
           if (sel.type === 'bit') walkExpr(sel.idx, locals);
-          else {
+          else if (sel.type === 'part') {
             walkExpr(sel.msb, locals);
             walkExpr(sel.lsb, locals);
+          } else {
+            walkExpr((sel as { base: RtExpr }).base, locals);
           }
         }
         return;
@@ -567,6 +634,11 @@ export function collectWrites(s: RtStmt | null, into: Set<string>): Set<string> 
       break;
     case 'case':
       s.items.forEach((it) => collectWrites(it.body, into));
+      break;
+    case 'for':
+      into.add((s.init.lv as RtLValue).name);
+      into.add((s.step.lv as RtLValue).name);
+      collectWrites(s.body, into);
       break;
     case 'delay':
       collectWrites(s.stmt, into);
