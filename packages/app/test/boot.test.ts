@@ -52,6 +52,42 @@ describe('app boot', () => {
     expect(rows).toEqual(['clk', 'q']);
   });
 
+  it('shows $display output from a testbench in the console pane', () => {
+    const src = document.getElementById('src') as HTMLTextAreaElement;
+    src.value = `module tb;
+      reg [7:0] x;
+      initial begin
+        x = 8'd5;
+        $display("x=%0d", x);
+        #3 $finish;
+      end
+    endmodule`;
+    (document.getElementById('run') as HTMLButtonElement).click();
+    const consoleEl = document.getElementById('console')!;
+    expect(consoleEl.className).toBe('show');
+    expect(consoleEl.textContent).toContain('x=5');
+  });
+
+  it('simulates a hierarchical parameterized design from the UI', () => {
+    const src = document.getElementById('src') as HTMLTextAreaElement;
+    src.value = `module stage #(parameter W = 4) (input clk, input [W-1:0] d, output reg [W-1:0] q);
+        always @(posedge clk) q <= d;
+      endmodule
+      module top(input clk, input rst);
+        reg [3:0] x;
+        wire [3:0] y;
+        stage u0 (.clk(clk), .d(x), .q(y));
+        always @(posedge clk or posedge rst)
+          if (rst) x <= 0; else x <= x + 1;
+      endmodule`;
+    (document.getElementById('run') as HTMLButtonElement).click();
+    expect(document.getElementById('status')!.className).toBe('ok');
+    const rows = [...document.querySelectorAll('#gutterScroll .sigRow .nm')].map(
+      (e) => e.textContent,
+    );
+    expect(rows).toContain('u0.q');
+  });
+
   it('reports parse errors with a location instead of crashing', () => {
     const src = document.getElementById('src') as HTMLTextAreaElement;
     src.value = 'module broken(input clk);\n  !!!\nendmodule';

@@ -8,6 +8,7 @@ const waveView = new WaveView(document.getElementById('wavePane')!);
 /* ---------- editor / run ---------- */
 const srcEl = document.getElementById('src') as HTMLTextAreaElement,
   errEl = document.getElementById('parseErr')!,
+  consoleEl = document.getElementById('console')!,
   statusEl = document.getElementById('status')!;
 
 srcEl.value = `// WAVE/FORM demo — counter, gray encoder, tiny FSM, PWM.
@@ -94,6 +95,14 @@ function run(): void {
       isClk: n === sim.clkName,
     }));
     waveView.setData({ trace: sim.trace, steps: sim.steps }, sigs);
+    if (sim.output.length) {
+      consoleEl.textContent = sim.output.join('\n');
+      consoleEl.insertAdjacentHTML('afterbegin', '<span class="consoleHead">CONSOLE</span>');
+      consoleEl.className = 'show';
+    } else {
+      consoleEl.className = '';
+      consoleEl.textContent = '';
+    }
     const w = sim.warnings.length ? ' — ' + sim.warnings[0] : '';
     setStatus(
       `${design.name}: ${names.length} sigs, ${cycles} cyc${w}`,
