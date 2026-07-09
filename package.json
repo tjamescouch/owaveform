@@ -15,7 +15,8 @@
     "diffuzz": "pnpm --filter @owaveform/diffuzz exec tsx src/cli.ts",
     "typecheck": "tsc -b",
     "lint": "prettier --check .",
-    "format": "prettier --write ."
+    "format": "prettier --write .",
+    "bench": "pnpm --filter @owaveform/bench exec tsx src/bench.ts"
   },
   "devDependencies": {
     "prettier": "^3.3.3",

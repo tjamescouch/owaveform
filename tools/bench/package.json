@@ -1,0 +1,15 @@
+{
+  "name": "@owaveform/bench",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@owaveform/grammar": "workspace:*",
+    "@owaveform/kernel": "workspace:*",
+    "@owaveform/wave-view": "workspace:*"
+  },
+  "devDependencies": {
+    "tsx": "^4.19.2",
+    "typescript": "^5.6.3"
+  }
+}
