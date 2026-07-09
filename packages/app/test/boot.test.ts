@@ -88,6 +88,32 @@ describe('app boot', () => {
     expect(rows).toContain('u0.q');
   });
 
+  it('opens a VCD document into the viewer (time axis)', () => {
+    const vcd = `$timescale 1ns $end
+$scope module tb $end
+$var wire 1 ! clk $end
+$var wire 8 " count [7:0] $end
+$upscope $end
+$enddefinitions $end
+#0
+0!
+b0 "
+#5
+1!
+b101 "
+#9
+`;
+    (window as any).__owaveformOpenVcdText('test.vcd', vcd);
+    const status = document.getElementById('status')!;
+    expect(status.textContent).toContain('test.vcd: 2 sigs, 9 ticks @ 1ns');
+    expect(status.className).toBe('ok');
+    const rows = [...document.querySelectorAll('#gutterScroll .sigRow .nm')].map(
+      (e) => e.textContent,
+    );
+    expect(rows).toEqual(['tb.clk', 'tb.count']);
+    expect(document.getElementById('tCursor')!.textContent).toBe('—');
+  });
+
   it('reports parse errors with a location instead of crashing', () => {
     const src = document.getElementById('src') as HTMLTextAreaElement;
     src.value = 'module broken(input clk);\n  !!!\nendmodule';

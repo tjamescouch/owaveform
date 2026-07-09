@@ -12,13 +12,14 @@
   "dependencies": {
     "@owaveform/grammar": "workspace:*",
     "@owaveform/kernel": "workspace:*",
+    "@owaveform/vcd": "workspace:^",
     "@owaveform/wave-view": "workspace:*"
   },
   "devDependencies": {
+    "jsdom": "^25.0.1",
     "typescript": "^5.6.3",
     "vite": "^5.4.11",
     "vite-plugin-singlefile": "^2.0.3",
-    "vitest": "^2.1.9",
-    "jsdom": "^25.0.1"
+    "vitest": "^2.1.9"
   }
 }

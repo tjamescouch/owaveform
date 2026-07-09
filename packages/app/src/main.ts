@@ -2,6 +2,7 @@ import './style.css';
 import { parse } from '@owaveform/grammar';
 import { elaborate, simulate } from '@owaveform/kernel';
 import { WaveView, type WaveSignal } from '@owaveform/wave-view';
+import { VcdParser, type VcdDoc } from '@owaveform/vcd';
 
 const waveView = new WaveView(document.getElementById('wavePane')!);
 
@@ -94,7 +95,7 @@ function run(): void {
       width: design.signals.get(n)!.width,
       isClk: n === sim.clkName,
     }));
-    waveView.setData({ trace: sim.trace, steps: sim.steps }, sigs);
+    waveView.setData({ changes: sim.changes, steps: sim.steps, timeAxis: 'cycles' }, sigs);
     if (sim.output.length) {
       consoleEl.textContent = sim.output.join('\n');
       consoleEl.insertAdjacentHTML('afterbegin', '<span class="consoleHead">CONSOLE</span>');
@@ -117,6 +118,78 @@ function run(): void {
 
 document.getElementById('run')!.addEventListener('click', run);
 document.getElementById('fit')!.addEventListener('click', () => waveView.fit());
+
+/* ---------- open VCD ---------- */
+function displayVcd(name: string, doc: VcdDoc): void {
+  errEl.className = '';
+  errEl.textContent = '';
+  consoleEl.className = '';
+  consoleEl.textContent = '';
+  if (doc.vars.length === 0) {
+    errEl.textContent = `no $var declarations found in ${name}`;
+    errEl.className = 'show';
+    setStatus('VCD ERROR', 'err');
+    return;
+  }
+  const sigs: WaveSignal[] = doc.vars.map((v) => ({
+    name: v.path,
+    width: Math.min(v.width, 32),
+    isClk: /(^|[._])(clk|clock)$/i.test(v.name),
+  }));
+  waveView.setData({ changes: doc.changes, steps: doc.endTime + 1, timeAxis: 'time' }, sigs);
+  const ts = doc.timescale ? ` @ ${doc.timescale.value}${doc.timescale.unit}` : '';
+  const notes: string[] = [];
+  if (doc.sawXZ.size) notes.push(`${doc.sawXZ.size} sigs had x/z (read as 0)`);
+  if (doc.truncated.size) notes.push(`${doc.truncated.size} sigs wider than 32 bits (truncated)`);
+  if (doc.warnings.length) notes.push(doc.warnings[0]);
+  setStatus(
+    `${name}: ${sigs.length} sigs, ${doc.endTime} ticks${ts}${notes.length ? ' — ' + notes.join('; ') : ''}`,
+    notes.length ? 'err' : 'ok',
+  );
+}
+
+async function openVcdFile(file: File): Promise<void> {
+  setStatus(`reading ${file.name}…`);
+  const parser = new VcdParser();
+  const stream = (file as { stream?: () => ReadableStream<Uint8Array> }).stream?.();
+  if (stream) {
+    const reader = stream.getReader();
+    const decoder = new TextDecoder();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      parser.push(decoder.decode(value, { stream: true }));
+    }
+    parser.push(decoder.decode());
+  } else {
+    parser.push(await file.text());
+  }
+  displayVcd(file.name, parser.end());
+}
+
+const vcdInput = document.getElementById('vcdFile') as HTMLInputElement;
+document.getElementById('openVcd')!.addEventListener('click', () => vcdInput.click());
+vcdInput.addEventListener('change', () => {
+  if (vcdInput.files?.[0]) void openVcdFile(vcdInput.files[0]);
+  vcdInput.value = '';
+});
+const wavePaneEl = document.getElementById('wavePane')!;
+wavePaneEl.addEventListener('dragover', (e) => e.preventDefault());
+wavePaneEl.addEventListener('drop', (e) => {
+  e.preventDefault();
+  const f = e.dataTransfer?.files?.[0];
+  if (f) void openVcdFile(f);
+});
+
+// test hook for the headless boot suite (jsdom cannot drive file inputs)
+(window as unknown as Record<string, unknown>).__owaveformOpenVcdText = (
+  name: string,
+  text: string,
+) => {
+  const p = new VcdParser();
+  p.push(text);
+  displayVcd(name, p.end());
+};
 
 /* ---------- pane resize ---------- */
 const dragbar = document.getElementById('dragbar')!,
