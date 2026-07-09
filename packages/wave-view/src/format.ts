@@ -1,10 +1,24 @@
-export type Radix = 'hex' | 'dec' | 'bin';
+export type Radix = 'hex' | 'dec' | 'bin' | 'signed' | 'ascii';
 export type TimeAxis = 'cycles' | 'time';
+
+export const RADIXES: Radix[] = ['hex', 'dec', 'bin', 'signed', 'ascii'];
 
 export function fmtVal(v: number, w: number, radix: Radix): string {
   if (w === 1) return String(v);
   if (radix === 'dec') return String(v);
   if (radix === 'bin') return v.toString(2).padStart(w, '0');
+  if (radix === 'signed') {
+    const sh = 32 - w;
+    return String(w >= 32 ? v | 0 : (v << sh) >> sh);
+  }
+  if (radix === 'ascii') {
+    let s = '';
+    for (let i = Math.ceil(w / 8) - 1; i >= 0; i--) {
+      const c = (v >>> (i * 8)) & 0xff;
+      s += c >= 32 && c < 127 ? String.fromCharCode(c) : '·';
+    }
+    return s;
+  }
   return v.toString(16).padStart(Math.ceil(w / 4), '0');
 }
 
