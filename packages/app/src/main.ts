@@ -5,6 +5,7 @@ import { WaveView, type WaveSession, type WaveSignal } from '@owaveform/wave-vie
 import { VcdParser, type VcdDoc } from '@owaveform/vcd';
 import { compressToEncodedURIComponent, decompressFromEncodedURIComponent } from 'lz-string';
 import { createEditor } from './editor.js';
+import { EXAMPLES } from './examples.js';
 
 const DEMO = `// WAVE/FORM demo — counter, gray encoder, tiny FSM, PWM.
 // clk & rst are driven automatically (rst high for 2 cycles).
@@ -165,6 +166,19 @@ function run(): void {
 
 document.getElementById('run')!.addEventListener('click', run);
 document.getElementById('fit')!.addEventListener('click', () => waveView.fit());
+
+/* ---------- examples gallery ---------- */
+const examplesEl = document.getElementById('examples') as HTMLSelectElement;
+examplesEl.innerHTML =
+  '<option value="">load…</option>' +
+  EXAMPLES.map((e, i) => `<option value="${i}">${e.name}</option>`).join('');
+examplesEl.addEventListener('change', () => {
+  const ex = EXAMPLES[Number(examplesEl.value)];
+  if (!ex) return;
+  editor.setValue(ex.source);
+  run();
+  examplesEl.value = '';
+});
 
 /* ---------- sessions (sidecar JSON + localStorage autosave) ---------- */
 interface SessionFile {
@@ -327,6 +341,11 @@ window.addEventListener('mousemove', (e) => {
   waveView.resize();
 });
 window.addEventListener('resize', () => waveView.resize());
+
+/* ---------- PWA (offline shell) ---------- */
+if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
+  navigator.serviceWorker.register('sw.js').catch(() => {});
+}
 
 /* ---------- boot ---------- */
 // capture the saved session BEFORE run() — run()'s autosave overwrites it
