@@ -16,5 +16,19 @@
     "@types/three": "0.128.0",
     "typescript": "^5.6.3",
     "vitest": "^2.1.9"
-  }
+  },
+  "description": "three.js waveform viewer component with LOD rendering and logic-analyzer ergonomics",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/tjamescouch/owaveform"
+  },
+  "keywords": [
+    "verilog",
+    "simulator",
+    "waveform",
+    "vcd",
+    "eda",
+    "rtl"
+  ]
 }

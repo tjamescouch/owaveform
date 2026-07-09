@@ -1,6 +1,8 @@
 # owaveform
 
-A browser-native Verilog simulator and waveform viewer. Paste or load RTL, simulate it
+A browser-native Verilog simulator and waveform viewer.
+
+![owaveform simulating a third-party single-cycle CPU](docs/cpu-milestone.png) Paste or load RTL, simulate it
 instantly with zero install, inspect waveforms with real logic-analyzer ergonomics.
 
 The honest pitch: **the fastest path from RTL idea to waveform on a screen** — for
