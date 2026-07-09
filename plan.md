@@ -1,5 +1,11 @@
 # WAVE/FORM — Product Plan
 
+**Status (2026-07-08):** Phases 0–4 are complete and tagged `v0.1.0`; the
+Harvard-CPU milestone (simulate an unmodified third-party single-cycle CPU,
+output identical to Icarus) is reached. Sections 2–4 are now historical record —
+work from **§7 (v0.2 vision)** and the decision log (`DECISIONS.md`, D1–D11).
+The §1 positioning survey was never done and still should be.
+
 **Audience:** Claude Code, executing over ~4 weeks of sessions.
 **Input artifact:** `waveform.html` — a working single-file prototype containing a peggy grammar for a Verilog subset, a two-phase cycle-based simulator, and a three.js waveform viewer. All three layers have passing headless tests (see Appendix B for the harness pattern; reproduce it in the repo before changing anything). And the peggy grammar vile verilog.pegjs
 
@@ -156,3 +162,124 @@ Section 2 verbatim, plus: `pnpm test` (all), `pnpm test:sem` (semantics only), `
 ## Appendix B — Prototype test harness (port, don't discard)
 
 The prototype validated: (1) grammar acceptance cases including NBA-vs-`<=` ambiguity, else-if chains, part-select LHS, `rst_n` async reset, concat/reduction, non-ANSI ports, block comments; (2) semantic invariants — gray-code comb correctness, tick timing at `count[3:0]==15`, state advancing on the edge _after_ tick (NBA ordering), BCD digit rollover capping at 9, comb-loop guard firing on `a=~b; b=a`; (3) a headless boot test running the full app scripts against DOM/THREE stubs. All three layers become vitest suites in Phase 0. The DOM-stub e2e trick (universal element factory + minimal THREE classes) is cheap and catches integration breaks — keep it alongside any future Playwright tests, not replaced by them.
+
+---
+
+## 7. Vision: v0.2 and beyond (2026-07-08)
+
+Breadth, not depth — each item names the motivation, the direction, and the
+decisions the implementer must make. Go deep one item at a time, with the same
+discipline as v0.1: oracle first, benchmarks for perf claims, deviations into
+`SEMANTICS.md`, decisions into `DECISIONS.md`.
+
+The coherent arc is **7.1 → 7.2 → 7.3**: together they turn a very good waveform
+scratchpad into a teaching instrument, which is the market where this tool has no
+real competitor. 7.4 is filler-sized work for any session; 7.5 only on bench
+evidence; 7.6–7.7 are opportunistic.
+
+### 7.1 Four-state values / X-propagation — the pedagogy feature
+
+**Why:** "why is my output X" is the most instructive failure in a first Verilog
+course, and we currently hide it (uninitialized regs read 0). Also unlocks honest
+VCD import (no more x→0 folding) and red-X rendering like every real tool.
+
+**Direction:** D3 reserved the layout — add an xmask plane beside value (zmask
+already exists from the tristate work, and `basedNum` already parses x/z masks).
+LRM operator rules: arithmetic with any x operand → all-x result; bitwise has
+dominance (0&x=0, 1|x=1); x conditions merge branches. Viewer renders X as red
+fill at bit level and `xx` labels on buses. The diffuzz generator then **drops its
+x-avoidance discipline** — that's the big prize: the oracle starts checking
+x-behavior against Icarus directly, which no amount of hand-written tests matches.
+
+**Key decisions:** LRM-accurate vs pessimistic x-merge in ternary/if (start
+pessimistic, measure the diff-rate against Icarus); whether compiled evaluators
+grow a second plane or x-carrying expressions fall back to the interpreter (the
+existing per-expression fallback mechanism makes this cheap to defer — and D10
+says the interpreter is currently faster anyway); how signals _start_ — x-init
+everywhere is the honest default but changes every existing trace, so consider a
+per-design or per-signal toggle during migration. Do it interpreted-first behind
+the reference evaluator; the first-write-edge hack from D11 dissolves naturally
+once real x-init exists.
+
+### 7.2 JS testbench API — the differentiating feature
+
+**Why:** cocotb-style benches (`await clk.rise(); dut.duty.set(7);
+expect(dut.pwm).toBe(0)`) are what the education market actually needs: assertions
+with instant red/green, written in a language students already know.
+
+**Direction:** the kernel is already generator-based processes on an event wheel —
+a JS testbench is just another `Wakeable` behind a Promise adapter (await an edge
+→ register an edge listener that resolves the promise; await time → `scheduleAt`).
+Expose read/write handles for signals, `$display`-style logging into the same
+console, and an `expect` layer that collects pass/fail into a results panel.
+
+**Key decisions:** API shape (promises per edge vs async iterators vs both);
+determinism guarantees (document scheduling order — same-time JS wakeups must be
+reproducible or graders are flaky); where user JS runs (same thread is fine — it's
+the user's own page — but a Worker buys kill-ability for infinite loops); how the
+JS bench travels in sessions and share-URLs (second editor tab, second compressed
+fragment field); whether Verilog TB and JS TB can coexist in one run (yes, ideally
+— they're all just processes).
+
+### 7.3 Education mode — package 7.1 + 7.2 into assignments
+
+**Why:** hdlbits has exercises but no waveform exploration; EDA Playground has
+tools but latency and accounts. Nothing has "here's a broken FSM as a URL, fix it,
+the checks go green."
+
+**Direction:** an exercise format (prompt + starter RTL + locked JS checks,
+compressed into the share URL or a sidecar JSON), a results panel, and a small
+gallery of course-ready labs that show off what already exists: pipeline-hazard
+lab using markers/Δ table, UART timing lab using cursor measurements, FSM-debug
+lab using n/p edge navigation. **Do the deferred §1 positioning survey before
+building this** — one hour against hdlbits/EDA Playground/DigitalJS decides
+whether this is v0.2's centerpiece or a nice-to-have.
+
+**Key decisions:** how checks are protected from trivial tampering (accept that
+they aren't — this is formative feedback, not proctored grading); whether
+exercises need a manifest/collection format for a whole course; localStorage
+progress tracking.
+
+### 7.4 Finish the Harvard-CPU ladder (CPUs 02–10)
+
+**Why:** cheap, well-scoped credibility; CPU 01 runs, the rest need only:
+concat on assign LHS (`assign {c, s} = a + b`), chained selects on memory words
+(`DataBank[idx][16*b +: 16]` — memread feeding a select), parenthesized delays
+(`#(LATENCY)` / `#(expr)`), and whatever the diff harness surfaces next. Each is
+an afternoon; each lands with grammar tests + kernel tests + an Icarus seed.
+Done-when: all ten CPUs run a program under the bench harness
+(`~/dev/claude/verilog-harvard-cpu-bench`, outside this repo) with Icarus-identical
+output.
+
+### 7.5 Statement-level compilation — only on bench evidence
+
+**Why:** D10 measured expression-granularity compilation _losing_ to the
+interpreter (472k vs 557k cycles/s) — per-node closure overhead eats the win.
+The real D5 payoff compiles whole processes (straight-line JS for begin/if/case/
+BA/NBA bodies), keeping the generator interpreter only for delay-bearing
+statements and as the reference.
+
+**Key decisions:** justified only by `pnpm bench` before/after on the demo and on
+a CPU-scale design; keep compiled-vs-interpreted agreement tests as the safety
+net; expect this to interact with 7.1 (two value planes double the emitted code —
+sequence accordingly, probably after x-prop stabilizes).
+
+### 7.6 Viewer depth (opportunistic)
+
+Timescale-aware axis (`$timescale` is parsed, unused — show ns/µs, scale Δ
+readouts); source↔wave cross-probing (AST already carries `loc` — click a signal
+lane, highlight its driver in CodeMirror); FST reader for GTKWave-native files;
+implicit clock storage (period+phase instead of change lists) if a bench with
+dense clocks ever demands it; virtualized gutter DOM if signal counts grow past
+~2k rows.
+
+### 7.7 Distribution (owner-gated)
+
+npm publish of the four packages when the owner says go (metadata is ready;
+needs a dist-build story — packages currently export TS source, fine for the app,
+wrong for npm). Static deploy + the PWA is already in place. The embed story from
+§1 — a one-line `<script>` that turns a code block into a live waveform — is the
+"waveforms in a blog post" use case and mostly needs a build target of wave-view
+
+- kernel without the app shell. All pushes, publishes, and deploys are the
+  owner's action, never the agent's.
