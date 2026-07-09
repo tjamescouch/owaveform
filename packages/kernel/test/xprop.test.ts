@@ -66,6 +66,23 @@ describe('x-init and propagation', () => {
     expect(last(sim, 'ceq')).toEqual([0, 1, 0]); // definitely equal
   });
 
+  it('proves ==/!= from definite bits despite x elsewhere (LRM 5.1.8 ambiguity)', () => {
+    // found by diffuzz seed 1038: {1'b1, all-x} != {1'b0, all-x} is provable
+    // from bit 4 alone — x only when the relation is genuinely ambiguous
+    const sim = run(`
+      module tb;
+        reg [3:0] u;
+        wire neq = ({1'b1, u} != {1'b0, u});
+        wire eq  = ({1'b1, u} == {1'b0, u});
+        wire amb = ({1'b1, u} == {1'b1, u});
+        initial #1 $finish;
+      endmodule
+    `);
+    expect(last(sim, 'neq')).toEqual([0, 1, 0]); // definitely unequal
+    expect(last(sim, 'eq')).toEqual([0, 0, 0]); // definitely not equal
+    expect(last(sim, 'amb')[2]).toBe(1); // still ambiguous
+  });
+
   it('merges ternary branches bitwise under an unknown condition (LRM)', () => {
     const sim = run(`
       module tb;

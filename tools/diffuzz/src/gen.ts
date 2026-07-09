@@ -8,8 +8,13 @@
  * Icarus's context is also 32), and register updates use only single
  * top-level operations, which are masking-equivalent.
  *
- * x-discipline: every reg has an async reset, every testbench input is driven
- * at t=0, so values are 2-state from the first time step under Icarus too.
+ * x-discipline (default mode): every reg has an async reset, every testbench
+ * input is driven at t=0, so values are 2-state from the first time step
+ * under Icarus too. With `{x: true}` (D13 stage C) that discipline is
+ * deliberately dropped: some regs lose their reset, some inputs drive late,
+ * and x literals appear in expressions — the oracle then checks x-propagation
+ * itself. All x-mode draws are guarded so `{x: false}` keeps the historical
+ * random stream and the frozen corpus programs byte-identical.
  */
 
 export interface GenCase {
@@ -31,7 +36,13 @@ function mulberry32(seed: number): () => number {
   };
 }
 
-export function generate(seed: number): GenCase {
+export interface GenOpts {
+  /** drop the x-avoidance discipline (D13 stage C) */
+  x?: boolean;
+}
+
+export function generate(seed: number, opts: GenOpts = {}): GenCase {
+  const X = !!opts.x;
   const rnd = mulberry32(seed || 1);
   const pick = <T>(arr: T[]): T => arr[Math.floor(rnd() * arr.length)];
   const int = (n: number): number => Math.floor(rnd() * n);
@@ -75,6 +86,14 @@ export function generate(seed: number): GenCase {
 
   const expr32 = (depth: number, wiresAvail: number): string => {
     if (depth <= 0) {
+      if (X && rnd() < 0.08) {
+        // sized binary literal with x digits (leading digit definite so the
+        // 32-bit context zero-extends identically under Icarus)
+        const w = 4 + int(5);
+        let digits = pick(['0', '1']);
+        for (let i = 1; i < w; i++) digits += pick(['0', '1', 'x']);
+        return `${w}'b${digits}`;
+      }
       if (rnd() < 0.3) return `32'd${int(0xffff)}`;
       return ref(wiresAvail);
     }
@@ -155,12 +174,19 @@ export function generate(seed: number): GenCase {
     } else {
       updates.push(`      ${upd()}`);
     }
-    lines.push(`  always @(posedge clk or posedge rst) begin`);
-    lines.push(`    if (rst) ${r.name} <= ${r.width}'d${resetVal};`);
-    lines.push(`    else begin`);
-    lines.push(updates.join('\n'));
-    lines.push(`    end`);
-    lines.push(`  end`);
+    if (X && rnd() < 0.35) {
+      // reset-less reg: starts x, cleared only by whatever the update assigns
+      lines.push(`  always @(posedge clk) begin`);
+      lines.push(updates.join('\n'));
+      lines.push(`  end`);
+    } else {
+      lines.push(`  always @(posedge clk or posedge rst) begin`);
+      lines.push(`    if (rst) ${r.name} <= ${r.width}'d${resetVal};`);
+      lines.push(`    else begin`);
+      lines.push(updates.join('\n'));
+      lines.push(`    end`);
+      lines.push(`  end`);
+    }
   }
   lines.push(`endmodule`);
 
@@ -176,14 +202,30 @@ export function generate(seed: number): GenCase {
   lines.push(`    $dumpfile("dump.vcd");`);
   lines.push(`    $dumpvars(0, tb);`);
   lines.push(`    clk = 0; rst = 1;`);
-  lines.push(inputs.map((n) => `    ${n} = 8'd${int(256)};`).join('\n'));
+  // in x-mode some inputs skip the t=0 drive and stay x for a while
+  const late = new Set(X ? inputs.filter(() => rnd() < 0.3) : []);
+  lines.push(
+    inputs
+      .filter((n) => !late.has(n))
+      .map((n) => `    ${n} = 8'd${int(256)};`)
+      .join('\n'),
+  );
   lines.push(`    #4 rst = 0;`);
   let t = 4;
+  const driven = new Set<string>();
   for (;;) {
     const dt = 2 * (1 + int(4));
     if (t + dt >= endTime - 1) break;
     t += dt;
-    lines.push(`    #${dt} ${pick(inputs)} = 8'd${int(256)};`);
+    const target = pick(inputs);
+    driven.add(target);
+    lines.push(`    #${dt} ${target} = 8'd${int(256)};`);
+  }
+  // guarantee every late input eventually becomes defined
+  for (const n of late) {
+    if (driven.has(n)) continue;
+    t += 2;
+    lines.push(`    #2 ${n} = 8'd${int(256)};`);
   }
   const finalWait = Math.max(2, endTime - t);
   endTime = t + finalWait;

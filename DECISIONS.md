@@ -176,7 +176,19 @@ leads the gallery (geom fit bench 15.1ms, still under the 16ms budget). Stage B
 completed 2026-07-09: the VCD reader preserves x/z in the xmask (with VCD
 left-extension), so imported dumps render red too, and `$display`/`$monitor`
 are x-aware with Icarus-matched formatting (x/X digits) and x-plane
-retriggering. Next: Stage C — diffuzz drops x-avoidance. Bench cost of dual-plane evaluation: sim
+retriggering. Next: Stage C — diffuzz drops x-avoidance.
+
+Stage C landed 2026-07-09: `generate(seed, {x:true})` drops the x-avoidance
+discipline (reset-less regs, late-driven inputs, x literals) with all new random
+draws guarded so the legacy corpus stays byte-identical; the runner compares the
+xmask plane event-for-event (z≡x via the reader). First 100-seed x-run: 70/100 —
+26 failures were one sign bug (`x | zmask` going negative without `>>> 0`), and
+the rest all traced to one real semantics bug: our `==`/`!=` returned x whenever
+any operand bit was x, but LRM 5.1.8 only allows x when the relation is
+*ambiguous* — definite differing bits prove inequality (Icarus agrees). After
+both fixes: 100/100, frozen as `xseeds` 1001–1100 in the corpus (runs in `pnpm
+test`), plus 300 fresh random seeds (half x-mode) clean. This is the D13 payoff:
+the oracle now checks x-propagation itself. Bench cost of dual-plane evaluation: sim
 425k cycles/s interpreted / 365k compiled (from 557k/472k, D10) — ~24%, accepted;
 7.5 is the recovery path. Also fixed en route: the app's CYCLES input now bounds
 testbench-mode runs via `maxTime` (it was silently ignored whenever a design had

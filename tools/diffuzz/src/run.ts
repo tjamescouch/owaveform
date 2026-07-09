@@ -1,8 +1,9 @@
 /*
  * Differential runner: one generated case under Icarus (VCD dump) and under
- * our kernel (both evaluator modes), compared value-for-value at every change
- * time from t=1 on all dut-scope signals. Icarus is the oracle (working
- * agreement 2).
+ * our kernel (both evaluator modes), compared value-for-value — including the
+ * xmask plane (D13 stage C) — at every change time from t=1 on all dut-scope
+ * signals. Icarus is the oracle (working agreement 2). z and x compare as
+ * equal (the VCD reader folds z into the xmask; see SEMANTICS.md).
  */
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -19,6 +20,9 @@ export interface Mismatch {
   time: number;
   ours: number;
   icarus: number;
+  /** xmask planes at the diverging time (0 = fully defined) */
+  oursX: number;
+  icarusX: number;
   mode: 'compiled' | 'interpreted';
   source: string;
 }
@@ -32,14 +36,16 @@ export function hasIcarus(): boolean {
   }
 }
 
-function valueAt(list: [number, number, number?][] | undefined, t: number): number {
-  if (!list) return 0;
-  let v = 0;
-  for (const [ct, cv] of list) {
-    if (ct > t) break;
-    v = cv;
+function pairAt(list: [number, number, number?][] | undefined, t: number): [number, number] {
+  if (!list) return [0, 0];
+  let v = 0,
+    x = 0;
+  for (const e of list) {
+    if (e[0] > t) break;
+    v = e[1];
+    x = e[2] ?? 0;
   }
-  return v;
+  return [v, x];
 }
 
 export function runIcarusVcd(source: string): ReturnType<typeof parseVcd> {
@@ -73,6 +79,8 @@ export function runCase(seedOrCase: number | GenCase): Mismatch[] {
         time: -1,
         ours: -1,
         icarus: -1,
+        oursX: 0,
+        icarusX: 0,
         mode,
         source: c.source,
       });
@@ -87,15 +95,17 @@ export function runCase(seedOrCase: number | GenCase): Mismatch[] {
       for (const [t] of icarus) if (t >= 1 && t <= endTime) times.add(t);
       times.add(endTime);
       for (const t of [...times].sort((a, b) => a - b)) {
-        const a = valueAt(ours, t);
-        const b = valueAt(icarus, t);
-        if (a !== b) {
+        const [av, ax] = pairAt(ours, t);
+        const [bv, bx] = pairAt(icarus, t);
+        if (av !== bv || ax !== bx) {
           out.push({
             seed: c.seed,
             signal: sig,
             time: t,
-            ours: a,
-            icarus: b,
+            ours: av,
+            icarus: bv,
+            oursX: ax,
+            icarusX: bx,
             mode,
             source: c.source,
           });

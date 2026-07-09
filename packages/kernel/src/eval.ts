@@ -575,11 +575,15 @@ export function eval4(e: RtExpr, ctx: EvalCtx): VX {
           return { v: (~(l.v ^ r.v) & ~x) >>> 0, x };
         }
         case '==':
+        case '!=': {
+          // LRM 5.1.8: x only when AMBIGUOUS — a bit pair that is definite on
+          // both sides and differs proves inequality regardless of x bits
+          const neq = ((l.v ^ r.v) & ~l.x & ~r.x) >>> 0;
+          const eq = e.op === '==';
+          if (neq) return { v: eq ? 0 : 1, x: 0 };
           if (l.x | r.x) return { v: 0, x: 1 };
-          return { v: l.v === r.v ? 1 : 0, x: 0 };
-        case '!=':
-          if (l.x | r.x) return { v: 0, x: 1 };
-          return { v: l.v !== r.v ? 1 : 0, x: 0 };
+          return { v: (l.v === r.v) === eq ? 1 : 0, x: 0 };
+        }
         case '===':
           return { v: l.v === r.v && l.x === r.x ? 1 : 0, x: 0 };
         case '!==':

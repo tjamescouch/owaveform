@@ -392,6 +392,7 @@ export class Kernel {
   }
 
   private recordChange(name: string, value: number, xmask: number): void {
+    xmask >>>= 0; // OR-ing planes can go negative in JS when bit 31 is set
     let arr = this.changes.get(name);
     if (!arr) {
       arr = [];

@@ -12,9 +12,13 @@ documented here. The seed differential corpus lives in
   value bits are 0 there) beside the value plane; all non-wide signals initialize
   to x and become definite on their first driven write. Operator rules follow
   IEEE 1364: bitwise dominance (`0&x=0`, `1|x=1`), x-poisoned
-  arithmetic/relational/equality, definite case equality (`===`), unknown
+  arithmetic/relational equality, definite case equality (`===`), unknown
   `if`/`case`/loop conditions are not true (else/default runs), ternary under an
-  unknown condition does the LRM bitwise branch merge. Traces record
+  unknown condition does the LRM bitwise branch merge. `==`/`!=` return x only
+  when genuinely ambiguous (LRM 5.1.8): a bit pair definite on both sides that
+  differs proves inequality — found by diffuzz x-mode seed 1038. Relationals
+  (`<` etc.) stay pessimistic (any x → x); no x-mode mismatch has demanded
+  interval refinement yet. Traces record
   `[time, value, xmask]` with a seeded t=0 entry per signal; the VCD writer emits
   `x` bits.
 - **Deliberate 2-state islands**, each folding x pessimistically (D13 stage C
