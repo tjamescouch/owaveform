@@ -130,7 +130,9 @@ function run(): void {
         parseInt((document.getElementById('cycles') as HTMLInputElement).value, 10) || 96,
       ),
     );
-    const sim = simulate(design, { cycles, resetCycles: 2 });
+    // maxTime makes CYCLES bound testbench-mode runs too (one cycle = two time
+    // units, matching auto mode); $finish still ends the run earlier
+    const sim = simulate(design, { cycles, resetCycles: 2, maxTime: 2 * cycles });
     const rest = design.order.filter(
       (n) => n !== sim.clkName && n !== sim.rstName && !sim.inputs.includes(n),
     );
