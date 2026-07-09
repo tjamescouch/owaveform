@@ -1,5 +1,5 @@
 import './style.css';
-import { parse, SyntaxError as ParseError } from '@owaveform/grammar';
+import { parse, preprocess, SyntaxError as ParseError } from '@owaveform/grammar';
 import { elaborate, simulate } from '@owaveform/kernel';
 import { WaveView, type WaveSession, type WaveSignal } from '@owaveform/wave-view';
 import { VcdParser, type VcdDoc } from '@owaveform/vcd';
@@ -70,7 +70,7 @@ editor.onChange(() => {
   clearTimeout(lintTimer);
   lintTimer = setTimeout(() => {
     try {
-      parse(editor.getValue());
+      parse(preprocess(editor.getValue()).source);
       editor.setDiagnostics([]);
     } catch (err) {
       if (err instanceof ParseError && err.location) {
@@ -94,7 +94,10 @@ function run(): void {
   errEl.textContent = '';
   let ast;
   try {
-    ast = parse(editor.getValue());
+    // \`include resolves to nothing in the browser: paste all files into the
+    // buffer — their \`defines apply globally (preprocess keeps line numbers)
+    const pre = preprocess(editor.getValue());
+    ast = parse(pre.source);
     editor.setDiagnostics([]);
   } catch (err: any) {
     const loc = err.location
