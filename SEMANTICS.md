@@ -102,3 +102,14 @@ settle…`) and moves on instead of hanging.
 - `interpret: true` runs the tree-walking reference evaluator. The two must agree —
   enforced by agreement tests and by running the differential corpus in both modes.
 - Statement-level process compilation is future work (D8).
+
+## VCD import (Phase 2)
+
+- x/z value bits read as 0; affected signals are flagged (`sawXZ`) and surfaced in
+  the app status line. Vectors wider than 32 bits keep their low 32 bits and are
+  flagged as truncated.
+- Real-valued (`$var real`) signals are skipped.
+- Time is displayed in raw VCD ticks; `$timescale` is parsed and shown but not yet
+  used to scale the axis (Phase 3).
+- Non-monotonic timestamps clamp to the current time with a warning; changes at
+  one timestamp coalesce to the final value.

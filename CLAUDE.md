@@ -26,7 +26,7 @@
 - `pnpm dev` — app dev server
 - `pnpm build` — all packages
 - `pnpm build:single` — standalone `dist/waveform.html`
-- `pnpm diffuzz -n 100` — differential fuzz vs Icarus (Phase 2, not yet built)
+- `pnpm diffuzz -n 100` — random differential fuzz vs Icarus (frozen corpus: `tools/diffuzz/corpus.json`, runs in `pnpm test`)
 - `pnpm bench` — perf benchmarks (Phase 3, not yet built)
 
 ## Layout
@@ -36,6 +36,7 @@
   the `prepare` script on `pnpm install`.
 - `packages/kernel` — simulation kernel, no DOM. The interpreted evaluator is the
   reference; the compiled one (D5, Phase 1) must match it in tests.
+- `packages/vcd` — streaming VCD reader/writer, no DOM.
 - `packages/wave-view` — three.js viewer as a framework-free embeddable component.
 - `packages/app` — thin web shell over the packages.
 - `DECISIONS.md` — append-only decision log. `SEMANTICS.md` — LRM deviations.

@@ -61,3 +61,28 @@ in CI and locally, and every Phase 1 language feature has at least one case in i
 $monitor triggers on argument-value changes with $time excluded, matching the LRM
 and Icarus — string-compare triggering was tried first and flagged by the
 differential tests.
+
+## D9 — Phase 2 shape: VCD, change-list rendering, diffuzz (2026-07-08)
+
+The VCD reader is a chunk-streaming tokenizer (push/end), tolerant of Icarus and
+Verilator quirks discovered against real dumps: id codes may be any printable
+characters **including `$`** (Icarus hands out `$` — a value-change id must be
+consumed before directive matching), ids alias across scopes, `$comment` blocks
+appear mid-body, var names carry `[7:0]` suffixes. x/z map to 0 with a per-signal
+sawXZ flag; >32-bit vectors keep their low 32 bits and are flagged. The viewer now
+consumes change lists directly (D4 realized end-to-end) with two time axes: the
+legacy cycles grid for simulator output and a dynamic 1-2-5 grid over raw ticks for
+VCD imports, rebuilt only when zoom crosses a spacing bucket or pan leaves the
+built range.
+
+diffuzz generates width-disciplined programs on purpose: our kernel's documented
+32-bit-evaluation deviation (SEMANTICS.md) would otherwise dominate every run —
+intermediates are 32-bit wires, relational operands get a 32-bit context anchor,
+and `!`/ternary-condition self-determined boundaries are constrained. This keeps
+the oracle pointed at scheduling/operator bugs until LRM width contexts are
+implemented (v2 candidate). The frozen corpus is seeds 1–200 (tools/diffuzz/
+corpus.json, append historical mismatches); nightly CI fuzzes 500 random seeds.
+The first fuzz run caught a real reader bug (the `$` id) and zero kernel bugs in
+320 cases. Local dev without Icarus skips the corpus rather than replaying golden
+VCDs — a deliberate simplification of the plan until someone actually develops
+without Icarus.
