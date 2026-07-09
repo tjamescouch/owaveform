@@ -113,3 +113,21 @@ saved session before restore was caught by driving the real browser). Share URLs
 compress the source with lz-string into the #src= fragment. The editor is
 CodeMirror 6 (legacy-modes verilog) with live parse squiggles and a textarea
 fallback for headless DOMs.
+
+## D11 — Harvard-CPU milestone kernel shape (2026-07-08)
+
+Tristate is a "Z-plane lite": per-driver (value, zmask) slots resolved per bit,
+attached only to whole-signal continuous assigns — and after the port-connection
+copy (`assign parent = child_port`) was found dropping zmasks, ALL whole-signal
+assigns became z-aware (interpreted dual evaluation; the compiled path keeps
+processes). `inout` ports alias both sides to a single net instead of modelling
+bidirectional assigns. >32-bit signals store words with select-only access —
+exactly what a 64-bit register file sliced by `[16*addr +: 16]` needs, without
+multi-word arithmetic. The compiled evaluator gained a permanent per-expression
+fallback to the interpreter for shapes it can't emit (wide reads, case equality).
+Two bugs the milestone caught that tests hadn't: `16'bz` must left-extend its z
+across the literal width (LRM), and a testbench writing `reset_n = 0` at t=0 must
+fire the x→0 negedge — first-write edge semantics now match 4-state simulators.
+The CPU's own quirk (`C < 0` on an unsigned reg is constant false) is preserved
+faithfully; Icarus agrees. npm publish deferred at the owner's request — Phase 4
+prepares packages without publishing.

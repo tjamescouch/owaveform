@@ -113,3 +113,33 @@ settle…`) and moves on instead of hanging.
   used to scale the axis (Phase 3).
 - Non-monotonic timestamps clamp to the current time with a warning; changes at
   one timestamp coalesce to the final value.
+
+## CPU-milestone additions (2026-07-08)
+
+- **Preprocessor**: object-like `` `define `` only (no function-like macros);
+  `` `include `` resolves via callback (the app skips it with a warning — paste all
+  files into one buffer, defines apply globally); `` `ifdef/ifndef/else/endif ``;
+  `` `timescale `` stripped (time stays raw units).
+- **Signedness**: `signed` declarations and `integer` (32-bit signed reg).
+  Comparisons are signed only when _both_ operands are signed (LRM); plain decimal
+  literals are signed, based literals unsigned. `>>>` is arithmetic when its left
+  operand is signed. Everything else stays unsigned 32-bit arithmetic.
+- **Wide signals (>32 bits, up to 1024)**: word-array storage, bit/part/indexed
+  selects and whole-signal constant assigns only — using a wide signal as a plain
+  operand is an elaboration/runtime error. Traces and the viewer carry the low 32
+  bits.
+- **Indexed part-selects** `[base +: w]` / `[base -: w]`: width constant, base may
+  be dynamic (reads, blocking/non-blocking writes, functions).
+- **Tristate (Z-plane lite)**: whole-signal continuous assigns evaluate a (value,
+  zmask) pair; z originates from x/z literals (left-extended per LRM) and
+  propagates through ids, selects, ternary branches, and concats — any other
+  operator folds z bits to 0. Nets with multiple whole-signal drivers resolve
+  per-bit (driven beats z; driven-vs-driven conflicts: last driver wins, no x).
+  Procedural assigns fold z to 0 (e.g. a `default: C = 16'bz` case arm writes 0).
+  `===`/`!==` compare value plus z/x pattern. `inout` ports alias both sides to
+  one net and must connect to plain identifiers.
+- **First-write edges**: the first driven write to a signal fires edge listeners
+  under the 4-state x→value rule (x→0 negedge, x→1 posedge) even when the 2-state
+  value doesn't change — so `initial reset_n = 0` async-resets exactly like Icarus.
+- **for/integer**: loops execute with a 1M-iteration guard; only
+  `for (i = a; cond; i = expr)` form.
