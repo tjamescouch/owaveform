@@ -6,8 +6,8 @@
 
 export interface WriteVcdInput {
   signals: { name: string; width: number }[];
-  /** per-signal [time, value][] — times ascending */
-  changes: Map<string, [number, number][]>;
+  /** per-signal [time, value, xmask?][] — times ascending; x bits emit as 'x' */
+  changes: Map<string, [number, number, number?][]>;
   endTime: number;
   timescale?: string; // e.g. "1ns"
   date?: string;
@@ -75,10 +75,15 @@ export function writeVcd(input: WriteVcdInput): string {
   emit(`$upscope $end\n`);
   emit(`$enddefinitions $end\n`);
 
-  const valChange = (name: string, width: number, value: number): string => {
+  const valChange = (name: string, width: number, value: number, xmask = 0): string => {
     const id = ids.get(name)!;
-    if (width === 1) return `${value & 1}${id}\n`;
-    return `b${(value >>> 0).toString(2)} ${id}\n`;
+    if (width === 1) return `${xmask & 1 ? 'x' : value & 1}${id}\n`;
+    if (!xmask) return `b${(value >>> 0).toString(2)} ${id}\n`;
+    let bits = '';
+    for (let i = width - 1; i >= 0; i--) {
+      bits += (xmask >>> i) & 1 ? 'x' : ((value >>> i) & 1).toString();
+    }
+    return `b${bits} ${id}\n`;
   };
 
   // k-way merge of change lists by time
@@ -90,8 +95,8 @@ export function writeVcd(input: WriteVcdInput): string {
   emit(`#0\n$dumpvars\n`);
   for (const sig of input.signals) {
     const list = input.changes.get(sig.name) ?? [];
-    const v = list.length && list[0][0] === 0 ? list[0][1] : 0;
-    emit(valChange(sig.name, sig.width, v));
+    const at0 = list.length && list[0][0] === 0 ? list[0] : null;
+    emit(valChange(sig.name, sig.width, at0 ? at0[1] : 0, at0 ? (at0[2] ?? 0) : 0));
   }
   emit(`$end\n`);
   for (const c of cursors) if (c.list[0][0] === 0) c.i = 1;
@@ -105,7 +110,7 @@ export function writeVcd(input: WriteVcdInput): string {
     emit(`#${time}\n`);
     for (const c of cursors) {
       while (c.i < c.list.length && c.list[c.i][0] === time) {
-        emit(valChange(c.sig.name, c.sig.width, c.list[c.i][1]));
+        emit(valChange(c.sig.name, c.sig.width, c.list[c.i][1], c.list[c.i][2] ?? 0));
         c.i++;
       }
     }

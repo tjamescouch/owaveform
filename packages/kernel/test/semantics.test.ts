@@ -178,13 +178,33 @@ describe('NBA shadow commit', () => {
 });
 
 describe('combinational loop guard', () => {
-  it('warns instead of hanging on a = ~b; b = a', () => {
+  it('settles a = ~b; b = a at x without warning (4-state fixed point)', () => {
+    // pre-D13 this oscillated 0/1 and tripped the guard; with x-init the loop
+    // has a stable all-x solution, matching what real 4-state simulators do
     const sim = run(
       `
       module osc(input clk);
         wire a, b;
         assign a = ~b;
         assign b = a;
+      endmodule
+    `,
+      4,
+    );
+    expect(sim.warnings).toEqual([]);
+    const la = sim.changes.get('a')!;
+    expect(la[la.length - 1][2]).toBe(1); // still x at the end
+  });
+
+  it('warns instead of hanging on a definite-valued oscillation', () => {
+    const sim = run(
+      `
+      module osc(input clk);
+        reg en;
+        wire a, b;
+        assign a = en ? b : 1'b0;
+        assign b = ~a;
+        initial begin en = 0; #1 en = 1; end
       endmodule
     `,
       4,

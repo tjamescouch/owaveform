@@ -460,6 +460,218 @@ function execFnAssign(lv: { name: string; sel: unknown }, expr: RtExpr, ctx: Eva
   }
 }
 
+/** Four-state evaluation result: value bits at x positions are 0. */
+export interface VX {
+  v: number;
+  x: number;
+}
+
+const ALLX: VX = { v: 0, x: 0xffffffff };
+
+/**
+ * Four-state dual-plane evaluation — the datapath evaluator (D13). z folds
+ * into x here; tristate resolution keeps true z via evalZ. Operator rules are
+ * IEEE 1364 with the pessimisms documented in SEMANTICS.md (function locals,
+ * memories and wide signals stay 2-state; write-side indices use the value
+ * plane). Where no x is present this must agree exactly with evalExpr — the
+ * tests enforce it.
+ */
+export function eval4(e: RtExpr, ctx: EvalCtx): VX {
+  switch (e.type) {
+    case 'num': {
+      const m = maskOf(e.width);
+      const x = (((e.xmask ?? 0) | (e.zmask ?? 0)) & m) >>> 0;
+      return { v: (e.value & m & ~x) >>> 0, x };
+    }
+    case 'id': {
+      if (ctx.L && e.name in ctx.L) return { v: ctx.L[e.name], x: 0 };
+      const s = ctx.S[e.name];
+      if (!s) throw new Error('unknown identifier: ' + e.name);
+      if (s.wide) return { v: evalExpr(e, ctx), x: 0 };
+      return { v: s.value, x: ((s.xmask | s.zmask) & maskOf(s.width)) >>> 0 };
+    }
+    case 'sel': {
+      const sig = !(ctx.L && e.name in ctx.L) ? ctx.S[e.name] : undefined;
+      const wide = sig?.wide ?? null;
+      const base4 = wide ? { v: 0, x: 0 } : eval4({ type: 'id', name: e.name }, ctx);
+      const slice = (lo: VX, w: number): VX => {
+        if (lo.x) return { v: 0, x: maskOf(w) }; // x index reads x (LRM)
+        if (wide) return { v: readWideBits(wide, lo.v, w), x: 0 };
+        return { v: (base4.v >>> lo.v) & maskOf(w), x: (base4.x >>> lo.v) & maskOf(w) };
+      };
+      if (e.sel.type === 'bit') return slice(eval4(e.sel.idx, ctx), 1);
+      if (e.sel.type === 'part') {
+        const msb = eval4(e.sel.msb, ctx),
+          lsb = eval4(e.sel.lsb, ctx);
+        if (msb.x || lsb.x) return { v: 0, x: 1 };
+        return slice(lsb, msb.v - lsb.v + 1);
+      }
+      const w = evalConst(e.sel.width, new Map());
+      const base = eval4(e.sel.base, ctx);
+      if (!wide && !base.x && base.v >= 32) return { v: 0, x: 0 }; // match evalExpr
+      return slice(base, w);
+    }
+    case 'memread': {
+      const idx = eval4(e.idx, ctx);
+      const m = ctx.M[e.name];
+      if (idx.x) return { v: 0, x: maskOf(m.width) };
+      return { v: (m.data[idx.v - m.base] ?? 0) >>> 0, x: 0 }; // memories 2-state
+    }
+    case 'un': {
+      const a = eval4(e.e, ctx);
+      switch (e.op) {
+        case '~':
+          return { v: (~a.v & ~a.x) >>> 0, x: a.x };
+        case '-':
+          return a.x ? ALLX : { v: -a.v >>> 0, x: 0 };
+        case '!':
+          if (a.v !== 0) return { v: 0, x: 0 };
+          return a.x !== 0 ? { v: 0, x: 1 } : { v: 1, x: 0 };
+        case '&': {
+          const w = maskOf(exprWidth(e.e, ctx));
+          if ((~a.v & ~a.x & w) >>> 0) return { v: 0, x: 0 }; // a definite 0 bit
+          return a.x !== 0 ? { v: 0, x: 1 } : { v: 1, x: 0 };
+        }
+        case '|':
+          if (a.v !== 0) return { v: 1, x: 0 };
+          return a.x !== 0 ? { v: 0, x: 1 } : { v: 0, x: 0 };
+        case '^':
+          return a.x !== 0 ? { v: 0, x: 1 } : { v: parity(a.v), x: 0 };
+      }
+      break;
+    }
+    case 'bin': {
+      const l = eval4(e.l, ctx);
+      // && / || short-circuit on a definite dominant left operand
+      if (e.op === '&&' && l.v === 0 && l.x === 0) return { v: 0, x: 0 };
+      if (e.op === '||' && l.v !== 0) return { v: 1, x: 0 };
+      const r = eval4(e.r, ctx);
+      switch (e.op) {
+        case '&&':
+          if (r.v === 0 && r.x === 0) return { v: 0, x: 0 };
+          if (l.v !== 0 && r.v !== 0) return { v: 1, x: 0 };
+          return { v: 0, x: 1 };
+        case '||':
+          if (r.v !== 0) return { v: 1, x: 0 };
+          return l.x === 0 && r.x === 0 ? { v: 0, x: 0 } : { v: 0, x: 1 };
+        case '&': {
+          // a bit is definite 0 if either side is definite 0 there
+          const def0 = ((~l.v & ~l.x) | (~r.v & ~r.x)) >>> 0;
+          const x = ((l.x | r.x) & ~def0) >>> 0;
+          return { v: (l.v & r.v) >>> 0, x };
+        }
+        case '|': {
+          const def1 = (l.v | r.v) >>> 0; // v bits are 0 at x positions
+          const x = ((l.x | r.x) & ~def1) >>> 0;
+          return { v: def1, x };
+        }
+        case '^': {
+          const x = (l.x | r.x) >>> 0;
+          return { v: ((l.v ^ r.v) & ~x) >>> 0, x };
+        }
+        case '^~':
+        case '~^': {
+          const x = (l.x | r.x) >>> 0;
+          return { v: (~(l.v ^ r.v) & ~x) >>> 0, x };
+        }
+        case '==':
+          if (l.x | r.x) return { v: 0, x: 1 };
+          return { v: l.v === r.v ? 1 : 0, x: 0 };
+        case '!=':
+          if (l.x | r.x) return { v: 0, x: 1 };
+          return { v: l.v !== r.v ? 1 : 0, x: 0 };
+        case '===':
+          return { v: l.v === r.v && l.x === r.x ? 1 : 0, x: 0 };
+        case '!==':
+          return { v: l.v !== r.v || l.x !== r.x ? 1 : 0, x: 0 };
+        case '<':
+        case '>':
+        case '<=':
+        case '>=': {
+          if (l.x | r.x) return { v: 0, x: 1 };
+          let a = l.v,
+            b = r.v;
+          if (exprSigned(e.l, ctx) && exprSigned(e.r, ctx)) {
+            a = signExtend(l.v, exprWidth(e.l, ctx));
+            b = signExtend(r.v, exprWidth(e.r, ctx));
+          }
+          if (e.op === '<') return { v: a < b ? 1 : 0, x: 0 };
+          if (e.op === '>') return { v: a > b ? 1 : 0, x: 0 };
+          if (e.op === '<=') return { v: a <= b ? 1 : 0, x: 0 };
+          return { v: a >= b ? 1 : 0, x: 0 };
+        }
+        case '<<':
+        case '<<<':
+          if (r.x) return ALLX;
+          if (r.v >= 32) return { v: 0, x: 0 };
+          return { v: (l.v << r.v) >>> 0, x: (l.x << r.v) >>> 0 };
+        case '>>':
+          if (r.x) return ALLX;
+          if (r.v >= 32) return { v: 0, x: 0 };
+          return { v: l.v >>> r.v, x: l.x >>> r.v };
+        case '>>>': {
+          if (r.x) return ALLX;
+          if (!exprSigned(e.l, ctx)) {
+            if (r.v >= 32) return { v: 0, x: 0 };
+            return { v: l.v >>> r.v, x: l.x >>> r.v };
+          }
+          if (l.x) return ALLX; // unknown sign bit
+          const sx = signExtend(l.v, exprWidth(e.l, ctx));
+          return { v: (sx >> Math.min(31, r.v)) >>> 0, x: 0 };
+        }
+        case '+':
+          if (l.x | r.x) return ALLX;
+          return { v: (l.v + r.v) >>> 0, x: 0 };
+        case '-':
+          if (l.x | r.x) return ALLX;
+          return { v: (l.v - r.v) >>> 0, x: 0 };
+        case '*':
+          if (l.x | r.x) return ALLX;
+          return { v: Math.imul(l.v, r.v) >>> 0, x: 0 };
+        case '/':
+          if (l.x | r.x) return ALLX;
+          return { v: r.v === 0 ? 0 : Math.floor(l.v / r.v) >>> 0, x: 0 };
+        case '%':
+          if (l.x | r.x) return ALLX;
+          return { v: r.v === 0 ? 0 : (l.v % r.v) >>> 0, x: 0 };
+      }
+      break;
+    }
+    case 'cond': {
+      const c = eval4(e.c, ctx);
+      if (c.v !== 0) return eval4(e.t, ctx);
+      if (c.x === 0) return eval4(e.f, ctx);
+      // unknown condition: LRM bitwise branch merge (equal definite bits survive)
+      const t = eval4(e.t, ctx),
+        f = eval4(e.f, ctx);
+      const x = (t.x | f.x | (t.v ^ f.v)) >>> 0;
+      return { v: (t.v & f.v) >>> 0, x };
+    }
+    case 'concat': {
+      let v = 0,
+        x = 0;
+      for (const p of e.parts) {
+        const w = exprWidth(p, ctx);
+        const r = eval4(p, ctx);
+        v = (((v << w) >>> 0) | (r.v & maskOf(w))) >>> 0;
+        x = (((x << w) >>> 0) | (r.x & maskOf(w))) >>> 0;
+      }
+      return { v, x };
+    }
+    case 'call': {
+      // function bodies are 2-state: any x argument pessimistically yields all-x
+      const args = e.args.map((a) => eval4(a, ctx));
+      if (args.some((a) => a.x !== 0)) return ALLX;
+      const f = ctx.K.fn[e.name];
+      if (!f) throw new Error('unknown function: ' + e.name);
+      return { v: f(...args.map((a) => a.v)), x: 0 };
+    }
+    case 'sys':
+      return { v: evalExpr(e, ctx), x: 0 };
+  }
+  throw new Error('cannot evaluate: ' + (e as { type?: string })?.type);
+}
+
 /**
  * Dual (value, zmask) evaluation for continuous assigns (tristate drivers).
  * z propagates only through z-transparent shapes — literals, ids, selects,

@@ -131,3 +131,46 @@ fire the x→0 negedge — first-write edge semantics now match 4-state simulato
 The CPU's own quirk (`C < 0` on an unsigned reg is constant false) is preserved
 faithfully; Icarus agrees. npm publish deferred at the owner's request — Phase 4
 prepares packages without publishing.
+
+## D12 — Positioning survey confirms the v0.2 arc (2026-07-09)
+
+The §1 survey (deferred from week 1) ran against EDA Playground, HDLBits, DigitalJS,
+WASM simulator ports, and 2026 arrivals. Verdicts: **(A)** nobody combines zero-install
+client-side simulation with a serious waveform viewer — VeriSim (Icarus-WASM, May 2026,
+pre-release) proves the approach is now obvious but its viewer is rudimentary; Surfer is
+a GTKWave-class WASM viewer with no simulator. **(B)** shareable-URL exercises with
+locked auto-checked testbenches exist nowhere — HDLBits/ChipDev are closed fixed
+problem sets; EDA Playground links are trivially editable. **(C)** education mode is a
+real gap: "HDLBits where anyone can author the problems, with a real debugger attached."
+Consequence: the 7.1 → 7.2 → 7.3 arc is confirmed as v0.2's spine; speed matters
+(VeriSim shows fast followers are possible). Differentiators to protect: viewer quality
+and instant client-side sim.
+
+## D13 — Four-state values: interpreted dual-plane evaluation (2026-07-09)
+
+7.1 lands staged: **(A)** kernel core, **(B)** viewer/reader/$display x-awareness,
+**(C)** diffuzz drops x-avoidance and the diff-rate drives tuning. Design:
+
+- `Signal` gains an `xmask` plane beside `zmask`; value bits at x positions are 0
+  (same convention as zmask). All non-wide signals **x-init** (xmask = full width);
+  the D11 first-write-edge hack dissolves into real LRM x-edges (posedge = 0→1, 0→x,
+  x→1; z counts as x for edge state).
+- A dual-plane interpreted evaluator (`eval4`) becomes the single datapath for
+  assignment RHS, conditions, and case subjects in **both** evaluator modes. The
+  compiled expression path (already losing to the interpreter, D10) keeps serving
+  index/monitor/display evaluation and function bodies; statement-level compilation
+  (7.5) will absorb the two-plane layout later, after x-prop stabilizes.
+- z folds into x inside expressions; tristate resolution keeps true z via the D11
+  z-lite path. Ternary with unknown condition uses the LRM bitwise branch-merge.
+- Deliberately 2-state for now (each documented in SEMANTICS.md): function locals,
+  memories, wide (>32-bit) signals, write-side select indices, $display formatting.
+- Change lists grow a third element: `[time, value, xmask]`; every signal seeds a
+  t=0 entry so traces and VCD dumps are honest about initial x. The VCD writer emits
+  x bits; the reader keeps folding until Stage B.
+
+Stage A landed 2026-07-09: full suite green including the 200-seed corpus and an
+x-vs-Icarus control-flow diff test. Bench cost of dual-plane evaluation: sim
+425k cycles/s interpreted / 365k compiled (from 557k/472k, D10) — ~24%, accepted;
+7.5 is the recovery path. Also fixed en route: the app's CYCLES input now bounds
+testbench-mode runs via `maxTime` (it was silently ignored whenever a design had
+an `initial` block); `$finish` still ends runs earlier.

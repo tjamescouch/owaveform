@@ -15,7 +15,7 @@ import type {
   Str,
 } from '@owaveform/grammar';
 import type { ContAssign, Design, ProcDef, RtExpr, RtFunction, RtLValue, RtStmt } from './types.js';
-import { evalConst } from './eval.js';
+import { evalConst, maskOf } from './eval.js';
 
 interface Scope {
   path: string;
@@ -89,6 +89,7 @@ function declareSignal(
       prev.width = width;
       prev.widthSet = width > 1 || prev.widthSet;
       prev.wide = width > 32 ? new Uint32Array(Math.ceil(width / 32)) : null;
+      prev.xmask = width > 32 ? 0 : maskOf(width);
     }
     return;
   }
@@ -101,7 +102,8 @@ function declareSignal(
     signed,
     value: 0,
     zmask: 0,
-    written: false,
+    // honest x-init (D13); wide signals stay 2-state and start defined-0
+    xmask: width > 32 ? 0 : maskOf(width),
     wide: width > 32 ? new Uint32Array(Math.ceil(width / 32)) : null,
     listeners: [],
   });

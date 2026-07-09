@@ -30,8 +30,8 @@ import { rows as buildRows, visibleSignals, type Row, type SignalDef } from './t
 export type WaveSignal = SignalDef;
 
 export interface WaveData {
-  /** per-signal change lists: ascending [time, value] pairs */
-  changes: Map<string, [number, number][]>;
+  /** per-signal change lists: ascending [time, value, xmask?] entries */
+  changes: Map<string, [number, number, number?][]>;
   /** total time span; the axis runs 0..steps-1 */
   steps: number;
   timeAxis?: TimeAxis;

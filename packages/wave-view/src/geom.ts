@@ -9,7 +9,7 @@
  * The caller translates each lane into place.
  */
 
-export type ChangeList = [number, number][];
+export type ChangeList = [number, number, number?][];
 
 export interface BitLaneGeom {
   /** horizontal level segments + transition edges: [x1,y1,x2,y2] quads */

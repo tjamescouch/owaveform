@@ -32,7 +32,7 @@ export function hasIcarus(): boolean {
   }
 }
 
-function valueAt(list: [number, number][] | undefined, t: number): number {
+function valueAt(list: [number, number, number?][] | undefined, t: number): number {
   if (!list) return 0;
   let v = 0;
   for (const [ct, cv] of list) {

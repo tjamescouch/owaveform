@@ -53,7 +53,8 @@ describe('signed arithmetic', () => {
         end
       endmodule
     `);
-    expect(sim.changes.get('blz') ?? []).toEqual([]);
+    // blz never leaves definite 0 (the seeded t=0 entry is its only change)
+    expect(sim.changes.get('blz')).toEqual([[0, 0, 0]]);
     expect((sim.changes.get('bgz') ?? []).pop()?.[1]).toBe(1);
   });
 });

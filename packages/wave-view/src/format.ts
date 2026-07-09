@@ -33,7 +33,7 @@ export function fmtDelta(delta: number, axis: TimeAxis = 'cycles'): string {
 }
 
 /** Value of a change list at time t (0 before the first change). */
-export function valueAt(list: [number, number][] | undefined, t: number): number {
+export function valueAt(list: [number, number, number?][] | undefined, t: number): number {
   if (!list || list.length === 0 || t < list[0][0]) return 0;
   let lo = 0,
     hi = list.length - 1;

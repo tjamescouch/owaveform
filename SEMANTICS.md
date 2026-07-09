@@ -8,17 +8,34 @@ documented here. The seed differential corpus lives in
 
 ## Value system
 
-- **2-state simulation.** No X/Z propagation. `x`/`z`/`?` digits in literals read as
-  `0` for value purposes; their bit positions are retained as don't-care masks used
-  only by `casez`/`casex` item constants. (D3 reserves an X/Z plane for v2.)
-- **All signals initialize to 0**, not X. An `always @(posedge rst)` still resets at
-  t=0 when the testbench (or the auto-driver) raises rst there, because 0→1 is a
-  posedge; under Icarus the equivalent X→1 transition is also a posedge, so the two
-  agree in practice. Designs that _read_ an uninitialized reg before writing it will
-  differ from 4-state simulators — initialize regs in an `initial` block.
+- **4-state simulation (D13, 2026-07-09).** Signals carry an x plane (`xmask`,
+  value bits are 0 there) beside the value plane; all non-wide signals initialize
+  to x and become definite on their first driven write. Operator rules follow
+  IEEE 1364: bitwise dominance (`0&x=0`, `1|x=1`), x-poisoned
+  arithmetic/relational/equality, definite case equality (`===`), unknown
+  `if`/`case`/loop conditions are not true (else/default runs), ternary under an
+  unknown condition does the LRM bitwise branch merge. Traces record
+  `[time, value, xmask]` with a seeded t=0 entry per signal; the VCD writer emits
+  `x` bits.
+- **Deliberate 2-state islands**, each folding x pessimistically (D13 stages B/C
+  shrink this list): function bodies (an x argument returns all-x without
+  executing the body), memories (uninitialized words read 0; an x-valued write
+  stores the value plane), wide (>32-bit) signals (initialize to 0, reads are
+  definite), write-side select indices (evaluated on the value plane),
+  `$display`/`$monitor` formatting and `$monitor` triggering (an x→0 transition
+  with an unchanged value plane doesn't print).
+- **z folds to x inside expressions.** True z survives only through the D11
+  z-lite path (whole-signal continuous assigns and their z-transparent shapes),
+  so outside that path `=== 1'bz` and `=== 1'bx` are indistinguishable, a
+  procedural assignment of a z literal stores x, and traces/VCD render z as x.
+  zmask-only transitions with an unchanged value plane still don't appear in
+  change lists (pre-existing D11 limitation).
+- **Comb loops that stabilize at x settle silently** (`a = ~b; b = a` stays x
+  forever), matching 4-state simulators; the loop guard still catches
+  definite-valued oscillation.
 - **32-bit evaluation.** All expressions evaluate in 32-bit unsigned arithmetic and
-  are masked to the LHS width on assignment and at sized literals / selects. Signal
-  widths > 32 are rejected at elaboration.
+  are masked to the LHS width on assignment and at sized literals / selects. Signals
+  wider than 32 bits are select-only (see CPU-milestone additions).
 - **Unsigned only.** No `signed` arithmetic; relationals and division are unsigned.
 - **Division/modulo by zero** yield `0` instead of X. **Shifts ≥ 32** yield `0`.
 - **Out-of-range bit selects** use JavaScript shift semantics (count mod 32) instead
@@ -31,7 +48,8 @@ documented here. The seed differential corpus lives in
   NBA region → next delta**. No inactive (`#0`) or monitor regions.
 - Behavioral processes are single-threaded: a process suspended at a `#n` delay
   ignores its sensitivity triggers until it completes (LRM-conformant).
-- Edge detection is on the LSB of the watched signal (LRM edge semantics, 2-state).
+- Edge detection is on the LSB of the watched signal over the {0, 1, x} lattice
+  (z counts as x): posedge = 0→1, 0→x, x→1; negedge mirrored (LRM Table 44).
 - `always @(*)` infers its sensitivity from the statically collected read set,
   including signals read inside called functions and memory words (whole-memory
   sensitivity, not per-word).
@@ -98,10 +116,13 @@ settle…`) and moves on instead of hanging.
 
 ## Execution modes (D5)
 
-- Default: expressions and function bodies compile to JS closures (`new Function`).
-- `interpret: true` runs the tree-walking reference evaluator. The two must agree —
-  enforced by agreement tests and by running the differential corpus in both modes.
-- Statement-level process compilation is future work (D8).
+- Since D13 the datapath (assignment RHS, conditions, case subjects/items) always
+  evaluates through the interpreted dual-plane evaluator (`eval4`) in both modes.
+- Default mode still compiles function bodies and index/monitor/display
+  expressions to JS closures (`new Function`); `interpret: true` interprets those
+  too. The two must agree — enforced by agreement tests and by running the
+  differential corpus in both modes.
+- Statement-level process compilation is future work (D8, plan §7.5).
 
 ## VCD import (Phase 2)
 
@@ -135,11 +156,11 @@ settle…`) and moves on instead of hanging.
   propagates through ids, selects, ternary branches, and concats — any other
   operator folds z bits to 0. Nets with multiple whole-signal drivers resolve
   per-bit (driven beats z; driven-vs-driven conflicts: last driver wins, no x).
-  Procedural assigns fold z to 0 (e.g. a `default: C = 16'bz` case arm writes 0).
-  `===`/`!==` compare value plus z/x pattern. `inout` ports alias both sides to
+  Since D13 the x plane rides beside the z-lite plane through resolution.
+  Procedural assigns store z literals as x (see Value system). `===`/`!==`
+  compare value plus the merged x/z pattern. `inout` ports alias both sides to
   one net and must connect to plain identifiers.
-- **First-write edges**: the first driven write to a signal fires edge listeners
-  under the 4-state x→value rule (x→0 negedge, x→1 posedge) even when the 2-state
-  value doesn't change — so `initial reset_n = 0` async-resets exactly like Icarus.
+- **First-write edges** (D11) are subsumed by D13 x-init: `initial reset_n = 0`
+  async-resets because the real x→0 transition is a negedge, exactly like Icarus.
 - **for/integer**: loops execute with a 1M-iteration guard; only
   `for (i = a; cond; i = expr)` form.

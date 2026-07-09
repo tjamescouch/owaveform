@@ -34,9 +34,8 @@ export interface Signal {
   value: number;
   /** bits currently at high-impedance (tristate nets only; value bits are 0 there) */
   zmask: number;
-  /** false until the first driven write — the first write fires edges per the
-   * 4-state x→value rule (x→0 negedge, x→1 posedge) like Icarus does */
-  written: boolean;
+  /** bits currently unknown (value bits are 0 there); all non-wide signals x-init */
+  xmask: number;
   /** word storage for widths > 32 (select-only access, see SEMANTICS.md) */
   wide: Uint32Array | null;
   /** wakeups registered by processes and continuous assigns */
@@ -114,11 +113,14 @@ export interface SimOptions {
   interpret?: boolean;
 }
 
+/** One trace entry: xmask is absent/0 when the value is fully defined. */
+export type Change = [time: number, value: number, xmask?: number];
+
 export interface SimResult {
   /** Dense per-time-unit value arrays (viewer compat; D4 change lists below). */
   trace: Map<string, number[]>;
-  /** Change lists: per-signal [time, value] pairs. */
-  changes: Map<string, [number, number][]>;
+  /** Change lists: per-signal [time, value, xmask] entries. */
+  changes: Map<string, Change[]>;
   clkName: string | undefined;
   rstName: string | undefined;
   inputs: string[];
