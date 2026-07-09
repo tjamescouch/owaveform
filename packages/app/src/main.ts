@@ -1,18 +1,12 @@
 import './style.css';
-import { parse } from '@owaveform/grammar';
+import { parse, SyntaxError as ParseError } from '@owaveform/grammar';
 import { elaborate, simulate } from '@owaveform/kernel';
-import { WaveView, type WaveSignal } from '@owaveform/wave-view';
+import { WaveView, type WaveSession, type WaveSignal } from '@owaveform/wave-view';
 import { VcdParser, type VcdDoc } from '@owaveform/vcd';
+import { compressToEncodedURIComponent, decompressFromEncodedURIComponent } from 'lz-string';
+import { createEditor } from './editor.js';
 
-const waveView = new WaveView(document.getElementById('wavePane')!);
-
-/* ---------- editor / run ---------- */
-const srcEl = document.getElementById('src') as HTMLTextAreaElement,
-  errEl = document.getElementById('parseErr')!,
-  consoleEl = document.getElementById('console')!,
-  statusEl = document.getElementById('status')!;
-
-srcEl.value = `// WAVE/FORM demo — counter, gray encoder, tiny FSM, PWM.
+const DEMO = `// WAVE/FORM demo — counter, gray encoder, tiny FSM, PWM.
 // clk & rst are driven automatically (rst high for 2 cycles).
 // Other inputs count cycles unless you drive them from logic.
 module top(input clk, input rst, input [3:0] duty);
@@ -39,31 +33,69 @@ module top(input clk, input rst, input [3:0] duty);
 endmodule
 `;
 
-srcEl.addEventListener('keydown', (e) => {
-  if (e.key === 'Tab') {
-    e.preventDefault();
-    const s = srcEl.selectionStart,
-      en = srcEl.selectionEnd;
-    srcEl.value = srcEl.value.slice(0, s) + '  ' + srcEl.value.slice(en);
-    srcEl.selectionStart = srcEl.selectionEnd = s + 2;
+const SESSION_KEY = 'owaveform:session';
+
+const waveView = new WaveView(document.getElementById('wavePane')!);
+
+const errEl = document.getElementById('parseErr')!,
+  consoleEl = document.getElementById('console')!,
+  statusEl = document.getElementById('status')!;
+
+/* ---------- boot source: #src= fragment > saved session > demo ---------- */
+function initialSource(): string {
+  const m = location.hash.match(/^#src=(.+)$/);
+  if (m) {
+    const src = decompressFromEncodedURIComponent(m[1]);
+    if (src) return src;
   }
-  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-    e.preventDefault();
-    run();
+  try {
+    const saved = localStorage.getItem(SESSION_KEY);
+    if (saved) return (JSON.parse(saved) as { source: string }).source || DEMO;
+  } catch {
+    /* ignore */
   }
-});
+  return DEMO;
+}
+
+const editor = createEditor(document.getElementById('editor')!, initialSource(), () => run());
 
 function setStatus(msg: string, cls?: string): void {
   statusEl.textContent = msg;
   statusEl.className = cls || '';
 }
 
+/* ---------- live lint ---------- */
+let lintTimer: ReturnType<typeof setTimeout> | undefined;
+editor.onChange(() => {
+  clearTimeout(lintTimer);
+  lintTimer = setTimeout(() => {
+    try {
+      parse(editor.getValue());
+      editor.setDiagnostics([]);
+    } catch (err) {
+      if (err instanceof ParseError && err.location) {
+        editor.setDiagnostics([
+          {
+            line: err.location.start.line,
+            column: err.location.start.column,
+            endLine: err.location.end.line,
+            endColumn: err.location.end.column,
+            message: err.message,
+          },
+        ]);
+      }
+    }
+  }, 300);
+});
+
+/* ---------- run ---------- */
 function run(): void {
   errEl.className = '';
   errEl.textContent = '';
   let ast;
   try {
-    ast = parse(srcEl.value);
+    ast = parse(editor.getValue());
+    editor.setDiagnostics([]);
   } catch (err: any) {
     const loc = err.location
       ? ` (line ${err.location.start.line}, col ${err.location.start.column})`
@@ -71,6 +103,18 @@ function run(): void {
     errEl.textContent = 'parse error' + loc + '\n' + err.message;
     errEl.className = 'show';
     setStatus('PARSE ERROR', 'err');
+    if (err.location) {
+      editor.setDiagnostics([
+        {
+          line: err.location.start.line,
+          column: err.location.start.column,
+          endLine: err.location.end.line,
+          endColumn: err.location.end.column,
+          message: err.message,
+        },
+      ]);
+      errEl.onclick = () => editor.focusLine(err.location.start.line, err.location.start.column);
+    }
     return;
   }
   try {
@@ -83,7 +127,6 @@ function run(): void {
       ),
     );
     const sim = simulate(design, { cycles, resetCycles: 2 });
-    // display order: clk, rst, other inputs, everything else in declaration order
     const rest = design.order.filter(
       (n) => n !== sim.clkName && n !== sim.rstName && !sim.inputs.includes(n),
     );
@@ -109,6 +152,7 @@ function run(): void {
       `${design.name}: ${names.length} sigs, ${cycles} cyc${w}`,
       sim.warnings.length ? 'err' : 'ok',
     );
+    autosave();
   } catch (err: any) {
     errEl.textContent = 'elaboration/simulation error:\n' + err.message;
     errEl.className = 'show';
@@ -119,7 +163,67 @@ function run(): void {
 document.getElementById('run')!.addEventListener('click', run);
 document.getElementById('fit')!.addEventListener('click', () => waveView.fit());
 
-/* ---------- open VCD ---------- */
+/* ---------- sessions (sidecar JSON + localStorage autosave) ---------- */
+interface SessionFile {
+  owaveform: 1;
+  source: string;
+  session: WaveSession;
+}
+
+function sessionSnapshot(): SessionFile {
+  return { owaveform: 1, source: editor.getValue(), session: waveView.getSession() };
+}
+
+function autosave(): void {
+  try {
+    localStorage.setItem(SESSION_KEY, JSON.stringify(sessionSnapshot()));
+  } catch {
+    /* storage full/blocked: fine */
+  }
+}
+
+// persist marker/radix/color/collapse changes, debounced
+let sessionTimer: ReturnType<typeof setTimeout> | undefined;
+waveView.onSessionChange = () => {
+  clearTimeout(sessionTimer);
+  sessionTimer = setTimeout(autosave, 400);
+};
+
+function restoreSession(s: SessionFile): void {
+  editor.setValue(s.source);
+  run();
+  waveView.setSession(s.session);
+}
+
+document.getElementById('saveSession')!.addEventListener('click', () => {
+  const blob = new Blob([JSON.stringify(sessionSnapshot(), null, 2)], {
+    type: 'application/json',
+  });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'design.owave.json';
+  a.click();
+  URL.revokeObjectURL(a.href);
+  setStatus('session saved', 'ok');
+});
+
+/* ---------- share URL ---------- */
+document.getElementById('share')!.addEventListener('click', () => {
+  const src = editor.getValue();
+  if (src.length > 30_000) {
+    setStatus('source too large to share via URL (~30 KB max)', 'err');
+    return;
+  }
+  const url = `${location.origin}${location.pathname}#src=${compressToEncodedURIComponent(src)}`;
+  const done = () => setStatus('share URL copied to clipboard', 'ok');
+  if (navigator.clipboard?.writeText) navigator.clipboard.writeText(url).then(done, done);
+  else {
+    history.replaceState(null, '', url);
+    done();
+  }
+});
+
+/* ---------- open VCD or session ---------- */
 function displayVcd(name: string, doc: VcdDoc): void {
   errEl.className = '';
   errEl.textContent = '';
@@ -148,7 +252,18 @@ function displayVcd(name: string, doc: VcdDoc): void {
   );
 }
 
-async function openVcdFile(file: File): Promise<void> {
+async function openFile(file: File): Promise<void> {
+  if (file.name.endsWith('.json')) {
+    try {
+      const s = JSON.parse(await file.text()) as SessionFile;
+      if (s.owaveform !== 1 || typeof s.source !== 'string') throw new Error('not a session file');
+      restoreSession(s);
+      setStatus(`session ${file.name} restored`, 'ok');
+    } catch (err: any) {
+      setStatus(`could not load ${file.name}: ${err.message}`, 'err');
+    }
+    return;
+  }
   setStatus(`reading ${file.name}…`);
   const parser = new VcdParser();
   const stream = (file as { stream?: () => ReadableStream<Uint8Array> }).stream?.();
@@ -170,7 +285,7 @@ async function openVcdFile(file: File): Promise<void> {
 const vcdInput = document.getElementById('vcdFile') as HTMLInputElement;
 document.getElementById('openVcd')!.addEventListener('click', () => vcdInput.click());
 vcdInput.addEventListener('change', () => {
-  if (vcdInput.files?.[0]) void openVcdFile(vcdInput.files[0]);
+  if (vcdInput.files?.[0]) void openFile(vcdInput.files[0]);
   vcdInput.value = '';
 });
 const wavePaneEl = document.getElementById('wavePane')!;
@@ -178,18 +293,18 @@ wavePaneEl.addEventListener('dragover', (e) => e.preventDefault());
 wavePaneEl.addEventListener('drop', (e) => {
   e.preventDefault();
   const f = e.dataTransfer?.files?.[0];
-  if (f) void openVcdFile(f);
+  if (f) void openFile(f);
 });
 
-// test hook for the headless boot suite (jsdom cannot drive file inputs)
-(window as unknown as Record<string, unknown>).__owaveformOpenVcdText = (
-  name: string,
-  text: string,
-) => {
+/* ---------- test hooks (jsdom cannot drive file inputs or CM) ---------- */
+const hooks = window as unknown as Record<string, unknown>;
+hooks.__owaveformOpenVcdText = (name: string, text: string) => {
   const p = new VcdParser();
   p.push(text);
   displayVcd(name, p.end());
 };
+hooks.__owaveformSetSource = (text: string) => editor.setValue(text);
+hooks.__owaveformGetSource = () => editor.getValue();
 
 /* ---------- pane resize ---------- */
 const dragbar = document.getElementById('dragbar')!,
@@ -211,4 +326,17 @@ window.addEventListener('mousemove', (e) => {
 window.addEventListener('resize', () => waveView.resize());
 
 /* ---------- boot ---------- */
+// capture the saved session BEFORE run() — run()'s autosave overwrites it
+let bootSession: SessionFile | null = null;
+try {
+  const saved = localStorage.getItem(SESSION_KEY);
+  if (saved && !location.hash.startsWith('#src=')) bootSession = JSON.parse(saved) as SessionFile;
+} catch {
+  /* ignore */
+}
 run();
+// restore viewer session state (order, radices, markers, zoom) after first run
+if (bootSession?.session && bootSession.source === editor.getValue()) {
+  waveView.setSession(bootSession.session);
+  autosave();
+}

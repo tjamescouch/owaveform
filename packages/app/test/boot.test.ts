@@ -82,10 +82,19 @@ describe('app boot', () => {
       endmodule`;
     (document.getElementById('run') as HTMLButtonElement).click();
     expect(document.getElementById('status')!.className).toBe('ok');
-    const rows = [...document.querySelectorAll('#gutterScroll .sigRow .nm')].map(
+    // hierarchical names render as a tree: scope header + leaf name
+    const scopes = [...document.querySelectorAll('#gutterScroll .scopeRow .nm')].map(
       (e) => e.textContent,
     );
-    expect(rows).toContain('u0.q');
+    expect(scopes).toContain('u0');
+    const leaves = [...document.querySelectorAll('#gutterScroll .sigRow[data-sig] .nm')].map(
+      (e) => e.textContent,
+    );
+    expect(leaves).toContain('q');
+    const full = [...document.querySelectorAll('#gutterScroll .sigRow[data-sig]')].map(
+      (e) => (e as HTMLElement).dataset.sig,
+    );
+    expect(full).toContain('u0.q');
   });
 
   it('opens a VCD document into the viewer (time axis)', () => {
@@ -107,10 +116,14 @@ b101 "
     const status = document.getElementById('status')!;
     expect(status.textContent).toContain('test.vcd: 2 sigs, 9 ticks @ 1ns');
     expect(status.className).toBe('ok');
-    const rows = [...document.querySelectorAll('#gutterScroll .sigRow .nm')].map(
-      (e) => e.textContent,
+    const rows = [...document.querySelectorAll('#gutterScroll .sigRow[data-sig]')].map(
+      (e) => (e as HTMLElement).dataset.sig,
     );
     expect(rows).toEqual(['tb.clk', 'tb.count']);
+    const scopes = [...document.querySelectorAll('#gutterScroll .scopeRow .nm')].map(
+      (e) => e.textContent,
+    );
+    expect(scopes).toEqual(['tb']);
     expect(document.getElementById('tCursor')!.textContent).toBe('—');
   });
 

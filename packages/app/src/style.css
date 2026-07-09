@@ -365,3 +365,156 @@ main {
     display: none;
   }
 }
+
+/* ---------- phase 3: gutter tree, filter, markers ---------- */
+#gutterHead {
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--line);
+}
+#sigFilter {
+  width: 100%;
+  background: var(--panel2);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 3px 8px;
+  font: inherit;
+  font-size: 11px;
+}
+#sigFilter:focus {
+  outline: 1px solid var(--blue);
+}
+#gutterScroll {
+  top: 33px;
+}
+.scopeRow {
+  cursor: pointer;
+  user-select: none;
+  color: var(--dim);
+}
+.scopeRow .tw {
+  width: 12px;
+  color: var(--faint);
+}
+.scopeRow .nm {
+  color: var(--dim);
+  letter-spacing: 0.06em;
+}
+.scopeRow:hover .nm {
+  color: var(--ink);
+}
+.sigRow .dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+  cursor: pointer;
+  background: var(--green);
+}
+.sigRow.sel {
+  background: rgba(134, 174, 255, 0.09);
+  box-shadow: inset 2px 0 0 var(--blue);
+}
+.sigRow[draggable='true'] {
+  cursor: grab;
+}
+#canvasWrap:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: -2px;
+}
+#markerPanel {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  background: rgba(16, 20, 27, 0.92);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-size: 11px;
+  z-index: 3;
+}
+#markerPanel table {
+  border-collapse: collapse;
+}
+#markerPanel th {
+  color: var(--faint);
+  font-weight: 500;
+  text-align: left;
+  padding: 0 8px 4px 0;
+  font-size: 10px;
+  letter-spacing: 0.1em;
+}
+#markerPanel td {
+  padding: 1px 8px 1px 0;
+  color: var(--ink);
+}
+#markerPanel td:first-child {
+  color: var(--pink);
+  font-weight: 700;
+}
+#markerPanel tr[data-m] {
+  cursor: pointer;
+}
+#markerPanel tr[data-m]:hover td {
+  color: var(--pink);
+}
+#markerPanel .mkClear {
+  margin-top: 6px;
+  background: transparent;
+  color: var(--dim);
+  border: 1px solid var(--line);
+  padding: 2px 8px;
+  font-size: 10px;
+}
+
+/* ---------- phase 3: editor host ---------- */
+#editor {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+#editor .cm-editor {
+  flex: 1;
+  min-width: 0;
+}
+#editor .cm-scroller {
+  overflow: auto;
+  line-height: 1.55;
+}
+#editor #src {
+  flex: 1;
+}
+
+/* ---------- phase 3: drag mode + zoom selection ---------- */
+#dragMode {
+  display: flex;
+  gap: 0;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  overflow: hidden;
+}
+#dragMode button {
+  background: transparent;
+  color: var(--dim);
+  border: none;
+  border-radius: 0;
+  padding: 2px 9px;
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.1em;
+}
+#dragMode button.on {
+  background: var(--panel2);
+  color: var(--blue);
+}
+#dragSel {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: rgba(134, 174, 255, 0.12);
+  border-left: 1px solid var(--blue);
+  border-right: 1px solid var(--blue);
+  pointer-events: none;
+  z-index: 2;
+}

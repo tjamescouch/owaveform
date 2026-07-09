@@ -23,8 +23,12 @@
       </div>
       <button id="run" title="Ctrl+Enter">RUN</button>
       <button id="fit" class="ghost">FIT</button>
-      <button id="openVcd" class="ghost" title="or drop a .vcd on the waveform">OPEN VCD</button>
-      <input id="vcdFile" type="file" accept=".vcd,.dump" hidden />
+      <button id="openVcd" class="ghost" title="VCD or session .json — or drop on the waveform">
+        OPEN
+      </button>
+      <button id="saveSession" class="ghost" title="download session sidecar JSON">SAVE</button>
+      <button id="share" class="ghost" title="copy URL with source embedded">SHARE</button>
+      <input id="vcdFile" type="file" accept=".vcd,.dump,.json" hidden />
       <div id="status"></div>
     </header>
     <main>
@@ -36,7 +40,7 @@
             $display</span
           >
         </div>
-        <textarea id="src" spellcheck="false" aria-label="Verilog source"></textarea>
+        <div id="editor" aria-label="Verilog source editor"></div>
         <pre id="console" aria-label="Simulation output"></pre>
         <div id="parseErr"></div>
       </section>

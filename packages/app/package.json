@@ -10,10 +10,18 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@codemirror/commands": "^6.10.4",
+    "@codemirror/language": "^6.12.4",
+    "@codemirror/legacy-modes": "^6.5.3",
+    "@codemirror/lint": "^6.9.7",
+    "@codemirror/state": "^6.7.1",
+    "@codemirror/view": "^6.43.6",
     "@owaveform/grammar": "workspace:*",
     "@owaveform/kernel": "workspace:*",
     "@owaveform/vcd": "workspace:^",
-    "@owaveform/wave-view": "workspace:*"
+    "@owaveform/wave-view": "workspace:*",
+    "codemirror": "^6.0.2",
+    "lz-string": "^1.5.0"
   },
   "devDependencies": {
     "jsdom": "^25.0.1",
