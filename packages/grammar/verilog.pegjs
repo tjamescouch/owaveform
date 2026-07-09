@@ -23,6 +23,19 @@
       }
     }
     const width = widthStr == null ? 32 : parseInt(widthStr, 10);
+    // left-extension: a leading x/z digit extends as x/z to the full width
+    if (radix !== 10) {
+      const bits = { 2: 1, 8: 3, 16: 4 }[radix];
+      const parsed = clean.length * bits;
+      const top = Math.min(width, 32);
+      if (parsed < top) {
+        let ext = 0;
+        for (let i = parsed; i < top; i++) ext = (ext | (1 << i)) >>> 0;
+        const first = clean[0];
+        if (first === "x" || first === "X") xmask = (xmask | ext) >>> 0;
+        else if (first === "z" || first === "Z" || first === "?") zmask = (zmask | ext) >>> 0;
+      }
+    }
     const node = { type: "num", width, value };
     if (xmask) node.xmask = xmask >>> 0;
     if (zmask) node.zmask = zmask >>> 0;
@@ -52,8 +65,8 @@ PortList
   / "(" _ ")" { return []; }
 
 PortItem
-  = dir:Direction __ kind:NetKind? _ range:Range? _ name:Ident
-    { return { type: "ansi", dir, kind: kind || null, range, name }; }
+  = dir:Direction __ kind:NetKind? _ sgn:(SIGNED __)? range:Range? _ name:Ident
+    { return { type: "ansi", dir, kind: kind || null, signed: !!sgn, range, name }; }
   / name:Ident { return { type: "plain", name }; }
 
 Direction = INPUT { return "input"; } / OUTPUT { return "output"; } / INOUT { return "inout"; }
@@ -70,12 +83,14 @@ ParamAssign
   = name:Ident _ "=" _ e:Expr { return { name, value: e }; }
 
 Decl
-  = dir:Direction __ kind:NetKind? _ range:Range? _ names:IdentList _ ";"
-    { return { type: "decl", dir, kind: kind || null, range, names }; }
-  / kind:NetKind _ range:Range? _ names:DeclAssignList _ ";"
-    { return { type: "decl", dir: null, kind, range,
+  = dir:Direction __ kind:NetKind? _ sgn:(SIGNED __)? range:Range? _ names:IdentList _ ";"
+    { return { type: "decl", dir, kind: kind || null, signed: !!sgn, range, names }; }
+  / kind:NetKind _ sgn:(SIGNED __)? range:Range? _ names:DeclAssignList _ ";"
+    { return { type: "decl", dir: null, kind, signed: !!sgn, range,
                names: names.map(n => n.name), inits: names,
                dims: names.map(n => n.dim || null) }; }
+  / INTEGER __ names:IdentList _ ";"
+    { return { type: "decl", dir: null, kind: "integer", signed: true, range: null, names }; }
 
 IdentList = head:Ident tail:(_ "," _ Ident)* { return [head, ...tail.map(t => t[3])]; }
 
@@ -98,6 +113,13 @@ AlwaysBlock
     { return { type: "always", sens, body, loc: location() }; }
   / ALWAYS _ body:DelayStmt
     { return { type: "always", sens: null, body, loc: location() }; }
+
+ForStmt
+  = FOR _ "(" _ init:ForAssign _ ";" _ cond:Expr _ ";" _ step:ForAssign _ ")" _ body:Stmt
+    { return { type: "for", init, cond, step, body, loc: location() }; }
+
+ForAssign
+  = lv:LValue _ "=" _ e:Expr { return { lv, expr: e }; }
 
 InitialBlock
   = INITIAL _ body:Stmt
@@ -142,6 +164,7 @@ Stmt
   = Block
   / IfStmt
   / CaseStmt
+  / ForStmt
   / DelayStmt
   / SysTaskStmt
   / lv:LValue _ "<=" _ e:Expr _ ";" { return { type: "nba", lv, expr: e, loc: location() }; }
@@ -182,7 +205,9 @@ LValue
   = name:Ident _ sel:Select? { return { name, sel }; }
 
 Select
-  = "[" _ msb:Expr _ ":" _ lsb:Expr _ "]" { return { type: "part", msb, lsb }; }
+  = "[" _ base:Expr _ "+:" _ width:Expr _ "]" { return { type: "plus", base, width }; }
+  / "[" _ base:Expr _ "-:" _ width:Expr _ "]" { return { type: "minus", base, width }; }
+  / "[" _ msb:Expr _ ":" _ lsb:Expr _ "]" { return { type: "part", msb, lsb }; }
   / "[" _ idx:Expr _ "]" { return { type: "bit", idx }; }
 
 // ---- expressions, low to high precedence ----
@@ -198,9 +223,9 @@ LogAnd = head:BitOr  tail:(_ "&&" _ BitOr)*  { return binfold(head, tail); }
 BitOr  = head:BitXor tail:(_ $("|" !"|") _ BitXor)* { return binfold(head, tail); }
 BitXor = head:BitAnd tail:(_ $("^" "~"?) _ BitAnd)* { return binfold(head, tail); }
 BitAnd = head:Equality tail:(_ $("&" !"&") _ Equality)* { return binfold(head, tail); }
-Equality = head:Relational tail:(_ $("==" / "!=") _ Relational)* { return binfold(head, tail); }
+Equality = head:Relational tail:(_ $("===" / "!==" / "==" / "!=") _ Relational)* { return binfold(head, tail); }
 Relational = head:Shift tail:(_ $("<=" / ">=" / ("<" !"<") / (">" !">")) _ Shift)* { return binfold(head, tail); }
-Shift = head:Additive tail:(_ $("<<" / ">>") _ Additive)* { return binfold(head, tail); }
+Shift = head:Additive tail:(_ $(">>>" / "<<<" / "<<" / ">>") _ Additive)* { return binfold(head, tail); }
 Additive = head:Mult tail:(_ $("+" / "-") _ Mult)* { return binfold(head, tail); }
 Mult = head:Unary tail:(_ $("*" / "/" / "%") _ Unary)* { return binfold(head, tail); }
 
@@ -220,7 +245,9 @@ ExprList
   = head:Expr tail:(_ "," _ Expr)* { return [head, ...tail.map(t => t[3])]; }
 
 Concat
-  = "{" _ head:Expr tail:(_ "," _ Expr)* _ "}"
+  = "{" _ n:Expr _ "{" _ head:Expr tail:(_ "," _ Expr)* _ "}" _ "}"
+    { return { type: "repl", count: n, parts: [head, ...tail.map(t => t[3])] }; }
+  / "{" _ head:Expr tail:(_ "," _ Expr)* _ "}"
     { return { type: "concat", parts: [head, ...tail.map(t => t[3])] }; }
 
 String
@@ -231,7 +258,7 @@ Number
     { return basedNum(width, base, digits); }
   / "'" base:[bBhHdDoO] _ digits:$[0-9a-fA-F_]+
     { return basedNum(null, base, digits); }
-  / digits:$([0-9][0-9_]*) { return { type: "num", width: 32, value: parseInt(digits.replace(/_/g, ""), 10) >>> 0 }; }
+  / digits:$([0-9][0-9_]*) { return { type: "num", width: 32, value: parseInt(digits.replace(/_/g, ""), 10) >>> 0, signed: true }; }
 
 Ident
   = !Keyword name:$([a-zA-Z_][a-zA-Z0-9_$]*) { return name; }
@@ -242,7 +269,7 @@ Keyword
     / "assign" / "always" / "initial" / "begin"
     / "if" / "else" / "posedge" / "negedge" / "or"
     / "parameter" / "localparam" / "casez" / "casex" / "case" / "default"
-    / "function") !IdChar
+    / "function" / "signed" / "integer" / "for") !IdChar
 
 IdChar = [a-zA-Z0-9_$]
 
@@ -272,6 +299,9 @@ ENDCASE = "endcase" !IdChar
 DEFAULT = "default" !IdChar
 FUNCTION = "function" !IdChar
 ENDFUNCTION = "endfunction" !IdChar
+SIGNED = "signed" !IdChar
+INTEGER = "integer" !IdChar
+FOR = "for" !IdChar
 
 _  = (WS / Comment)*
 __ = (WS / Comment)+

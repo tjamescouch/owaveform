@@ -65,8 +65,11 @@ describe('grammar acceptance (Phase 0 subset)', () => {
     ]);
   });
 
-  it('rejects replication (outside the subset, see SEMANTICS.md)', () => {
-    expect(() => wrap(`assign y = {4{1'b1}};`)).toThrow();
+  it('parses replication (sign-extension idiom)', () => {
+    const m = wrap(`assign y = {{8{instr[7]}}, instr[7:0]};`);
+    const cat = (m.items[0] as Assign).expr as { type: string; parts: unknown[] };
+    expect(cat.type).toBe('concat');
+    expect(cat.parts[0]).toMatchObject({ type: 'repl', count: { type: 'num', value: 8 } });
   });
 
   it('parses concat and reduction (supported subset)', () => {
@@ -282,5 +285,51 @@ describe('grammar Phase 1: sensitivity, memories, functions', () => {
     expect(f).toMatchObject({ type: 'function', name: 'gray' });
     expect(f.inputs).toMatchObject([{ name: 'v' }]);
     expect((m.items[1] as Assign).expr).toMatchObject({ type: 'call', name: 'gray' });
+  });
+});
+
+describe('grammar CPU milestone: signed, selects, loops, case equality', () => {
+  it('parses signed ports and >>> arithmetic shift', () => {
+    const m = first(`module alu(input signed [15:0] A, output reg [15:0] C);
+      always @(*) C = A >>> 1;
+    endmodule`);
+    expect(m.ports[0]).toMatchObject({ type: 'ansi', signed: true });
+    const always = m.items[0] as Always;
+    expect((always.body as Ba).expr).toMatchObject({ type: 'bin', op: '>>>' });
+  });
+
+  it('parses indexed part-selects on both sides', () => {
+    const m = wrap(`always @(posedge clk) register[16*addr +: 16] <= data;
+      assign d1 = register[16*a1 +: 16];
+      assign d2 = w[15 -: 8];`);
+    const nba = (m.items[0] as Always).body as Nba;
+    expect(nba.lv.sel).toMatchObject({ type: 'plus', width: { type: 'num', value: 16 } });
+    expect((m.items[1] as Assign).expr).toMatchObject({ type: 'sel', sel: { type: 'plus' } });
+    expect((m.items[2] as Assign).expr).toMatchObject({ type: 'sel', sel: { type: 'minus' } });
+  });
+
+  it('parses integer declarations and for loops', () => {
+    const m = wrap(`integer i;
+      initial begin
+        for (i = 0; i < 256; i = i + 1) mem[i] = 0;
+      end`);
+    expect(m.items[0]).toMatchObject({ type: 'decl', kind: 'integer', signed: true });
+    const blk = (m.items[1] as Initial).body as Block;
+    expect(blk.stmts[0]).toMatchObject({
+      type: 'for',
+      init: { lv: { name: 'i' } },
+      cond: { type: 'bin', op: '<' },
+    });
+  });
+
+  it('parses case equality with z literals', () => {
+    const m = wrap(`assign driven = data !== 16'bz;\nassign same = a === b;`);
+    expect((m.items[0] as Assign).expr).toMatchObject({ type: 'bin', op: '!==' });
+    expect((m.items[1] as Assign).expr).toMatchObject({ type: 'bin', op: '===' });
+  });
+
+  it('keeps signed/integer/for out of identifiers', () => {
+    const m = wrap('assign signed_x = for_now + integer_ish;');
+    expect((m.items[0] as Assign).lv.name).toBe('signed_x');
   });
 });

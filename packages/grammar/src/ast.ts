@@ -30,6 +30,7 @@ export interface AnsiPort {
   type: 'ansi';
   dir: Direction;
   kind: NetKind | null;
+  signed?: boolean;
   range: Range | null;
   name: string;
 }
@@ -54,7 +55,8 @@ export interface ParamDecl {
 export interface Decl {
   type: 'decl';
   dir: Direction | null;
-  kind: NetKind | null;
+  kind: NetKind | 'integer' | null;
+  signed?: boolean;
   range: Range | null;
   names: string[];
   inits?: { name: string; init: Expr | null; dim?: Range | null }[];
@@ -116,7 +118,16 @@ export interface Conn {
   expr: Expr | null;
 }
 
-export type Stmt = Block | If | Case | Delay | SysCall | Nba | Ba;
+export type Stmt = Block | If | Case | For | Delay | SysCall | Nba | Ba;
+
+export interface For {
+  type: 'for';
+  init: { lv: LValue; expr: Expr };
+  cond: Expr;
+  step: { lv: LValue; expr: Expr };
+  body: Stmt;
+  loc: Loc;
+}
 
 export interface Block {
   type: 'block';
@@ -176,7 +187,21 @@ export interface LValue {
   sel: Select | null;
 }
 
-export type Select = PartSelect | BitSelect;
+export type Select = PartSelect | BitSelect | PlusSelect | MinusSelect;
+
+/** indexed part-select base +: width (width constant) */
+export interface PlusSelect {
+  type: 'plus';
+  base: Expr;
+  width: Expr;
+}
+
+/** indexed part-select base -: width (width constant) */
+export interface MinusSelect {
+  type: 'minus';
+  base: Expr;
+  width: Expr;
+}
 
 export interface PartSelect {
   type: 'part';
@@ -194,12 +219,21 @@ export interface Range {
   lsb: Expr;
 }
 
-export type Expr = Num | Id | Sel | Unary | Binary | Cond | Concat | Call | Sys;
+export type Expr = Num | Id | Sel | Unary | Binary | Cond | Concat | Repl | Call | Sys;
+
+/** replication {count{parts}} — count must be elaboration-constant */
+export interface Repl {
+  type: 'repl';
+  count: Expr;
+  parts: Expr[];
+}
 
 export interface Num {
   type: 'num';
   width: number;
   value: number;
+  /** plain decimal literals are signed per Verilog-2001 */
+  signed?: boolean;
   /** Bits written as x (casex don't-care). Present only when nonzero. */
   xmask?: number;
   /** Bits written as z or ? (casez/casex don't-care). Present only when nonzero. */
