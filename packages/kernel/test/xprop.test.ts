@@ -145,6 +145,36 @@ describe('x-init and propagation', () => {
   });
 });
 
+describe('stuck-x clock diagnosis', () => {
+  it('warns when a testbench-driven clock never leaves x', () => {
+    const sim = run(`
+      module tb;
+        reg clk;
+        reg [3:0] q;
+        initial q = 0;
+        always #1 clk = ~clk;
+        always @(posedge clk) q <= q + 1;
+      endmodule
+    `);
+    expect(sim.warnings.join(' ')).toMatch(/clock 'clk' is x/);
+    expect(last(sim, 'q')).toEqual([0, 0, 0]); // never counted
+  });
+
+  it('does not warn when the testbench initializes the clock', () => {
+    const sim = run(`
+      module tb;
+        reg clk;
+        reg [3:0] q;
+        initial begin clk = 0; q = 0; #10 $finish; end
+        always #1 clk = ~clk;
+        always @(posedge clk) q <= q + 1;
+      endmodule
+    `);
+    expect(sim.warnings).toEqual([]);
+    expect(last(sim, 'q')[1]).toBeGreaterThan(0);
+  });
+});
+
 describe('x-propagation vs Icarus (control-flow visible)', () => {
   it.skipIf(!hasIcarus())('agrees with Icarus where x steers control flow', () => {
     const src = `

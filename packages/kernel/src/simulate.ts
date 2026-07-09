@@ -71,6 +71,14 @@ export function simulate(design: Design, opts: SimOptions = {}): SimResult {
     kernel.warnings.push(`testbench still running at t=${maxTime} — stopped (no $finish?)`);
   }
 
+  // a testbench-driven clock that ends x has almost certainly never been
+  // initialized — the whole design silently freezes (D13); say so
+  if (clkName && tbWrites.has(clkName) && (S[clkName].xmask & 1) !== 0) {
+    kernel.warnings.push(
+      `clock '${clkName}' is x at the end of simulation — initialize it in your testbench (initial ${clkName} = 0;)`,
+    );
+  }
+
   // dense per-time-unit trace (viewer compat) from the change lists
   const trace = new Map<string, number[]>();
   for (const name of design.order) {
