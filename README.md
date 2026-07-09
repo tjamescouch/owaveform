@@ -16,10 +16,12 @@ pasted straight into the editor — output matches Icarus Verilog exactly._
 
 ## Highlights
 
-- **Event-driven 2-state kernel** (~500k cycles/s) with parameters, hierarchy,
-  memories, functions, `initial`/`#n` testbenches, tristate `inout` buses,
-  `signed` arithmetic, and `` `define``/`` `include`` preprocessing —
-  every deviation from IEEE 1364 documented in [SEMANTICS.md](SEMANTICS.md)
+- **Event-driven 4-state kernel** (~400k cycles/s) with X propagation —
+  uninitialized regs read x, render red in the viewer, and answer "why is my
+  output x?" honestly — plus parameters, hierarchy, memories, functions,
+  `initial`/`#n` testbenches, tristate `inout` buses, `signed` arithmetic, and
+  `` `define``/`` `include`` preprocessing — every deviation from IEEE 1364
+  documented in [SEMANTICS.md](SEMANTICS.md)
 - **Icarus Verilog as the oracle**: a 200-seed differential fuzz corpus and
   per-feature diff tests run in CI; 500 random cases fuzz nightly
 - **Viewer built for scale**: windowed LOD rendering (1M transitions / 500
