@@ -2,13 +2,49 @@
   function binfold(head, tail) {
     return tail.reduce((l, t) => ({ type: "bin", op: t[1], l, r: t[3] }), head);
   }
+  // Parse a based literal, tracking x/z/? digits as don't-care masks
+  // (used by casez/casex; value bits read as 0 — 2-state, see SEMANTICS.md).
+  function basedNum(widthStr, base, digits) {
+    const radix = { b: 2, h: 16, d: 10, o: 8 }[base.toLowerCase()];
+    const clean = digits.replace(/_/g, "");
+    let value = 0, xmask = 0, zmask = 0;
+    if (radix === 10) {
+      value = parseInt(clean.replace(/[xXzZ?]/g, "0"), 10) >>> 0;
+    } else {
+      const bits = { 2: 1, 8: 3, 16: 4 }[radix];
+      const full = (1 << bits) - 1;
+      for (const ch of clean) {
+        const isX = ch === "x" || ch === "X";
+        const isZ = ch === "z" || ch === "Z" || ch === "?";
+        const d = isX || isZ ? 0 : parseInt(ch, radix);
+        value = (((value << bits) >>> 0) | d) >>> 0;
+        xmask = (((xmask << bits) >>> 0) | (isX ? full : 0)) >>> 0;
+        zmask = (((zmask << bits) >>> 0) | (isZ ? full : 0)) >>> 0;
+      }
+    }
+    const width = widthStr == null ? 32 : parseInt(widthStr, 10);
+    const node = { type: "num", width, value };
+    if (xmask) node.xmask = xmask >>> 0;
+    if (zmask) node.zmask = zmask >>> 0;
+    return node;
+  }
 }
 
-Start = _ m:Module _ { return m; }
+Start
+  = _ modules:(Module _)+
+    { return { type: "design", modules: modules.map(m => m[0]) }; }
 
 Module
-  = MODULE __ name:Ident _ ports:PortList? _ ";" _ items:(Item _)* ENDMODULE
-    { return { type: "module", name, ports: ports || [], items: items.map(i => i[0]) }; }
+  = MODULE __ name:Ident _ params:ParamHeader? _ ports:PortList? _ ";" _ items:(Item _)* ENDMODULE
+    { return { type: "module", name, params: params || [], ports: ports || [], items: items.map(i => i[0]) }; }
+
+ParamHeader
+  = "#" _ "(" _ head:HeaderParam tail:(_ "," _ HeaderParam)* _ ")"
+    { return [head, ...tail.map(t => t[3])]; }
+
+HeaderParam
+  = (PARAMETER __)? range:Range? _ name:Ident _ "=" _ e:Expr
+    { return { name, value: e }; }
 
 PortList
   = "(" _ head:PortItem tail:(_ "," _ PortItem)* _ ")"
@@ -23,20 +59,31 @@ PortItem
 Direction = INPUT { return "input"; } / OUTPUT { return "output"; } / INOUT { return "inout"; }
 NetKind = WIRE { return "wire"; } / REG { return "reg"; }
 
-Item = Decl / AssignStmt / AlwaysBlock
+Item = ParamItem / Decl / AssignStmt / AlwaysBlock / InitialBlock / FunctionDecl / Instantiation
+
+ParamItem
+  = kind:(PARAMETER { return "parameter"; } / LOCALPARAM { return "localparam"; })
+    _ range:Range? _ head:ParamAssign tail:(_ "," _ ParamAssign)* _ ";"
+    { return { type: "paramdecl", kind, range, params: [head, ...tail.map(t => t[3])] }; }
+
+ParamAssign
+  = name:Ident _ "=" _ e:Expr { return { name, value: e }; }
 
 Decl
   = dir:Direction __ kind:NetKind? _ range:Range? _ names:IdentList _ ";"
     { return { type: "decl", dir, kind: kind || null, range, names }; }
   / kind:NetKind _ range:Range? _ names:DeclAssignList _ ";"
-    { return { type: "decl", dir: null, kind, range, names: names.map(n => n.name), inits: names }; }
+    { return { type: "decl", dir: null, kind, range,
+               names: names.map(n => n.name), inits: names,
+               dims: names.map(n => n.dim || null) }; }
 
 IdentList = head:Ident tail:(_ "," _ Ident)* { return [head, ...tail.map(t => t[3])]; }
 
 DeclAssignList
   = head:DeclAssign tail:(_ "," _ DeclAssign)* { return [head, ...tail.map(t => t[3])]; }
 DeclAssign
-  = name:Ident _ "=" _ e:Expr { return { name, init: e }; }
+  = name:Ident _ dim:Range !(_ "=") { return { name, init: null, dim }; }
+  / name:Ident _ "=" _ e:Expr { return { name, init: e }; }
   / name:Ident { return { name, init: null }; }
 
 Range
@@ -47,16 +94,56 @@ AssignStmt
     { return { type: "assign", lv, expr: e, loc: location() }; }
 
 AlwaysBlock
-  = ALWAYS _ "@" _ "(" _ head:SensItem tail:(_ (OR / ",") _ SensItem)* _ ")" _ body:Stmt
-    { return { type: "always", sens: [head, ...tail.map(t => t[3])], body, loc: location() }; }
+  = ALWAYS _ "@" _ sens:SensSpec _ body:Stmt
+    { return { type: "always", sens, body, loc: location() }; }
+  / ALWAYS _ body:DelayStmt
+    { return { type: "always", sens: null, body, loc: location() }; }
+
+InitialBlock
+  = INITIAL _ body:Stmt
+    { return { type: "initial", body, loc: location() }; }
+
+SensSpec
+  = "(" _ "*" _ ")" { return "*"; }
+  / "*" { return "*"; }
+  / "(" _ head:SensItem tail:(_ (OR / ",") _ SensItem)* _ ")"
+    { return [head, ...tail.map(t => t[3])]; }
 
 SensItem
   = edge:(POSEDGE { return "posedge"; } / NEGEDGE { return "negedge"; }) __ sig:Ident
     { return { edge, sig }; }
+  / sig:Ident { return { edge: null, sig }; }
+
+FunctionDecl
+  = FUNCTION _ range:Range? _ name:Ident _ ";" _ inputs:(FuncInput _)* body:Stmt _ ENDFUNCTION
+    { return { type: "function", name, range,
+               inputs: inputs.flatMap(i => i[0]), body, loc: location() }; }
+
+FuncInput
+  = INPUT __ range:Range? _ names:IdentList _ ";"
+    { return names.map(n => ({ name: n, range })); }
+
+Instantiation
+  = mod:Ident _ params:ParamOverride? _ inst:Ident _ "(" _ conns:ConnList? _ ")" _ ";"
+    { return { type: "inst", mod, inst, params: params || [], conns: conns || [], loc: location() }; }
+
+ParamOverride
+  = "#" _ "(" _ head:Conn tail:(_ "," _ Conn)* _ ")"
+    { return [head, ...tail.map(t => t[3])]; }
+
+ConnList
+  = head:Conn tail:(_ "," _ Conn)* { return [head, ...tail.map(t => t[3])]; }
+
+Conn
+  = "." _ name:Ident _ "(" _ e:Expr? _ ")" { return { name, expr: e || null }; }
+  / e:Expr { return { name: null, expr: e }; }
 
 Stmt
   = Block
   / IfStmt
+  / CaseStmt
+  / DelayStmt
+  / SysTaskStmt
   / lv:LValue _ "<=" _ e:Expr _ ";" { return { type: "nba", lv, expr: e, loc: location() }; }
   / lv:LValue _ "=" !"=" _ e:Expr _ ";" { return { type: "ba", lv, expr: e, loc: location() }; }
 
@@ -66,6 +153,30 @@ Block
 IfStmt
   = IF _ "(" _ c:Expr _ ")" _ t:Stmt f:(_ ELSE _ Stmt)?
     { return { type: "if", cond: c, then: t, else: f ? f[3] : null }; }
+
+CaseStmt
+  = kind:(CASEZ { return "casez"; } / CASEX { return "casex"; } / CASE { return "case"; })
+    _ "(" _ subject:Expr _ ")" _ items:(CaseItem _)+ ENDCASE
+    { return { type: "case", kind, subject, items: items.map(i => i[0]), loc: location() }; }
+
+CaseItem
+  = DEFAULT _ ":"? _ s:Stmt { return { exprs: null, body: s }; }
+  / head:Expr tail:(_ "," _ Expr)* _ ":" _ s:Stmt
+    { return { exprs: [head, ...tail.map(t => t[3])], body: s }; }
+
+DelayStmt
+  = "#" _ n:$[0-9]+ _ ";" { return { type: "delay", n: parseInt(n, 10), stmt: null }; }
+  / "#" _ n:$[0-9]+ _ s:Stmt { return { type: "delay", n: parseInt(n, 10), stmt: s }; }
+
+SysTaskStmt
+  = "$" name:Ident _ args:SysArgs? _ ";"
+    { return { type: "syscall", name, args: args || [], loc: location() }; }
+
+SysArgs
+  = "(" _ head:SysArg tail:(_ "," _ SysArg)* _ ")" { return [head, ...tail.map(t => t[3])]; }
+  / "(" _ ")" { return []; }
+
+SysArg = String / Expr
 
 LValue
   = name:Ident _ sel:Select? { return { name, sel }; }
@@ -101,33 +212,37 @@ Primary
   = Number
   / Concat
   / "(" _ e:Expr _ ")" { return e; }
+  / "$" name:Ident { return { type: "sys", name }; }
+  / name:Ident _ "(" _ args:ExprList? _ ")" { return { type: "call", name, args: args || [] }; }
   / name:Ident _ sel:Select? { return sel ? { type: "sel", name, sel } : { type: "id", name }; }
+
+ExprList
+  = head:Expr tail:(_ "," _ Expr)* { return [head, ...tail.map(t => t[3])]; }
 
 Concat
   = "{" _ head:Expr tail:(_ "," _ Expr)* _ "}"
     { return { type: "concat", parts: [head, ...tail.map(t => t[3])] }; }
 
+String
+  = '"' chars:$[^"]* '"' { return { type: "str", value: chars }; }
+
 Number
   = width:$[0-9]+ _ "'" base:[bBhHdDoO] _ digits:$[0-9a-fA-FxXzZ_?]+
-    {
-      const radix = { b: 2, h: 16, d: 10, o: 8 }[base.toLowerCase()];
-      const clean = digits.replace(/[_?]/g, "").replace(/[xXzZ]/g, "0");
-      return { type: "num", width: parseInt(width, 10), value: parseInt(clean, radix) >>> 0 };
-    }
+    { return basedNum(width, base, digits); }
   / "'" base:[bBhHdDoO] _ digits:$[0-9a-fA-F_]+
-    {
-      const radix = { b: 2, h: 16, d: 10, o: 8 }[base.toLowerCase()];
-      return { type: "num", width: 32, value: parseInt(digits.replace(/_/g, ""), radix) >>> 0 };
-    }
-  / digits:$[0-9][0-9_]* { return { type: "num", width: 32, value: parseInt(digits.replace(/_/g, ""), 10) >>> 0 }; }
+    { return basedNum(null, base, digits); }
+  / digits:$([0-9][0-9_]*) { return { type: "num", width: 32, value: parseInt(digits.replace(/_/g, ""), 10) >>> 0 }; }
 
 Ident
   = !Keyword name:$([a-zA-Z_][a-zA-Z0-9_$]*) { return name; }
 
 Keyword
-  = ("module" / "endmodule" / "input" / "output" / "inout" / "wire" / "reg"
-    / "assign" / "always" / "begin" / "end" / "if" / "else"
-    / "posedge" / "negedge" / "or") !IdChar
+  = ("endmodule" / "endfunction" / "endcase" / "end"
+    / "module" / "input" / "output" / "inout" / "wire" / "reg"
+    / "assign" / "always" / "initial" / "begin"
+    / "if" / "else" / "posedge" / "negedge" / "or"
+    / "parameter" / "localparam" / "casez" / "casex" / "case" / "default"
+    / "function") !IdChar
 
 IdChar = [a-zA-Z0-9_$]
 
@@ -140,6 +255,7 @@ WIRE = "wire" !IdChar
 REG = "reg" !IdChar
 ASSIGN = "assign" !IdChar
 ALWAYS = "always" !IdChar
+INITIAL = "initial" !IdChar
 BEGIN = "begin" !IdChar
 END = "end" !IdChar
 IF = "if" !IdChar
@@ -147,6 +263,15 @@ ELSE = "else" !IdChar
 POSEDGE = "posedge" !IdChar
 NEGEDGE = "negedge" !IdChar
 OR = "or" !IdChar
+PARAMETER = "parameter" !IdChar
+LOCALPARAM = "localparam" !IdChar
+CASE = "case" !IdChar
+CASEZ = "casez" !IdChar
+CASEX = "casex" !IdChar
+ENDCASE = "endcase" !IdChar
+DEFAULT = "default" !IdChar
+FUNCTION = "function" !IdChar
+ENDFUNCTION = "endfunction" !IdChar
 
 _  = (WS / Comment)*
 __ = (WS / Comment)+

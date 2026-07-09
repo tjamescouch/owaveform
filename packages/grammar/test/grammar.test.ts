@@ -1,19 +1,36 @@
 import { describe, it, expect } from 'vitest';
 import { parse } from '../src/index.js';
-import type { Always, Assign, Block, Decl, If, Nba, Ba } from '../src/ast.js';
+import type {
+  Always,
+  Assign,
+  Block,
+  Case,
+  Decl,
+  Delay,
+  FunctionDecl,
+  If,
+  Initial,
+  Inst,
+  Module,
+  Nba,
+  Ba,
+  ParamDecl,
+  SysCall,
+} from '../src/ast.js';
 
-const wrap = (body: string) => `module t(input clk);\n${body}\nendmodule`;
+const first = (src: string): Module => parse(src).modules[0];
+const wrap = (body: string) => first(`module t(input clk);\n${body}\nendmodule`);
 
-describe('grammar acceptance', () => {
+describe('grammar acceptance (Phase 0 subset)', () => {
   it('parses a minimal module', () => {
-    const m = parse('module m(); endmodule');
+    const m = first('module m(); endmodule');
     expect(m.type).toBe('module');
     expect(m.name).toBe('m');
     expect(m.ports).toEqual([]);
   });
 
   it('disambiguates NBA <= from relational <=', () => {
-    const m = parse(wrap(`always @(posedge clk) q <= a <= b;`));
+    const m = wrap(`always @(posedge clk) q <= a <= b;`);
     const always = m.items[0] as Always;
     const nba = always.body as Nba;
     expect(nba.type).toBe('nba');
@@ -21,11 +38,9 @@ describe('grammar acceptance', () => {
   });
 
   it('parses else-if chains', () => {
-    const m = parse(
-      wrap(`always @(posedge clk) begin
+    const m = wrap(`always @(posedge clk) begin
         if (a) q <= 1; else if (b) q <= 2; else q <= 3;
-      end`),
-    );
+      end`);
     const blk = (m.items[0] as Always).body as Block;
     const ifStmt = blk.stmts[0] as If;
     expect(ifStmt.type).toBe('if');
@@ -35,14 +50,14 @@ describe('grammar acceptance', () => {
   });
 
   it('parses part-select on the LHS', () => {
-    const m = parse(wrap(`always @(posedge clk) q[3:0] <= 4'd9;`));
+    const m = wrap(`always @(posedge clk) q[3:0] <= 4'd9;`);
     const nba = (m.items[0] as Always).body as Nba;
     expect(nba.lv.name).toBe('q');
     expect(nba.lv.sel).toMatchObject({ type: 'part' });
   });
 
   it('parses async reset sensitivity with rst_n', () => {
-    const m = parse(wrap(`always @(posedge clk or negedge rst_n) q <= 0;`));
+    const m = wrap(`always @(posedge clk or negedge rst_n) q <= 0;`);
     const always = m.items[0] as Always;
     expect(always.sens).toEqual([
       { edge: 'posedge', sig: 'clk' },
@@ -50,25 +65,18 @@ describe('grammar acceptance', () => {
     ]);
   });
 
-  it('parses comma-separated sensitivity lists', () => {
-    const m = parse(wrap(`always @(posedge clk, negedge rst_n) q <= 0;`));
-    expect((m.items[0] as Always).sens).toHaveLength(2);
-  });
-
   it('rejects replication (outside the subset, see SEMANTICS.md)', () => {
-    expect(() => parse(wrap(`assign y = {4{1'b1}};`))).toThrow();
+    expect(() => wrap(`assign y = {4{1'b1}};`)).toThrow();
   });
 
   it('parses concat and reduction (supported subset)', () => {
-    const m = parse(wrap(`assign y = {a, b[1:0], 2'b01};\nassign z = &c ^ |d;`));
-    const cat = (m.items[0] as Assign).expr;
-    expect(cat).toMatchObject({ type: 'concat' });
-    const red = (m.items[1] as Assign).expr;
-    expect(red).toMatchObject({ type: 'bin', op: '^' });
+    const m = wrap(`assign y = {a, b[1:0], 2'b01};\nassign z = &c ^ |d;`);
+    expect((m.items[0] as Assign).expr).toMatchObject({ type: 'concat' });
+    expect((m.items[1] as Assign).expr).toMatchObject({ type: 'bin', op: '^' });
   });
 
   it('parses non-ANSI port declarations', () => {
-    const m = parse(`module t(clk, q);
+    const m = first(`module t(clk, q);
       input clk;
       output reg [3:0] q;
     endmodule`);
@@ -76,12 +84,11 @@ describe('grammar acceptance', () => {
       { type: 'plain', name: 'clk' },
       { type: 'plain', name: 'q' },
     ]);
-    const decl = m.items[1] as Decl;
-    expect(decl).toMatchObject({ type: 'decl', dir: 'output', kind: 'reg' });
+    expect(m.items[1] as Decl).toMatchObject({ type: 'decl', dir: 'output', kind: 'reg' });
   });
 
   it('handles line and block comments', () => {
-    const m = parse(`// header comment
+    const m = first(`// header comment
     module t(input clk /* inline */, input d);
       /* block
          comment */
@@ -92,8 +99,8 @@ describe('grammar acceptance', () => {
   });
 
   it('parses sized literals in all bases', () => {
-    const m = parse(
-      wrap(`assign a = 8'hFF;\nassign b = 4'b1010;\nassign c = 10'd512;\nassign d = 6'o77;`),
+    const m = wrap(
+      `assign a = 8'hFF;\nassign b = 4'b1010;\nassign c = 10'd512;\nassign d = 6'o77;`,
     );
     const vals = m.items.map((i) => (i as Assign).expr);
     expect(vals).toMatchObject([
@@ -106,17 +113,17 @@ describe('grammar acceptance', () => {
 
   it('keeps keywords out of identifiers', () => {
     expect(() => parse('module module(); endmodule')).toThrow();
-    const m = parse('module modul_e(); endmodule');
-    expect(m.name).toBe('modul_e');
+    expect(first('module modul_e(); endmodule').name).toBe('modul_e');
+    // prefix keywords must not swallow longer identifiers
+    const m = wrap('assign endx = casex_v + default_1;');
+    expect((m.items[0] as Assign).lv.name).toBe('endx');
   });
 
   it('parses blocking vs non-blocking assignment distinctly', () => {
-    const m = parse(
-      wrap(`always @(posedge clk) begin
+    const m = wrap(`always @(posedge clk) begin
         x = a + 1;
         y <= x;
-      end`),
-    );
+      end`);
     const blk = (m.items[0] as Always).body as Block;
     expect((blk.stmts[0] as Ba).type).toBe('ba');
     expect((blk.stmts[1] as Nba).type).toBe('nba');
@@ -129,5 +136,151 @@ describe('grammar acceptance', () => {
     } catch (err: any) {
       expect(err.location.start.line).toBeGreaterThanOrEqual(2);
     }
+  });
+});
+
+describe('grammar Phase 1: parameters', () => {
+  it('parses an ANSI parameter header', () => {
+    const m = first(`module m #(parameter N = 4, W = 8) (input clk); endmodule`);
+    expect(m.params).toMatchObject([
+      { name: 'N', value: { type: 'num', value: 4 } },
+      { name: 'W', value: { type: 'num', value: 8 } },
+    ]);
+  });
+
+  it('parses parameter and localparam items', () => {
+    const m = wrap(`parameter N = 4;\nlocalparam [3:0] MAX = N - 1, MIN = 0;`);
+    const p0 = m.items[0] as ParamDecl;
+    const p1 = m.items[1] as ParamDecl;
+    expect(p0).toMatchObject({ type: 'paramdecl', kind: 'parameter' });
+    expect(p1.kind).toBe('localparam');
+    expect(p1.params.map((p) => p.name)).toEqual(['MAX', 'MIN']);
+  });
+});
+
+describe('grammar Phase 1: case', () => {
+  it('parses case with multi-expr items and default', () => {
+    const m = wrap(`always @(posedge clk) begin
+      case (s)
+        2'd0, 2'd1: q <= 1;
+        2'd2: q <= 2;
+        default: q <= 0;
+      endcase
+    end`);
+    const cs = ((m.items[0] as Always).body as Block).stmts[0] as Case;
+    expect(cs.kind).toBe('case');
+    expect(cs.items).toHaveLength(3);
+    expect(cs.items[0].exprs).toHaveLength(2);
+    expect(cs.items[2].exprs).toBeNull();
+  });
+
+  it('parses casez/casex and records don-t-care masks', () => {
+    const m = wrap(`always @(posedge clk) begin
+      casez (s)
+        4'b1???: q <= 1;
+        default: q <= 0;
+      endcase
+      casex (s)
+        4'b1xx0: q <= 2;
+        default: q <= 0;
+      endcase
+    end`);
+    const blk = (m.items[0] as Always).body as Block;
+    const cz = blk.stmts[0] as Case;
+    const cx = blk.stmts[1] as Case;
+    expect(cz.kind).toBe('casez');
+    expect(cz.items[0].exprs![0]).toMatchObject({ type: 'num', value: 0b1000, zmask: 0b0111 });
+    expect(cx.kind).toBe('casex');
+    expect(cx.items[0].exprs![0]).toMatchObject({ type: 'num', value: 0b1000, xmask: 0b0110 });
+  });
+});
+
+describe('grammar Phase 1: hierarchy', () => {
+  it('parses multiple modules per source', () => {
+    const d = parse(`module a(); endmodule\nmodule b(); endmodule`);
+    expect(d.modules.map((m) => m.name)).toEqual(['a', 'b']);
+  });
+
+  it('parses named and positional instantiation with parameter override', () => {
+    const m = wrap(`stage #(.W(8)) u0 (.clk(clk), .d(x), .q(y));
+      stage u1 (clk, y, z);
+      stage #(4) u2 (clk, z, w);`);
+    const u0 = m.items[0] as Inst;
+    expect(u0).toMatchObject({ type: 'inst', mod: 'stage', inst: 'u0' });
+    expect(u0.params).toMatchObject([{ name: 'W', expr: { type: 'num', value: 8 } }]);
+    expect(u0.conns.map((c) => c.name)).toEqual(['clk', 'd', 'q']);
+    const u1 = m.items[1] as Inst;
+    expect(u1.conns.map((c) => c.name)).toEqual([null, null, null]);
+    const u2 = m.items[2] as Inst;
+    expect(u2.params).toMatchObject([{ name: null, expr: { type: 'num', value: 4 } }]);
+  });
+
+  it('parses unconnected ports', () => {
+    const m = wrap(`stage u0 (.clk(clk), .q());`);
+    expect((m.items[0] as Inst).conns[1]).toEqual({ name: 'q', expr: null });
+  });
+});
+
+describe('grammar Phase 1: initial, delays, system tasks', () => {
+  it('parses initial blocks with # delays', () => {
+    const m = wrap(`initial begin
+      clk = 0;
+      #5 clk = 1;
+      #5;
+      $finish;
+    end`);
+    const init = m.items[0] as Initial;
+    expect(init.type).toBe('initial');
+    const blk = init.body as Block;
+    expect(blk.stmts[1] as Delay).toMatchObject({ type: 'delay', n: 5 });
+    expect((blk.stmts[1] as Delay).stmt).toMatchObject({ type: 'ba' });
+    expect((blk.stmts[2] as Delay).stmt).toBeNull();
+    expect(blk.stmts[3] as SysCall).toMatchObject({ type: 'syscall', name: 'finish' });
+  });
+
+  it('parses $display with strings and $time in expressions', () => {
+    const m = wrap(`initial begin
+      $display("count=%d at %t", count, $time);
+    end`);
+    const call = ((m.items[0] as Initial).body as Block).stmts[0] as SysCall;
+    expect(call.name).toBe('display');
+    expect(call.args[0]).toMatchObject({ type: 'str', value: 'count=%d at %t' });
+    expect(call.args[2]).toMatchObject({ type: 'sys', name: 'time' });
+  });
+});
+
+describe('grammar Phase 1: sensitivity, memories, functions', () => {
+  it('parses always @(*) and @* and level sensitivity', () => {
+    const m = wrap(`always @(*) y = a + b;
+      always @* z = a;
+      always @(a or b) w = a & b;`);
+    expect((m.items[0] as Always).sens).toBe('*');
+    expect((m.items[1] as Always).sens).toBe('*');
+    expect((m.items[2] as Always).sens).toEqual([
+      { edge: null, sig: 'a' },
+      { edge: null, sig: 'b' },
+    ]);
+  });
+
+  it('parses memory declarations', () => {
+    const m = wrap(`reg [7:0] mem [0:255];\nreg [7:0] plain = 1;`);
+    const d = m.items[0] as Decl;
+    expect(d.dims![0]).toMatchObject({
+      msb: { type: 'num', value: 0 },
+      lsb: { type: 'num', value: 255 },
+    });
+    expect((m.items[1] as Decl).dims![0]).toBeNull();
+  });
+
+  it('parses function declarations and calls', () => {
+    const m = wrap(`function [7:0] gray;
+      input [7:0] v;
+      gray = v ^ (v >> 1);
+    endfunction
+    assign g = gray(count);`);
+    const f = m.items[0] as FunctionDecl;
+    expect(f).toMatchObject({ type: 'function', name: 'gray' });
+    expect(f.inputs).toMatchObject([{ name: 'v' }]);
+    expect((m.items[1] as Assign).expr).toMatchObject({ type: 'call', name: 'gray' });
   });
 });

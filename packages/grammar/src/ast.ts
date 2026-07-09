@@ -6,11 +6,22 @@ export interface Loc {
   end: { offset: number; line: number; column: number };
 }
 
+export interface Design {
+  type: 'design';
+  modules: Module[];
+}
+
 export interface Module {
   type: 'module';
   name: string;
+  params: HeaderParam[];
   ports: PortItem[];
   items: Item[];
+}
+
+export interface HeaderParam {
+  name: string;
+  value: Expr;
 }
 
 export type PortItem = AnsiPort | PlainPort;
@@ -31,7 +42,14 @@ export interface PlainPort {
 export type Direction = 'input' | 'output' | 'inout';
 export type NetKind = 'wire' | 'reg';
 
-export type Item = Decl | Assign | Always;
+export type Item = ParamDecl | Decl | Assign | Always | Initial | FunctionDecl | Inst;
+
+export interface ParamDecl {
+  type: 'paramdecl';
+  kind: 'parameter' | 'localparam';
+  range: Range | null;
+  params: { name: string; value: Expr }[];
+}
 
 export interface Decl {
   type: 'decl';
@@ -39,7 +57,9 @@ export interface Decl {
   kind: NetKind | null;
   range: Range | null;
   names: string[];
-  inits?: { name: string; init: Expr | null }[];
+  inits?: { name: string; init: Expr | null; dim?: Range | null }[];
+  /** Memory dimension per name (e.g. reg [7:0] mem [0:255]), null for scalars. */
+  dims?: (Range | null)[];
 }
 
 export interface Assign {
@@ -51,17 +71,52 @@ export interface Assign {
 
 export interface Always {
   type: 'always';
-  sens: SensItem[];
+  /**
+   * '*' for always @(*) / @*; null for a free-running `always #n ...`
+   * testbench process; otherwise the sensitivity list.
+   */
+  sens: SensItem[] | '*' | null;
+  body: Stmt;
+  loc: Loc;
+}
+
+export interface Initial {
+  type: 'initial';
   body: Stmt;
   loc: Loc;
 }
 
 export interface SensItem {
-  edge: 'posedge' | 'negedge';
+  /** null = level (combinational) sensitivity. */
+  edge: 'posedge' | 'negedge' | null;
   sig: string;
 }
 
-export type Stmt = Block | If | Nba | Ba;
+export interface FunctionDecl {
+  type: 'function';
+  name: string;
+  range: Range | null;
+  inputs: { name: string; range: Range | null }[];
+  body: Stmt;
+  loc: Loc;
+}
+
+export interface Inst {
+  type: 'inst';
+  mod: string;
+  inst: string;
+  params: Conn[];
+  conns: Conn[];
+  loc: Loc;
+}
+
+export interface Conn {
+  /** null for positional connections. */
+  name: string | null;
+  expr: Expr | null;
+}
+
+export type Stmt = Block | If | Case | Delay | SysCall | Nba | Ba;
 
 export interface Block {
   type: 'block';
@@ -73,6 +128,33 @@ export interface If {
   cond: Expr;
   then: Stmt;
   else: Stmt | null;
+}
+
+export interface Case {
+  type: 'case';
+  kind: 'case' | 'casez' | 'casex';
+  subject: Expr;
+  items: CaseItem[];
+  loc: Loc;
+}
+
+export interface CaseItem {
+  /** null = default item. */
+  exprs: Expr[] | null;
+  body: Stmt;
+}
+
+export interface Delay {
+  type: 'delay';
+  n: number;
+  stmt: Stmt | null;
+}
+
+export interface SysCall {
+  type: 'syscall';
+  name: string;
+  args: (Expr | Str)[];
+  loc: Loc;
 }
 
 export interface Nba {
@@ -112,12 +194,16 @@ export interface Range {
   lsb: Expr;
 }
 
-export type Expr = Num | Id | Sel | Unary | Binary | Cond | Concat;
+export type Expr = Num | Id | Sel | Unary | Binary | Cond | Concat | Call | Sys;
 
 export interface Num {
   type: 'num';
   width: number;
   value: number;
+  /** Bits written as x (casex don't-care). Present only when nonzero. */
+  xmask?: number;
+  /** Bits written as z or ? (casez/casex don't-care). Present only when nonzero. */
+  zmask?: number;
 }
 
 export interface Id {
@@ -154,4 +240,21 @@ export interface Cond {
 export interface Concat {
   type: 'concat';
   parts: Expr[];
+}
+
+export interface Call {
+  type: 'call';
+  name: string;
+  args: Expr[];
+}
+
+/** $time and friends used inside expressions. */
+export interface Sys {
+  type: 'sys';
+  name: string;
+}
+
+export interface Str {
+  type: 'str';
+  value: string;
 }
