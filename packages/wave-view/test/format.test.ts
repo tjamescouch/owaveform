@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { fmtVal, fmtT } from '../src/format.js';
+import { fmtVal, fmtT, valueAt, gridSpacing } from '../src/format.js';
 
 describe('fmtVal', () => {
   it('renders single bits as plain digits regardless of radix', () => {
@@ -22,5 +22,37 @@ describe('fmtT', () => {
   it('converts half-cycle steps to cycles', () => {
     expect(fmtT(0)).toBe('0.0 cyc');
     expect(fmtT(3)).toBe('1.5 cyc');
+  });
+  it('shows raw ticks on the time axis', () => {
+    expect(fmtT(1234, 'time')).toBe('t=1234');
+  });
+});
+
+describe('valueAt', () => {
+  const list: [number, number][] = [
+    [2, 5],
+    [7, 9],
+    [7, 9],
+    [30, 1],
+  ];
+  it('returns 0 before the first change and steps through values', () => {
+    expect(valueAt(list, 0)).toBe(0);
+    expect(valueAt(list, 2)).toBe(5);
+    expect(valueAt(list, 6)).toBe(5);
+    expect(valueAt(list, 7)).toBe(9);
+    expect(valueAt(list, 100)).toBe(1);
+    expect(valueAt(undefined, 5)).toBe(0);
+    expect(valueAt([], 5)).toBe(0);
+  });
+});
+
+describe('gridSpacing', () => {
+  it('picks 1-2-5 spacings that keep lines at least minPx apart', () => {
+    for (const pps of [0.001, 0.037, 0.4, 3, 55, 400]) {
+      const s = gridSpacing(pps, 10);
+      expect(s * pps).toBeGreaterThanOrEqual(10 - 1e-9);
+      const mant = s / Math.pow(10, Math.floor(Math.log10(s)));
+      expect([1, 2, 5]).toContainEqual(Math.round(mant));
+    }
   });
 });
