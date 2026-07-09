@@ -2,6 +2,36 @@
 
 export const EXAMPLES: { name: string; source: string }[] = [
   {
+    name: 'X propagation (why is my output x?)',
+    source: `// "Why is my output x?" — four-state values in action.
+// Uninitialized regs start as x (red). Watch how x propagates — and
+// where it doesn't: a definite 0 kills x through AND, a definite 1
+// through OR. The flop captures whatever sum holds at each clk edge.
+module tb;
+  reg clk;
+  reg [3:0] a, b;
+
+  wire [3:0] sum    = a + b;      // x until BOTH operands are defined
+  wire [3:0] masked = a & 4'h0;   // defined 0 from t=0: 0 & x = 0
+  wire       any1   = |a;         // 1 as soon as any a-bit is a definite 1
+  wire       eq     = (a == 4'd3);  // == with x is unknown...
+  wire       is_x   = (b === 4'bxxxx); // ...but === can test for x exactly
+
+  reg [3:0] q;                    // captures x through the flop until sum clears
+  always @(posedge clk) q <= sum;
+
+  initial begin
+    clk = 0;                      // forget this line and clk sticks at x forever
+    #6  a = 4'd3;                 // sum still x (b unknown), any1/eq turn definite
+    #6  b = 4'd2;                 // sum = 5; q follows one edge later
+    #6  a = 4'hF;                 // sum = 1 (wraps)
+    #6  $finish;
+  end
+  always #1 clk = ~clk;
+endmodule
+`,
+  },
+  {
     name: 'counter + PWM (auto clock)',
     source: `// Counter, gray encoder, tiny FSM, PWM.
 // clk & rst are driven automatically (rst high for 2 cycles).
