@@ -1,0 +1,14 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist",
+    "emitDeclarationOnly": true
+  },
+  "include": ["src"],
+  "references": [
+    { "path": "../../packages/grammar" },
+    { "path": "../../packages/kernel" },
+    { "path": "../../packages/vcd" }
+  ]
+}

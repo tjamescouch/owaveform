@@ -12,6 +12,7 @@
     "dev": "pnpm --filter @owaveform/app dev",
     "test": "vitest run",
     "test:sem": "vitest run --project kernel",
+    "diffuzz": "pnpm --filter @owaveform/diffuzz exec tsx src/cli.ts",
     "typecheck": "tsc -b",
     "lint": "prettier --check .",
     "format": "prettier --write ."

@@ -1,0 +1,200 @@
+/*
+ * Random RTL + testbench generator for differential fuzzing (subset ∩ Icarus).
+ *
+ * Width discipline: our kernel evaluates all expressions in 32 bits
+ * (SEMANTICS.md deviation); the LRM sizes intermediates by context. To keep
+ * the oracle sharp on operator/scheduling semantics rather than rediscovering
+ * that known deviation, every generated intermediate is a 32-bit wire (where
+ * Icarus's context is also 32), and register updates use only single
+ * top-level operations, which are masking-equivalent.
+ *
+ * x-discipline: every reg has an async reset, every testbench input is driven
+ * at t=0, so values are 2-state from the first time step under Icarus too.
+ */
+
+export interface GenCase {
+  seed: number;
+  source: string;
+  /** dut-scope signal names (flat, without the tb. prefix) */
+  signals: string[];
+  endTime: number;
+}
+
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+export function generate(seed: number): GenCase {
+  const rnd = mulberry32(seed || 1);
+  const pick = <T>(arr: T[]): T => arr[Math.floor(rnd() * arr.length)];
+  const int = (n: number): number => Math.floor(rnd() * n);
+
+  const NUM_INPUTS = 2 + int(2); // 8-bit inputs
+  const REG_WIDTHS = [1, 4, 8, 16];
+  const NUM_REGS = 2 + int(3);
+  const NUM_WIRES = 2 + int(4);
+
+  const inputs = Array.from({ length: NUM_INPUTS }, (_, i) => `in${i}`);
+  const regs = Array.from({ length: NUM_REGS }, (_, i) => ({
+    name: `r${i}`,
+    width: pick(REG_WIDTHS),
+  }));
+  const wires = Array.from({ length: NUM_WIRES }, (_, i) => `w${i}`);
+
+  /** reference usable inside a 32-bit wire expression */
+  const ref = (wiresAvail: number): string => {
+    const kind = int(3);
+    if (kind === 0) return pick(inputs);
+    if (kind === 1) {
+      const r = pick(regs);
+      if (r.width > 1 && rnd() < 0.3) {
+        const lo = int(r.width);
+        const hi = lo + int(r.width - lo);
+        return rnd() < 0.5 ? `${r.name}[${hi}:${lo}]` : `${r.name}[${lo}]`;
+      }
+      return r.name;
+    }
+    if (wiresAvail > 0) {
+      const w = `w${int(wiresAvail)}`;
+      if (rnd() < 0.3) {
+        const lo = int(32);
+        const hi = Math.min(31, lo + int(16));
+        return `${w}[${hi}:${lo}]`;
+      }
+      return w;
+    }
+    return pick(inputs);
+  };
+
+  const expr32 = (depth: number, wiresAvail: number): string => {
+    if (depth <= 0) {
+      if (rnd() < 0.3) return `32'd${int(0xffff)}`;
+      return ref(wiresAvail);
+    }
+    const e = (): string => expr32(depth - 1, wiresAvail);
+    switch (int(10)) {
+      case 0:
+        return `(${e()} ${pick(['+', '-', '*'])} ${e()})`;
+      case 1:
+        return `(${e()} ${pick(['&', '|', '^'])} ${e()})`;
+      case 2:
+        // `!` is a self-determined boundary (LRM width context): keep its
+        // operand a plain signal so truthiness matches our 32-bit evaluator
+        return rnd() < 0.5 ? `(~${e()})` : `(!${ref(wiresAvail)})`;
+      case 3:
+        // relational/equality operands form their own width context (max of
+        // the two sides, independent of the assignment context) — OR with a
+        // 32-bit zero so Icarus compares at 32 bits like our evaluator
+        return `((${e()} | 32'd0) ${pick(['==', '!=', '<', '>', '<=', '>='])} (${e()} | 32'd0))`;
+      case 4:
+        return `(${e()} ${pick(['<<', '>>'])} ${int(31)})`;
+      case 5:
+        // ternary conditions are self-determined: compare against unsized 0
+        // to force a 32-bit context on the condition subtree
+        return `((${e()}) != 0 ? ${e()} : ${e()})`;
+      case 6: {
+        const a = pick(regs),
+          b = pick(regs);
+        if (a.width + b.width <= 32) return `{${a.name}, ${b.name}}`;
+        return e();
+      }
+      case 7:
+        return `(${pick(['&', '|', '^'])}${ref(wiresAvail)})`;
+      default:
+        return ref(wiresAvail);
+    }
+  };
+
+  const lines: string[] = [];
+  lines.push(`module dut(`);
+  lines.push(`  input clk, input rst,`);
+  lines.push(inputs.map((n) => `  input [7:0] ${n}`).join(',\n'));
+  lines.push(`);`);
+  for (const r of regs) lines.push(`  reg [${r.width - 1}:0] ${r.name};`);
+  for (let i = 0; i < NUM_WIRES; i++) lines.push(`  wire [31:0] w${i} = ${expr32(2 + int(2), i)};`);
+
+  for (const r of regs) {
+    const resetVal = int(1 << Math.min(r.width, 16));
+    const updates: string[] = [];
+    const upd = (): string => {
+      switch (int(5)) {
+        case 0:
+          return `${r.name} <= w${int(NUM_WIRES)}[${r.width - 1}:0];`;
+        case 1:
+          return `${r.name} <= ${r.name} + ${1 + int(3)};`;
+        case 2:
+          return `${r.name} <= ${r.name} - ${1 + int(3)};`;
+        case 3:
+          return `${r.name} <= ${pick(inputs)};`;
+        default:
+          return `${r.name} <= w${int(NUM_WIRES)} ${pick(['&', '^', '|'])} ${r.name};`;
+      }
+    };
+    if (rnd() < 0.35) {
+      // case-based FSM update on a wire slice
+      const sel = `w${int(NUM_WIRES)}[2:0]`;
+      const items: string[] = [];
+      const used = new Set<number>();
+      for (let i = 0, n = 1 + int(4); i < n; i++) {
+        const v = int(8);
+        if (used.has(v)) continue;
+        used.add(v);
+        items.push(`        3'd${v}: ${upd()}`);
+      }
+      items.push(`        default: ${upd()}`);
+      updates.push(`      case (${sel})\n${items.join('\n')}\n      endcase`);
+    } else if (rnd() < 0.4) {
+      updates.push(`      if (${expr32(1, NUM_WIRES)} != 0) ${upd()}\n      else ${upd()}`);
+    } else {
+      updates.push(`      ${upd()}`);
+    }
+    lines.push(`  always @(posedge clk or posedge rst) begin`);
+    lines.push(`    if (rst) ${r.name} <= ${r.width}'d${resetVal};`);
+    lines.push(`    else begin`);
+    lines.push(updates.join('\n'));
+    lines.push(`    end`);
+    lines.push(`  end`);
+  }
+  lines.push(`endmodule`);
+
+  // testbench: drive inputs on even times with seeded values
+  const CYCLES = 24 + int(24);
+  let endTime = CYCLES * 2 + 4;
+  lines.push(`module tb;`);
+  lines.push(`  reg clk, rst;`);
+  lines.push(inputs.map((n) => `  reg [7:0] ${n};`).join('\n'));
+  lines.push(`  dut d0 (.clk(clk), .rst(rst), ${inputs.map((n) => `.${n}(${n})`).join(', ')});`);
+  lines.push(`  always #1 clk = ~clk;`);
+  lines.push(`  initial begin`);
+  lines.push(`    $dumpfile("dump.vcd");`);
+  lines.push(`    $dumpvars(0, tb);`);
+  lines.push(`    clk = 0; rst = 1;`);
+  lines.push(inputs.map((n) => `    ${n} = 8'd${int(256)};`).join('\n'));
+  lines.push(`    #4 rst = 0;`);
+  let t = 4;
+  for (;;) {
+    const dt = 2 * (1 + int(4));
+    if (t + dt >= endTime - 1) break;
+    t += dt;
+    lines.push(`    #${dt} ${pick(inputs)} = 8'd${int(256)};`);
+  }
+  const finalWait = Math.max(2, endTime - t);
+  endTime = t + finalWait;
+  lines.push(`    #${finalWait} $finish;`);
+  lines.push(`  end`);
+  lines.push(`endmodule`);
+
+  const signals = [
+    ...regs.map((r) => `d0.${r.name}`),
+    ...wires.map((w) => `d0.${w}`),
+    ...inputs.map((n) => `d0.${n}`),
+  ];
+  return { seed, source: lines.join('\n'), signals, endTime };
+}

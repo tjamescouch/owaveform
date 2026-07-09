@@ -1,0 +1,19 @@
+{
+  "name": "@owaveform/diffuzz",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@owaveform/grammar": "workspace:*",
+    "@owaveform/kernel": "workspace:*",
+    "@owaveform/vcd": "workspace:*"
+  },
+  "devDependencies": {
+    "tsx": "^4.19.2",
+    "typescript": "^5.6.3",
+    "vitest": "^2.1.9"
+  }
+}

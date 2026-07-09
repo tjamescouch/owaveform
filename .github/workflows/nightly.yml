@@ -1,0 +1,30 @@
+name: nightly-diffuzz
+
+on:
+  schedule:
+    - cron: '17 9 * * *'
+  workflow_dispatch:
+
+jobs:
+  diffuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install Icarus Verilog
+        run: sudo apt-get update && sudo apt-get install -y iverilog
+      - run: pnpm install --frozen-lockfile
+      - name: Random differential fuzz (500 cases)
+        run: pnpm diffuzz -n 500
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: diffuzz-failures
+          path: tools/diffuzz/diffuzz-fail-*.v
+          if-no-files-found: ignore
