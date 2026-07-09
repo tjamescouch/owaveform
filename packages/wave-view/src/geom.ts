@@ -16,13 +16,16 @@ export interface BitLaneGeom {
   line: number[];
   /** dense-activity spans: [tStart, tEnd] pairs */
   band: number[];
+  /** segments for unknown (x) runs — rendered in the x color (D13 stage B) */
+  xline: number[];
 }
 
 export interface BusLaneGeom {
   line: number[];
   band: number[];
-  /** stable value runs wide enough to matter: [tStart, tEnd, value] */
-  labels: [number, number, number][];
+  xline: number[];
+  /** stable value runs wide enough to matter: [tStart, tEnd, value, xmask] */
+  labels: [number, number, number, number][];
 }
 
 /** index of the last change with time <= t, or -1 */
@@ -49,31 +52,35 @@ function walk(
   t0: number,
   t1: number,
   colW: number,
-  onRun: (a: number, b: number, v: number, edgeAtB: boolean) => void,
+  onRun: (a: number, b: number, v: number, x: number, edgeAtB: boolean) => void,
   onBand: (a: number, b: number, vEnd: number) => void,
 ): void {
   let i = idxAt(list, t0);
   let v = i >= 0 ? list[i][1] : 0;
+  let x = i >= 0 ? (list[i][2] ?? 0) : 0;
   let t = t0;
   i++;
   while (t < t1) {
     const next = i < list.length ? Math.min(list[i][0], t1) : t1;
     if (i >= list.length || list[i][0] >= t1) {
-      onRun(t, t1, v, false);
+      onRun(t, t1, v, x, false);
       return;
     }
     if (next - t >= colW || i + 1 >= list.length || list[i + 1][0] - list[i][0] >= colW) {
       // resolvable transition
-      onRun(t, next, v, true);
+      onRun(t, next, v, x, true);
       v = list[i][1];
+      x = list[i][2] ?? 0;
       t = next;
       i++;
     } else {
       // dense: swallow every change inside one column, extend while dense
+      // (bands keep the signal color even when x is inside — activity blur)
       const bandStart = t;
       let bandEnd = t + colW;
       while (i < list.length && list[i][0] <= bandEnd && list[i][0] < t1) {
         v = list[i][1];
+        x = list[i][2] ?? 0;
         bandEnd = Math.max(bandEnd, list[i][0] + colW);
         i++;
       }
@@ -95,19 +102,26 @@ export function bitLaneGeom(
     yLo = -amp / 2;
   const line: number[] = [];
   const band: number[] = [];
+  const xline: number[] = [];
   walk(
     list,
     t0,
     t1,
     colW,
-    (a, b, v, edge) => {
+    (a, b, v, x, edge) => {
+      if (x & 1) {
+        // unknown: red rails at both levels read as "could be either"
+        xline.push(a, yHi, b, yHi, a, yLo, b, yLo);
+        if (edge) xline.push(b, yLo, b, yHi);
+        return;
+      }
       const y = v ? yHi : yLo;
       line.push(a, y, b, y);
       if (edge) line.push(b, yLo, b, yHi);
     },
     (a, b) => band.push(a, b),
   );
-  return { line, band };
+  return { line, band, xline };
 }
 
 export function busLaneGeom(
@@ -122,23 +136,25 @@ export function busLaneGeom(
     yLo = -amp / 2;
   const line: number[] = [];
   const band: number[] = [];
-  const labels: [number, number, number][] = [];
+  const xline: number[] = [];
+  const labels: [number, number, number, number][] = [];
   const XW = colW * 2; // X-crossing width scales with zoom
   walk(
     list,
     t0,
     t1,
     colW,
-    (a, b, v, edge) => {
+    (a, b, v, x, edge) => {
+      const rails = x !== 0 ? xline : line;
       const a2 = a + (a === t0 ? 0 : XW / 2);
       const b2 = b - (edge ? XW / 2 : 0);
-      if (b2 > a2) line.push(a2, yHi, b2, yHi, a2, yLo, b2, yLo);
-      if (edge) line.push(b - XW / 2, yHi, b + XW / 2, yLo, b - XW / 2, yLo, b + XW / 2, yHi);
-      if (b - a >= labelMinW) labels.push([a, b, v]);
+      if (b2 > a2) rails.push(a2, yHi, b2, yHi, a2, yLo, b2, yLo);
+      if (edge) rails.push(b - XW / 2, yHi, b + XW / 2, yLo, b - XW / 2, yLo, b + XW / 2, yHi);
+      if (b - a >= labelMinW) labels.push([a, b, v, x]);
     },
     (a, b) => band.push(a, b),
   );
-  return { line, band, labels };
+  return { line, band, xline, labels };
 }
 
 /** Next change strictly after t, or null. */

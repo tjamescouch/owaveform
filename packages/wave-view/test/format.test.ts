@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { fmtVal, fmtT, valueAt, gridSpacing } from '../src/format.js';
+import { fmtVal, fmtT, valueAt, xmaskAt, gridSpacing } from '../src/format.js';
 
 describe('fmtVal', () => {
   it('renders single bits as plain digits regardless of radix', () => {
@@ -15,6 +15,26 @@ describe('fmtVal', () => {
   });
   it('renders decimal without padding', () => {
     expect(fmtVal(42, 8, 'dec')).toBe('42');
+  });
+  it('renders unknown bits as x per digit', () => {
+    expect(fmtVal(0, 1, 'hex', 1)).toBe('x');
+    expect(fmtVal(0b1000, 4, 'bin', 0b0010)).toBe('10x0');
+    expect(fmtVal(0x50, 8, 'hex', 0x0f)).toBe('5x'); // any x bit poisons the nibble
+    expect(fmtVal(0, 8, 'dec', 1)).toBe('x'); // decimal can't show partial x
+    expect(fmtVal(0x50, 8, 'hex', 0)).toBe('50'); // defined values unchanged
+  });
+});
+
+describe('xmaskAt', () => {
+  it('tracks the xmask plane alongside valueAt', () => {
+    const list: [number, number, number?][] = [
+      [0, 0, 0xf],
+      [5, 9, 0],
+    ];
+    expect(xmaskAt(list, 0)).toBe(0xf);
+    expect(xmaskAt(list, 4)).toBe(0xf);
+    expect(xmaskAt(list, 5)).toBe(0);
+    expect(xmaskAt(undefined, 3)).toBe(0);
   });
 });
 

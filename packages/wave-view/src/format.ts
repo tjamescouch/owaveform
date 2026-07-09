@@ -3,10 +3,15 @@ export type TimeAxis = 'cycles' | 'time';
 
 export const RADIXES: Radix[] = ['hex', 'dec', 'bin', 'signed', 'ascii'];
 
-export function fmtVal(v: number, w: number, radix: Radix): string {
-  if (w === 1) return String(v);
+export function fmtVal(v: number, w: number, radix: Radix, x = 0): string {
+  if (w === 1) return x & 1 ? 'x' : String(v);
+  if (x !== 0 && (radix === 'dec' || radix === 'signed')) return 'x';
   if (radix === 'dec') return String(v);
-  if (radix === 'bin') return v.toString(2).padStart(w, '0');
+  if (radix === 'bin') {
+    let s = '';
+    for (let i = w - 1; i >= 0; i--) s += (x >>> i) & 1 ? 'x' : String((v >>> i) & 1);
+    return s;
+  }
   if (radix === 'signed') {
     const sh = 32 - w;
     return String(w >= 32 ? v | 0 : (v << sh) >> sh);
@@ -14,12 +19,22 @@ export function fmtVal(v: number, w: number, radix: Radix): string {
   if (radix === 'ascii') {
     let s = '';
     for (let i = Math.ceil(w / 8) - 1; i >= 0; i--) {
+      if ((x >>> (i * 8)) & 0xff) {
+        s += 'x';
+        continue;
+      }
       const c = (v >>> (i * 8)) & 0xff;
       s += c >= 32 && c < 127 ? String.fromCharCode(c) : '·';
     }
     return s;
   }
-  return v.toString(16).padStart(Math.ceil(w / 4), '0');
+  // hex: any x bit in a nibble makes the whole digit x
+  let s = '';
+  for (let i = Math.ceil(w / 4) - 1; i >= 0; i--) {
+    const xn = (x >>> (i * 4)) & 0xf;
+    s += xn ? 'x' : ((v >>> (i * 4)) & 0xf).toString(16);
+  }
+  return s;
 }
 
 export function fmtT(step: number, axis: TimeAxis = 'cycles'): string {
@@ -34,7 +49,21 @@ export function fmtDelta(delta: number, axis: TimeAxis = 'cycles'): string {
 
 /** Value of a change list at time t (0 before the first change). */
 export function valueAt(list: [number, number, number?][] | undefined, t: number): number {
-  if (!list || list.length === 0 || t < list[0][0]) return 0;
+  const e = entryAt(list, t);
+  return e ? e[1] : 0;
+}
+
+/** xmask of a change list at time t (0 = fully defined). */
+export function xmaskAt(list: [number, number, number?][] | undefined, t: number): number {
+  const e = entryAt(list, t);
+  return e ? (e[2] ?? 0) : 0;
+}
+
+function entryAt(
+  list: [number, number, number?][] | undefined,
+  t: number,
+): [number, number, number?] | null {
+  if (!list || list.length === 0 || t < list[0][0]) return null;
   let lo = 0,
     hi = list.length - 1;
   while (lo < hi) {
@@ -42,7 +71,7 @@ export function valueAt(list: [number, number, number?][] | undefined, t: number
     if (list[mid][0] <= t) lo = mid;
     else hi = mid - 1;
   }
-  return list[lo][1];
+  return list[lo];
 }
 
 /** Pick a 1-2-5 grid spacing so lines are at least minPx apart. */

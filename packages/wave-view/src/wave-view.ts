@@ -20,6 +20,7 @@ import {
   fmtVal,
   gridSpacing,
   valueAt,
+  xmaskAt,
   RADIXES,
   type Radix,
   type TimeAxis,
@@ -56,7 +57,9 @@ const COLORS = {
   cursor: 0x86aeff,
   marker: 0xff5d7e,
   sep: 0x161d29,
+  x: 0xff4444, // unknown values, like every real tool
 };
+const X_CSS = '#ff6b6b';
 /** per-signal color override palette (index stored per signal) */
 export const PALETTE = [0x4fe3a3, 0x86aeff, 0xff5d7e, 0xc792ea, 0xffd166, 0x4dd0e1, 0xf78c6c];
 const MARKER_NAMES = 'ABCDEFGH';
@@ -114,7 +117,14 @@ export class WaveView {
   private rev = 0;
   private gridMinorSpacing = 0;
   private gridRange: [number, number] = [0, -1];
-  private builtLabels: { lane: number; a: number; b: number; v: number; sig: SignalDef }[] = [];
+  private builtLabels: {
+    lane: number;
+    a: number;
+    b: number;
+    v: number;
+    x: number;
+    sig: SignalDef;
+  }[] = [];
   private lblPool: HTMLElement[] = [];
 
   constructor(container: HTMLElement) {
@@ -327,6 +337,7 @@ export class WaveView {
     };
 
     const lanes = this.laneSignals();
+    const xPts: number[] = []; // one red batch for all unknown-value runs
     for (let lane = laneA; lane <= laneB; lane++) {
       const sig = lanes[lane];
       if (!sig) continue;
@@ -335,9 +346,9 @@ export class WaveView {
       const color = this.sigColor(sig);
       const linePts = push(linesByColor, color);
       const bandPts = push(bandsByColor, color);
-      const emitLine = (pts: number[]) => {
+      const emitLine = (pts: number[], into = linePts) => {
         for (let i = 0; i < pts.length; i += 4)
-          linePts.push(pts[i], pts[i + 1] + yc, pts[i + 2], pts[i + 3] + yc);
+          into.push(pts[i], pts[i + 1] + yc, pts[i + 2], pts[i + 3] + yc);
       };
       const emitBand = (spans: number[]) => {
         const yHi = yc + AMP / 2,
@@ -350,18 +361,21 @@ export class WaveView {
       if (sig.width === 1) {
         const g = bitLaneGeom(list, tA, tB, colW, AMP);
         emitLine(g.line);
+        emitLine(g.xline, xPts);
         emitBand(g.band);
       } else {
         const g = busLaneGeom(list, tA, tB, colW, AMP, labelMinW);
         emitLine(g.line);
+        emitLine(g.xline, xPts);
         emitBand(g.band);
-        for (const [a, bb, v] of g.labels) this.builtLabels.push({ lane, a, b: bb, v, sig });
+        for (const [a, bb, v, x] of g.labels) this.builtLabels.push({ lane, a, b: bb, v, x, sig });
       }
     }
     for (const [color, pts] of linesByColor)
       if (pts.length) this.traceGroup.add(this.lineSegs(pts, color));
     for (const [color, pts] of bandsByColor)
       if (pts.length) this.traceGroup.add(this.lineSegs(pts, color, 0.8));
+    if (xPts.length) this.traceGroup.add(this.lineSegs(xPts, COLORS.x));
     this.scene.add(this.traceGroup);
   }
 
@@ -488,7 +502,8 @@ export class WaveView {
           d.style.display = 'block';
           d.style.left = (x0 + x1) / 2 + 'px';
           d.style.top = yPix + 'px';
-          d.textContent = fmtVal(lbl.v, lbl.sig.width, this.radix[lbl.sig.name] || 'hex');
+          d.textContent = fmtVal(lbl.v, lbl.sig.width, this.radix[lbl.sig.name] || 'hex', lbl.x);
+          d.style.color = lbl.x ? X_CSS : '';
           used++;
         }
       }
@@ -591,9 +606,15 @@ export class WaveView {
     const rowEls = this.gutterScroll.children;
     this.rows.forEach((row, i) => {
       if (row.kind !== 'signal') return;
-      const v = valueAt(data.changes.get(row.sig.name), Math.min(t, data.steps - 1));
-      const el = rowEls[i]?.querySelector('.val');
-      if (el) el.textContent = fmtVal(v, row.sig.width, this.radix[row.sig.name] || 'hex');
+      const list = data.changes.get(row.sig.name);
+      const tc = Math.min(t, data.steps - 1);
+      const v = valueAt(list, tc);
+      const x = xmaskAt(list, tc);
+      const el = rowEls[i]?.querySelector('.val') as HTMLElement | null;
+      if (el) {
+        el.textContent = fmtVal(v, row.sig.width, this.radix[row.sig.name] || 'hex', x);
+        el.style.color = x ? X_CSS : '';
+      }
     });
   }
 

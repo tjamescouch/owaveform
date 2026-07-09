@@ -12,6 +12,17 @@ describe('bitLaneGeom', () => {
     [20, 0],
   ];
 
+  it('renders unknown bit runs as double rails in xline', () => {
+    const xlist: ChangeList = [
+      [0, 0, 1], // x
+      [10, 1, 0], // defined 1
+    ];
+    const g = bitLaneGeom(xlist, 0, 30, 1, AMP);
+    // x run: rails at both levels + the edge at t=10
+    expect(g.xline).toEqual([0, HI, 10, HI, 0, LO, 10, LO, 10, LO, 10, HI]);
+    expect(g.line).toEqual([10, HI, 30, HI]); // defined run keeps the signal color
+  });
+
   it('emits level runs with transition edges at sparse zoom', () => {
     const g = bitLaneGeom(list, 0, 30, 1, AMP);
     expect(g.band).toEqual([]);
@@ -82,17 +93,32 @@ describe('busLaneGeom', () => {
     const g = busLaneGeom(list, 0, 100, 1, AMP, 10);
     expect(g.band).toEqual([]);
     expect(g.labels).toEqual([
-      [0, 40, 3],
-      [40, 100, 9],
+      [0, 40, 3, 0],
+      [40, 100, 9, 0],
     ]);
     // rails: two horizontal pairs per run; one X crossing at t=40
     expect(g.line.length).toBe(8 + 8 + 8);
+    expect(g.xline).toEqual([]);
   });
 
   it('suppresses labels for narrow runs', () => {
     // [0,40] is 40 wide (< 50, suppressed); [40,100] is 60 wide (kept)
     const g = busLaneGeom(list, 0, 100, 1, AMP, 50);
-    expect(g.labels).toEqual([[40, 100, 9]]);
+    expect(g.labels).toEqual([[40, 100, 9, 0]]);
+  });
+
+  it('routes unknown runs into xline and labels carry the xmask', () => {
+    const xlist: ChangeList = [
+      [0, 0, 0xf], // all-x
+      [40, 9, 0], // defined
+    ];
+    const g = busLaneGeom(xlist, 0, 100, 1, AMP, 10);
+    expect(g.labels).toEqual([
+      [0, 40, 0, 0xf],
+      [40, 100, 9, 0],
+    ]);
+    expect(g.xline.length).toBeGreaterThan(0); // red rails for the x run
+    expect(g.line.length).toBeGreaterThan(0); // normal rails for the rest
   });
 
   it('bins dense bus activity', () => {
