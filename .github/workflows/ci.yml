@@ -17,6 +17,8 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
+      - name: Install Icarus Verilog (differential-test oracle)
+        run: sudo apt-get update && sudo apt-get install -y iverilog
       - run: pnpm install --frozen-lockfile
       - run: pnpm lint
       - run: pnpm typecheck

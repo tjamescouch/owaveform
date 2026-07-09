@@ -1,0 +1,235 @@
+// Seed differential corpus vs Icarus Verilog (working agreement 2: Icarus is
+// the oracle). Every Phase 1 language feature has at least one case here.
+// Skipped when iverilog is not installed; CI installs it.
+import { describe, it, expect } from 'vitest';
+import { hasIcarus, runIcarus, runOurs } from './icarus.js';
+
+const CASES: Record<string, string> = {
+  'counter with async reset': `
+    module tb;
+      reg clk, rst;
+      reg [7:0] count;
+      always @(posedge clk or posedge rst) begin
+        if (rst) count <= 0;
+        else count <= count + 1;
+      end
+      always #1 clk = ~clk;
+      initial begin
+        clk = 0; rst = 1;
+        #4 rst = 0;
+        #10 $display("count=%0d", count);
+        #10 $display("count=%0d", count);
+        $finish;
+      end
+    endmodule
+  `,
+
+  'NBA swap and blocking order': `
+    module tb;
+      reg clk;
+      reg [3:0] a, b, c;
+      always @(posedge clk) begin
+        a <= b;
+        b <= a;
+      end
+      always @(posedge clk) begin
+        c = a;
+        c = c + b;
+      end
+      always #1 clk = ~clk;
+      initial begin
+        clk = 0; a = 4'd3; b = 4'd9; c = 0;
+        #7 $display("a=%0d b=%0d c=%0d", a, b, c);
+        $finish;
+      end
+    endmodule
+  `,
+
+  'case FSM and casez priority encoder': `
+    module tb;
+      reg clk, rst;
+      reg [1:0] state;
+      reg [3:0] req;
+      reg [2:0] gnt;
+      always @(posedge clk or posedge rst) begin
+        if (rst) state <= 0;
+        else case (state)
+          2'd0: state <= 2'd1;
+          2'd1: state <= 2'd2;
+          default: state <= 2'd0;
+        endcase
+      end
+      always @(*) begin
+        casez (req)
+          4'b???1: gnt = 3'd0;
+          4'b??10: gnt = 3'd1;
+          4'b?100: gnt = 3'd2;
+          4'b1000: gnt = 3'd3;
+          default: gnt = 3'd7;
+        endcase
+      end
+      always #1 clk = ~clk;
+      initial begin
+        clk = 0; rst = 1; req = 4'b0000;
+        $monitor("t=%0d state=%0d req=%0h gnt=%0d", $time, state, req, gnt);
+        #4 rst = 0;
+        #2 req = 4'b1000;
+        #2 req = 4'b0110;
+        #2 req = 4'b0101;
+        #2 req = 4'b1111;
+        #2 $finish;
+      end
+    endmodule
+  `,
+
+  'parameterized hierarchy (pipelined multiplier)': `
+    module mstage #(parameter I = 0) (
+      input clk,
+      input [7:0] a, input [7:0] b,
+      input [15:0] acc_in,
+      output reg [15:0] acc_out
+    );
+      initial acc_out = 0;
+      always @(posedge clk)
+        acc_out <= acc_in + (b[I] ? (a << I) : 16'd0);
+    endmodule
+
+    module pipemul(input clk, input [7:0] a, input [7:0] b, output [15:0] p);
+      wire [15:0] c0, c1, c2;
+      mstage #(.I(0)) s0 (.clk(clk), .a(a), .b(b), .acc_in(16'd0), .acc_out(c0));
+      mstage #(.I(1)) s1 (.clk(clk), .a(a), .b(b), .acc_in(c0), .acc_out(c1));
+      mstage #(.I(2)) s2 (.clk(clk), .a(a), .b(b), .acc_in(c1), .acc_out(c2));
+      mstage #(.I(3)) s3 (.clk(clk), .a(a), .b(b), .acc_in(c2), .acc_out(p));
+    endmodule
+
+    module tb;
+      reg clk;
+      reg [7:0] a, b;
+      wire [15:0] p;
+      pipemul dut (.clk(clk), .a(a), .b(b), .p(p));
+      always #1 clk = ~clk;
+      initial begin
+        clk = 0; a = 8'd12; b = 8'd11;
+        #20 $display("p=%0d", p);
+        a = 8'd7; b = 8'd13;
+        #20 $display("p=%0d", p);
+        $finish;
+      end
+    endmodule
+  `,
+
+  'memory write/read with NBA ordering': `
+    module tb;
+      reg clk;
+      reg [7:0] mem [0:15];
+      reg [3:0] wptr;
+      reg [7:0] snoop;
+      always @(posedge clk) begin
+        snoop <= mem[wptr];
+        mem[wptr] <= {4'd0, wptr} * 8'd3;
+        wptr <= wptr + 1;
+      end
+      always #1 clk = ~clk;
+      initial begin
+        clk = 0; wptr = 0; snoop = 0;
+        mem[0] = 0; mem[1] = 0; mem[2] = 0; mem[3] = 0;
+        mem[4] = 0; mem[5] = 0; mem[6] = 0; mem[7] = 0;
+        mem[8] = 0; mem[9] = 0; mem[10] = 0; mem[11] = 0;
+        mem[12] = 0; mem[13] = 0; mem[14] = 0; mem[15] = 0;
+        #40;
+        $display("m2=%0d m7=%0d m15=%0d snoop=%0d wptr=%0d",
+                 mem[2], mem[7], mem[15], snoop, wptr);
+        $finish;
+      end
+    endmodule
+  `,
+
+  'functions with case': `
+    module tb;
+      reg [7:0] v;
+      wire [7:0] g;
+      function [7:0] gray;
+        input [7:0] x;
+        gray = x ^ (x >> 1);
+      endfunction
+      function [2:0] pri;
+        input [3:0] x;
+        begin
+          casez (x)
+            4'b???1: pri = 3'd0;
+            4'b??10: pri = 3'd1;
+            4'b?100: pri = 3'd2;
+            4'b1000: pri = 3'd3;
+            default: pri = 3'd7;
+          endcase
+        end
+      endfunction
+      assign g = gray(v);
+      initial begin
+        v = 8'd0;
+        #1 $display("g=%0h p=%0d", g, pri(v[3:0]));
+        v = 8'd170;
+        #1 $display("g=%0h p=%0d", g, pri(v[3:0]));
+        v = 8'd77;
+        #1 $display("g=%0h p=%0d", g, pri(v[3:0]));
+        $finish;
+      end
+    endmodule
+  `,
+
+  'operator semantics': `
+    module tb;
+      reg [7:0] a, b;
+      wire [7:0] q = (a * b) ^ (a / (b + 8'd1)) ^ (a % 8'd7) ^ {a[3:0], b[3:0]};
+      wire r = ((&a[2:0]) | (^b) | (!a)) || (a >= b && a != 8'haa);
+      wire [7:0] y = r ? q : (~q) - 8'd3;
+      wire [15:0] w = {8'd0, a} << b[2:0];
+      initial begin
+        a = 8'd0; b = 8'd0;
+        #1 $display("y=%0h w=%0h", y, w);
+        a = 8'd255; b = 8'd3;
+        #1 $display("y=%0h w=%0h", y, w);
+        a = 8'd170; b = 8'd170;
+        #1 $display("y=%0h w=%0h", y, w);
+        a = 8'd7; b = 8'd200;
+        #1 $display("y=%0h w=%0h", y, w);
+        $finish;
+      end
+    endmodule
+  `,
+
+  'part-select writes (BCD counter)': `
+    module tb;
+      reg clk, rst;
+      reg [7:0] d;
+      always @(posedge clk or posedge rst) begin
+        if (rst) d <= 8'h00;
+        else if (d[3:0] == 4'd9) begin
+          d[3:0] <= 4'd0;
+          d[7:4] <= d[7:4] + 4'd1;
+        end else begin
+          d[3:0] <= d[3:0] + 4'd1;
+        end
+      end
+      always #1 clk = ~clk;
+      initial begin
+        clk = 0; rst = 1;
+        #4 rst = 0;
+        #46 $display("d=%0h", d);
+        #30 $display("d=%0h", d);
+        $finish;
+      end
+    endmodule
+  `,
+};
+
+describe.skipIf(!hasIcarus())('differential: our kernel vs Icarus Verilog', () => {
+  for (const [name, src] of Object.entries(CASES)) {
+    it(name, () => {
+      const icarus = runIcarus(src);
+      expect(icarus.length).toBeGreaterThan(0);
+      expect(runOurs(src), 'compiled evaluators').toEqual(icarus);
+      expect(runOurs(src, true), 'interpreted reference').toEqual(icarus);
+    });
+  }
+});
