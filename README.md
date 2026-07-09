@@ -31,3 +31,9 @@ documented in [SEMANTICS.md](SEMANTICS.md). Architecture decisions live in
 
 `waveform.html` at the repo root is the original single-file prototype, kept frozen as
 a reference. The equivalent artifact is now produced by `pnpm build:single`.
+
+## License
+
+[MIT](LICENSE). The single-file build inlines [three.js](https://threejs.org) (MIT,
+© three.js authors). Icarus Verilog is used only as a development-time test oracle
+and is not distributed with owaveform.

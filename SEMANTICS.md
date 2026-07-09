@@ -2,52 +2,103 @@
 
 Every deliberate deviation from the LRM, recorded the moment it is made.
 When our simulator and Icarus Verilog disagree on a legal program in the supported
-subset, Icarus is right until proven otherwise; exceptions are documented here.
+subset, Icarus is right until proven otherwise (working agreement 2); exceptions are
+documented here. The seed differential corpus lives in
+`packages/kernel/test/icarus-diff.test.ts`.
 
 ## Value system
 
-- **2-state simulation.** No X/Z propagation. `x`/`z`/`?` digits in literals are read
-  as `0`. (D3 reserves an X/Z plane for v2.)
-- **32-bit evaluation.** All expressions evaluate in 32-bit unsigned arithmetic and are
-  masked to the LHS width on assignment and at sized literals / selects. Widths > 32
-  are not yet supported.
-- **Unsigned only.** No `signed` arithmetic; relational and division operators are
-  unsigned.
-- **Division/modulo by zero** yield `0` instead of X.
-- **Shifts ≥ 32** yield `0`.
+- **2-state simulation.** No X/Z propagation. `x`/`z`/`?` digits in literals read as
+  `0` for value purposes; their bit positions are retained as don't-care masks used
+  only by `casez`/`casex` item constants. (D3 reserves an X/Z plane for v2.)
+- **All signals initialize to 0**, not X. An `always @(posedge rst)` still resets at
+  t=0 when the testbench (or the auto-driver) raises rst there, because 0→1 is a
+  posedge; under Icarus the equivalent X→1 transition is also a posedge, so the two
+  agree in practice. Designs that _read_ an uninitialized reg before writing it will
+  differ from 4-state simulators — initialize regs in an `initial` block.
+- **32-bit evaluation.** All expressions evaluate in 32-bit unsigned arithmetic and
+  are masked to the LHS width on assignment and at sized literals / selects. Signal
+  widths > 32 are rejected at elaboration.
+- **Unsigned only.** No `signed` arithmetic; relationals and division are unsigned.
+- **Division/modulo by zero** yield `0` instead of X. **Shifts ≥ 32** yield `0`.
+- **Out-of-range bit selects** use JavaScript shift semantics (count mod 32) instead
+  of returning X. Out-of-range _memory_ reads return 0; out-of-range memory writes
+  are ignored.
 
-## Scheduling (Phase 0 cycle-based kernel — replaced in Phase 1, see D2)
+## Scheduling (event-driven kernel, D2)
 
-- Sequential `always` blocks fire on `posedge`/`negedge` of listed signals only; there
-  is no `always @(*)` yet.
-- Non-blocking assigns are shadow-committed after all triggered blocks run (single NBA
-  region per edge); blocking assigns take effect immediately, in order.
-- Continuous assigns settle to a fixpoint each half-cycle with a 64-iteration guard.
-  A non-converging combinational loop produces a warning, not an error, and values may
-  be wrong.
-- **Testbench is implicit:** `clk`/`clock` toggles automatically each half-cycle;
-  `rst`/`reset` (active-high) or `rst_n`/`resetn` (active-low) is asserted for
-  `resetCycles` (default 2) then released; every other input port counts cycles
-  (`value = cycle & mask`). There are no `initial` blocks or `#` delays yet.
-- Time is measured in half-cycle steps; traces sample once at t=0 and twice per cycle.
+- Time wheel + delta cycles with a simplified stratified queue: **active region →
+  NBA region → next delta**. No inactive (`#0`) or monitor regions.
+- Behavioral processes are single-threaded: a process suspended at a `#n` delay
+  ignores its sensitivity triggers until it completes (LRM-conformant).
+- Edge detection is on the LSB of the watched signal (LRM edge semantics, 2-state).
+- `always @(*)` infers its sensitivity from the statically collected read set,
+  including signals read inside called functions and memory words (whole-memory
+  sensitivity, not per-word).
+- Continuous assigns are level-sensitive processes; `assign` order is not
+  significant. Multiple drivers are not diagnosed — last write wins per event.
+- **Combinational loop guard:** an active-region budget (100k wakeups) and delta
+  budget (10k) per time step; on breach the sim warns (`combinational loop did not
+settle…`) and moves on instead of hanging.
+- **`#0` is treated as `#1`** (there is no inactive region to re-enter).
+- `$finish`/`$stop` end the simulation at the current time step.
 
-## Language subset boundary (deferred, not misparsed — the grammar rejects these)
+## Testbenches
 
-- `parameter`/`localparam`, `case`/`casez`/`casex`, module instantiation/hierarchy,
-  memories (`reg [7:0] m [0:255]`), `function`/`task`, `$display`/`$time` system tasks
-  (all scheduled for Phase 1).
-- Replication `{N{...}}`, `generate`, `signed`, `real`, gates/UDPs, `specify`, delays
-  (`#n`), `initial` blocks, event control inside statements.
-- Sensitivity lists accept only edge-qualified signals (`posedge`/`negedge`); plain
-  signal or `@(*)` combinational sensitivity is Phase 1.
-- Numeric literals: widths come from the literal prefix; unsized literals are 32 bits.
-  Based literals accept `_` separators; decimal digit strings only for `'d`.
+- Any `initial` block or free-running `always #n …` puts the design in testbench
+  mode: you drive clocks/resets yourself. `clk`/`clock` and `rst`/`reset`/`rst_n`/
+  `resetn` are still auto-driven **if the testbench never writes them** (plan
+  Phase 1: auto-clk/rst convenience).
+- With no testbench at all, the Phase 0 implicit bench applies: clk toggles every
+  time unit (posedge at odd times, one time unit per half-cycle), reset asserts for
+  `resetCycles` (default 2) cycles, and every other top-level input counts cycles.
+- A free-running `always` must start with a nonzero `#n` (checked at elaboration).
+- Testbenches without `$finish` stop at `maxTime` (default 10,000 time units) with a
+  warning.
+- `$time` is the raw time-unit counter; there is no `timescale` handling.
 
-## Elaboration quirks (prototype-inherited; revisit in Phase 1)
+## System tasks
 
-- Undeclared identifiers referenced in expressions are implicitly declared as 1-bit
-  wires (the LRM's implicit-net rule, applied loosely — no `default_nettype` control).
-- Port/declaration merging: a later declaration can widen a port; conflicting widths
-  are not diagnosed (last wide declaration wins).
-- Multiple drivers are not diagnosed; continuous assigns are applied in source order
-  within each settle iteration.
+- `$display`/`$write` support `%d %0d %h %x %b %t` and `\n`/`\t`. **`%d` is not
+  width-padded** (Icarus pads to the operand's decimal width) — use `%0d` in
+  differential tests. `$write` currently emits a full line, like `$display`.
+- `$monitor` prints at the end of any time step in which a monitored argument value
+  changed; `$time` in the argument list formats but does not trigger (LRM §17.1.4).
+  One active monitor set per `$monitor` call; `$monitoron/off` are not implemented.
+- `$dumpfile`/`$dumpvars`/`$timeformat` are accepted and ignored. Unknown `$tasks`
+  warn once and are ignored. `$display` inside functions is ignored.
+
+## Language subset boundary (grammar rejects these; deferred)
+
+- Replication `{N{…}}`, `generate`, `signed`, `real`, gates/UDPs, `specify`,
+  `task`, `for`/`while`/`repeat`/`forever` loops, `wait`, event control inside
+  statements (`@(posedge clk)` mid-block), intra-assignment delays (`a = #5 b`),
+  `defparam`, `integer`/`time` variable declarations, variable part-selects
+  (`a[i +: 8]`).
+- `inout` ports parse but are rejected at elaboration.
+- Part-selects on memories are rejected (read a word, then select).
+- Part-select bounds must be constant after parameter folding.
+- Mixed edge and level sensitivity (`@(posedge clk or a)`) is rejected.
+- Functions: locals are the inputs and the return name only (no local regs), no
+  recursion, single return value; bodies are combinational (no delays, no NBA).
+
+## Elaboration
+
+- Hierarchy is flattened; instance signals get dotted names (`u0.q`) in traces.
+- Parameters fold to 32-bit constants at elaboration; `localparam` is not
+  overridable; positional overrides fill `parameter`s in declaration order.
+- Port connections become continuous assigns (inputs: parent→child; outputs:
+  child→parent, and the parent side must be a signal or bit/part-select).
+  Unconnected inputs stay 0; unconnected outputs float locally.
+- Undeclared identifiers become implicit 1-bit wires (loose implicit-net rule; no
+  `default_nettype` control). A later declaration may widen a port; conflicting
+  widths are not diagnosed (widest-so-far wins).
+- `casez`/`casex` don't-care masks come only from literal constants in case items;
+  a non-literal case item compares exactly.
+
+## Execution modes (D5)
+
+- Default: expressions and function bodies compile to JS closures (`new Function`).
+- `interpret: true` runs the tree-walking reference evaluator. The two must agree —
+  enforced by agreement tests and by running the differential corpus in both modes.
+- Statement-level process compilation is future work (D8).

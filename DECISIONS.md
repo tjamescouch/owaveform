@@ -47,3 +47,17 @@ Workspace packages consume each other's TypeScript sources directly (`exports` �
 Publishable `dist/` builds are deferred to Phase 4. The wave-view component builds its
 own DOM using the prototype's element ids so the prototype stylesheet applies unchanged;
 ids become classes when the viewer is productionized in Phase 3.
+
+## D8 — Phase 1 kernel implementation shape (2026-07-08)
+
+The event kernel models behavioral processes as JS generators (`#n` yields a
+scheduled resume), giving suspendable initial/always blocks without a coroutine
+runtime. D5 is implemented at expression and function-body granularity: both compile
+to closures via `new Function`, while statement execution in processes remains the
+generator interpreter. Statement-level process compilation is deferred until `pnpm
+bench` (Phase 3) can justify it. The Icarus differential harness was pulled forward
+from Phase 2 (Icarus 13 became available on the dev machine); the seed corpus runs
+in CI and locally, and every Phase 1 language feature has at least one case in it.
+$monitor triggers on argument-value changes with $time excluded, matching the LRM
+and Icarus — string-compare triggering was tried first and flagged by the
+differential tests.
