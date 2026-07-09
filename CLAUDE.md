@@ -27,7 +27,7 @@
 - `pnpm build` — all packages
 - `pnpm build:single` — standalone `dist/waveform.html`
 - `pnpm diffuzz -n 100` — random differential fuzz vs Icarus (frozen corpus: `tools/diffuzz/corpus.json`, runs in `pnpm test`)
-- `pnpm bench` — perf benchmarks (Phase 3, not yet built)
+- `pnpm bench` — sim throughput + viewer geometry budgets (must stay under 16ms/frame)
 
 ## Layout
 

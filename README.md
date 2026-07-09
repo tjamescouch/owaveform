@@ -14,6 +14,8 @@ pnpm install
 pnpm dev          # app dev server
 pnpm test         # all test suites
 pnpm build:single # dependency-free dist/waveform.html
+pnpm bench        # perf budgets
+pnpm diffuzz -n 100 # differential fuzz vs Icarus
 ```
 
 ## Packages

@@ -86,3 +86,30 @@ The first fuzz run caught a real reader bug (the `$` id) and zero kernel bugs in
 320 cases. Local dev without Icarus skips the corpus rather than replaying golden
 VCDs — a deliberate simplification of the plan until someone actually develops
 without Icarus.
+
+## D10 — Phase 3 viewer architecture and bench baselines (2026-07-08)
+
+Rendering went fully windowed: pure geometry builders (`wave-view/src/geom.ts`)
+walk change lists over the visible time range only, LOD-binning any signal that
+transitions more than once per pixel column into solid activity bands. Geometry
+rebuilds only when the view escapes a one-screen margin, crosses a zoom bucket, or
+the display model changes; output batches into one LineSegments per color.
+
+`pnpm bench` baselines on the M3 Ultra (2026-07-08): worst-case full rebuild of
+500 lanes over 1M transitions at fit zoom = **14.4ms** (budget 16ms); windowed
+mid/deep zoom rebuilds 0.6/0.1ms. Sim throughput: **472k cycles/s compiled,
+557k interpreted** on the demo design. Note the inversion: expression-granularity
+compilation (D8) loses to the interpreter because of per-node closure/cache
+overhead — the D5 payoff requires statement/process-level compilation, which is
+now the top perf candidate, to be justified by this same bench.
+
+The gutter is a hierarchy tree derived from dotted names (collapse = the plan's
+"groups"), with substring filter, same-scope drag-reorder, five radices
+(hex/dec/bin/signed/ascii), and a 7-color per-signal palette. Markers are named
+A–H with a Δ table; drag is modal (PAN/ZOOM toggle, shift inverts). Sessions
+persist as sidecar JSON and to localStorage (viewer changes notify the app via
+onSessionChange — the boot-order clobber where run()'s autosave overwrote the
+saved session before restore was caught by driving the real browser). Share URLs
+compress the source with lz-string into the #src= fragment. The editor is
+CodeMirror 6 (legacy-modes verilog) with live parse squiggles and a textarea
+fallback for headless DOMs.
