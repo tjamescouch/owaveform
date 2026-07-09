@@ -1,62 +1,100 @@
 /*
- * Cycle-based simulator ported unchanged from the prototype (Phase 0).
- * Semantics notes (deliberate simplifications, see SEMANTICS.md):
- * - 2-state simulation, no X/Z. Expressions evaluate in 32 bits and are
- *   masked to the LHS width on assignment and at sized literals / selects.
- * - Sequential blocks fire on posedge/negedge of listed signals; NBAs are
- *   shadow-committed after all blocks run. Blocking assigns are in-order.
- * - Continuous assigns settle to fixpoint each half-cycle (loop guard: 64).
- * - clk/rst are driven automatically; other inputs count cycles.
- * Replaced by the event-driven kernel in Phase 1 (D2).
+ * Top-level simulation wrapper over the event kernel.
+ *
+ * Two modes:
+ * - auto (no initial/free-running blocks): clk toggles every time unit
+ *   (posedge at odd times), rst/rst_n asserts for `resetCycles` cycles, other
+ *   top-level inputs count cycles — the Phase 0 implicit testbench, one time
+ *   unit per half-cycle.
+ * - testbench (any initial / `always #n` block): the design drives itself;
+ *   clk/rst are still auto-driven when present and never written by the
+ *   testbench. Ends at $finish or maxTime.
  */
 import type { Design, SimOptions, SimResult } from './types.js';
-import { maskOf } from './eval.js';
-import { runSeqBlocks, settleComb } from './exec.js';
+import { Kernel } from './kernel.js';
+import { collectWrites } from './elaborate.js';
 
-export function simulate(design: Design, opts: SimOptions): SimResult {
-  const cycles = opts.cycles || 64,
-    resetCycles = opts.resetCycles == null ? 2 : opts.resetCycles;
+export function simulate(design: Design, opts: SimOptions = {}): SimResult {
+  const cycles = opts.cycles || 64;
+  const resetCycles = opts.resetCycles == null ? 2 : opts.resetCycles;
+
+  const kernel = new Kernel(design, { interpret: opts.interpret });
+
   const clkName = ['clk', 'clock'].find((n) => design.signals.has(n));
   const rstName = ['rst', 'reset', 'rst_n', 'resetn'].find((n) => design.signals.has(n));
   const activeLow = rstName === 'rst_n' || rstName === 'resetn';
   const inputs = [...design.signals.entries()]
-    .filter(([n, s]) => s.dir === 'input' && n !== clkName && n !== rstName)
+    .filter(([n, s]) => s.dir === 'input' && !n.includes('.') && n !== clkName && n !== rstName)
     .map(([n]) => n);
 
-  const trace = new Map<string, number[]>();
-  for (const n of design.signals.keys()) trace.set(n, []);
-  const sample = () => {
-    for (const [n, s] of design.signals) trace.get(n)!.push(s.value);
-  };
-  const setSig = (n: string | undefined, v: number) => {
-    if (n) design.signals.get(n)!.value = v >>> 0;
-  };
-  const warnings: string[] = [];
-
-  for (const s of design.signals.values()) s.value = 0;
-  setSig(clkName, 0);
-  if (rstName) setSig(rstName, activeLow ? 0 : 1);
-  for (const n of inputs) setSig(n, 0);
-  if (rstName) runSeqBlocks(design, new Set([(activeLow ? 'negedge' : 'posedge') + ':' + rstName]));
-  if (!settleComb(design)) warnings.push('combinational loop did not settle at t=0');
-  sample();
-
-  let oscillated = false;
-  for (let cyc = 0; cyc < cycles; cyc++) {
-    setSig(clkName, 1);
-    runSeqBlocks(design, new Set(['posedge:' + (clkName || '')]));
-    if (!settleComb(design)) oscillated = true;
-    sample();
-    setSig(clkName, 0);
-    if (rstName && cyc + 1 >= resetCycles) setSig(rstName, activeLow ? 1 : 0);
-    for (const n of inputs) {
-      const s = design.signals.get(n)!;
-      s.value = ((cyc + 1) & maskOf(s.width)) >>> 0;
+  const tbWrites = new Set<string>();
+  let hasTB = false;
+  for (const p of design.processes) {
+    if (p.kind === 'initial' || p.kind === 'freerun') {
+      hasTB = true;
+      collectWrites(p.body, tbWrites);
     }
-    runSeqBlocks(design, new Set(['negedge:' + (clkName || '')]));
-    if (!settleComb(design)) oscillated = true;
-    sample();
   }
-  if (oscillated) warnings.push('combinational loop did not settle — values may be wrong');
-  return { trace, clkName, rstName, inputs, warnings, steps: 1 + cycles * 2 };
+
+  const S = kernel.S;
+  if (rstName && !tbWrites.has(rstName)) {
+    kernel.addNativeProcess(function* () {
+      kernel.writeSignal(S[rstName], activeLow ? 0 : 1);
+      yield 2 * resetCycles;
+      kernel.writeSignal(S[rstName], activeLow ? 1 : 0);
+    });
+  }
+  if (!hasTB) {
+    kernel.addNativeProcess(function* () {
+      for (const n of inputs) kernel.writeSignal(S[n], 0);
+      for (;;) {
+        yield 2;
+        for (const n of inputs) kernel.writeSignal(S[n], kernel.time / 2);
+      }
+    });
+  }
+  if (clkName && !tbWrites.has(clkName)) {
+    kernel.addNativeProcess(function* () {
+      kernel.writeSignal(S[clkName], 0);
+      for (;;) {
+        yield 1;
+        kernel.writeSignal(S[clkName], S[clkName].value ^ 1);
+      }
+    });
+  }
+
+  const maxTime = opts.maxTime ?? (hasTB ? 10_000 : 2 * cycles);
+  const endTime = kernel.run(maxTime);
+  const steps = endTime + 1;
+
+  if (hasTB && !kernel.finished && endTime === maxTime && opts.maxTime == null) {
+    kernel.warnings.push(`testbench still running at t=${maxTime} — stopped (no $finish?)`);
+  }
+
+  // dense per-time-unit trace (viewer compat) from the change lists
+  const trace = new Map<string, number[]>();
+  for (const name of design.order) {
+    const arr = new Array<number>(steps);
+    const ch = kernel.changes.get(name) ?? [];
+    let v = 0,
+      ci = 0;
+    for (let t = 0; t < steps; t++) {
+      while (ci < ch.length && ch[ci][0] <= t) v = ch[ci++][1];
+      arr[t] = v;
+    }
+    trace.set(name, arr);
+  }
+
+  return {
+    trace,
+    changes: kernel.changes,
+    clkName,
+    rstName,
+    inputs,
+    warnings: kernel.warnings,
+    output: kernel.output,
+    steps,
+    endTime,
+    finished: kernel.finished,
+  };
 }

@@ -1,91 +1,580 @@
-import type { Expr, Module, Range, Stmt } from '@owaveform/grammar';
-import type { Design, Signal } from './types.js';
-import { evalExpr } from './eval.js';
+/*
+ * Elaboration: flatten a parsed design into a single scope. Instance signals
+ * get dotted hierarchical names (u0.q), parameters fold to literals, memory
+ * accesses become explicit memread nodes / mem lvalues, and port connections
+ * become continuous assigns.
+ */
+import type {
+  Conn,
+  Design as AstDesign,
+  Expr,
+  Module,
+  Range,
+  SensItem,
+  Stmt,
+  Str,
+} from '@owaveform/grammar';
+import type { ContAssign, Design, ProcDef, RtExpr, RtFunction, RtLValue, RtStmt } from './types.js';
+import { evalConst } from './eval.js';
 
-export function elaborate(ast: Module): Design {
-  const signals = new Map<string, Signal>();
-  const order: string[] = [];
-  function rangeWidth(range: Range | null): number {
-    if (!range) return 1;
-    return evalExpr(range.msb, null, {}) - evalExpr(range.lsb, null, {}) + 1;
-  }
-  function declare(name: string, dir: Signal['dir'], kind: Signal['kind'], width: number): void {
-    const prev = signals.get(name);
-    if (prev) {
-      if (dir) prev.dir = dir;
-      if (kind) prev.kind = kind;
-      if (width > 1 || !prev.widthSet) {
-        prev.width = width;
-        prev.widthSet = width > 1 || prev.widthSet;
-      }
-      return;
+interface Scope {
+  path: string;
+  params: Map<string, number>;
+  /** local name -> kind + flat name */
+  names: Map<string, { kind: 'sig' | 'mem' | 'fn'; flat: string }>;
+}
+
+interface PortInfo {
+  name: string;
+  dir: 'input' | 'output' | 'inout';
+  flat: string;
+}
+
+export function elaborate(ast: AstDesign, topName?: string): Design {
+  const modules = new Map<string, Module>();
+  for (const m of ast.modules) modules.set(m.name, m);
+
+  const instantiated = new Set<string>();
+  for (const m of ast.modules)
+    for (const item of m.items) if (item.type === 'inst') instantiated.add(item.mod);
+  let top: Module | undefined;
+  if (topName) top = modules.get(topName);
+  else
+    top =
+      modules.get('top') ??
+      ast.modules.filter((m) => !instantiated.has(m.name)).at(-1) ??
+      ast.modules.at(-1);
+  if (!top) throw new Error('no module to elaborate' + (topName ? `: ${topName}` : ''));
+
+  const out: Design = {
+    name: top.name,
+    signals: new Map(),
+    memories: new Map(),
+    order: [],
+    assigns: [],
+    processes: [],
+    functions: new Map(),
+  };
+  instantiate(top, '', new Map(), modules, out, new Set());
+  return out;
+}
+
+function flatName(path: string, name: string): string {
+  return path ? path + '.' + name : name;
+}
+
+function rangeWidth(range: Range | null, params: Map<string, number>): number {
+  if (!range) return 1;
+  const w = evalConst(range.msb, params) - evalConst(range.lsb, params) + 1;
+  if (w < 1) throw new Error('invalid range width: ' + w);
+  if (w > 32) throw new Error('signal widths > 32 are not supported yet (see SEMANTICS.md)');
+  return w;
+}
+
+function declareSignal(
+  out: Design,
+  flat: string,
+  dir: 'input' | 'output' | 'inout' | null,
+  kind: 'wire' | 'reg' | null,
+  width: number,
+): void {
+  const prev = out.signals.get(flat);
+  if (prev) {
+    if (dir) prev.dir = dir;
+    if (kind) prev.kind = kind;
+    if (width > 1 || !prev.widthSet) {
+      prev.width = width;
+      prev.widthSet = width > 1 || prev.widthSet;
     }
-    signals.set(name, {
-      width,
-      widthSet: width > 1,
-      dir: dir || null,
-      kind: kind || null,
-      value: 0,
-    });
-    order.push(name);
+    return;
   }
-  for (const p of ast.ports) {
-    if (p.type === 'ansi') declare(p.name, p.dir, p.kind, rangeWidth(p.range));
+  out.signals.set(flat, {
+    name: flat,
+    width,
+    widthSet: width > 1,
+    dir: dir || null,
+    kind: kind || null,
+    value: 0,
+    listeners: [],
+  });
+  out.order.push(flat);
+}
+
+function instantiate(
+  mod: Module,
+  path: string,
+  overrides: Map<string, number>,
+  modules: Map<string, Module>,
+  out: Design,
+  stack: Set<string>,
+): PortInfo[] {
+  if (stack.has(mod.name)) throw new Error('recursive instantiation of module ' + mod.name);
+  stack = new Set(stack).add(mod.name);
+
+  const scope: Scope = { path, params: new Map(), names: new Map() };
+  const orderedParams: string[] = [];
+
+  // --- pass A: parameters ---
+  // Declaration-ordered defs; overridable = `parameter` (header or item), not localparam.
+  const defs: { name: string; value: Expr; overridable: boolean }[] = [];
+  for (const p of mod.params) defs.push({ name: p.name, value: p.value, overridable: true });
+  for (const item of mod.items)
+    if (item.type === 'paramdecl')
+      for (const p of item.params)
+        defs.push({ name: p.name, value: p.value, overridable: item.kind === 'parameter' });
+  const resolvedOverrides = new Map<string, number>();
+  const overridable = defs.filter((d) => d.overridable);
+  for (const [k, v] of overrides) {
+    const name = k.startsWith('#') ? overridable[Number(k.slice(1))]?.name : k;
+    if (name == null || !defs.some((d) => d.name === name && d.overridable))
+      throw new Error(
+        `invalid parameter override ${k.startsWith('#') ? '#' + k.slice(1) : '.' + k} on module ${mod.name}`,
+      );
+    resolvedOverrides.set(name, v);
+  }
+  for (const d of defs) {
+    orderedParams.push(d.name);
+    const ov = resolvedOverrides.get(d.name);
+    scope.params.set(d.name, ov != null ? ov >>> 0 : evalConst(d.value, scope.params) >>> 0);
+  }
+
+  // --- pass B: declarations (ports, nets, memories, functions) ---
+  const declare = (
+    name: string,
+    dir: 'input' | 'output' | 'inout' | null,
+    kind: 'wire' | 'reg' | null,
+    width: number,
+  ) => {
+    const flat = flatName(path, name);
+    declareSignal(out, flat, dir, kind, width);
+    if (!scope.names.has(name)) scope.names.set(name, { kind: 'sig', flat });
+  };
+
+  for (const p of mod.ports) {
+    if (p.type === 'ansi') declare(p.name, p.dir, p.kind, rangeWidth(p.range, scope.params));
     else declare(p.name, null, null, 1);
   }
-  const assigns: Design['assigns'] = [];
-  const alwaysBlocks: Design['alwaysBlocks'] = [];
-  for (const item of ast.items) {
-    if (item.type === 'decl') {
-      const w = rangeWidth(item.range);
-      for (const n of item.names) declare(n, item.dir, item.kind, w);
-      if (item.inits)
-        for (const di of item.inits)
-          if (di.init) assigns.push({ lv: { name: di.name, sel: null }, expr: di.init });
-    } else if (item.type === 'assign') assigns.push(item);
-    else if (item.type === 'always') alwaysBlocks.push(item);
+  for (const item of mod.items) {
+    if (item.type !== 'decl') continue;
+    const w = rangeWidth(item.range, scope.params);
+    item.names.forEach((n, i) => {
+      const dim = item.dims?.[i] ?? null;
+      if (dim) {
+        const a = evalConst(dim.msb, scope.params),
+          b = evalConst(dim.lsb, scope.params);
+        const base = Math.min(a, b),
+          size = Math.abs(a - b) + 1;
+        const flat = flatName(path, n);
+        if (out.memories.has(flat)) throw new Error('duplicate memory: ' + flat);
+        out.memories.set(flat, {
+          name: flat,
+          width: w,
+          size,
+          base,
+          data: new Uint32Array(size),
+          listeners: [],
+        });
+        scope.names.set(n, { kind: 'mem', flat });
+      } else {
+        declare(n, item.dir, item.kind, w);
+      }
+    });
   }
-  const seen = new Set<string>();
-  function walkExpr(e: Expr | null | undefined): void {
-    if (!e || typeof e !== 'object') return;
-    if (e.type === 'id') seen.add(e.name);
-    if (e.type === 'sel') {
-      seen.add(e.name);
-      const sel = e.sel as { idx?: Expr; msb?: Expr; lsb?: Expr };
-      walkExpr(sel.idx);
-      walkExpr(sel.msb);
-      walkExpr(sel.lsb);
+  for (const item of mod.items) {
+    if (item.type !== 'function') continue;
+    const flat = flatName(path, item.name);
+    scope.names.set(item.name, { kind: 'fn', flat });
+  }
+
+  // --- pass C: behavior (assigns, always, initial, functions) ---
+  const implicitDeclare = (name: string): string => {
+    declare(name, null, 'wire', 1);
+    return scope.names.get(name)!.flat;
+  };
+
+  const resolve = (name: string, locals?: Set<string>) => {
+    if (locals?.has(name)) return { kind: 'local' as const, flat: name };
+    if (scope.params.has(name)) return { kind: 'param' as const, value: scope.params.get(name)! };
+    const ent = scope.names.get(name);
+    if (ent) return ent;
+    return { kind: 'sig' as const, flat: implicitDeclare(name) };
+  };
+
+  function cloneExpr(e: Expr, locals?: Set<string>): RtExpr {
+    switch (e.type) {
+      case 'num':
+        return e;
+      case 'id': {
+        const r = resolve(e.name, locals);
+        if (r.kind === 'param') return { type: 'num', width: 32, value: r.value };
+        if (r.kind === 'mem') throw new Error('memory used without an index: ' + e.name);
+        return { type: 'id', name: r.flat };
+      }
+      case 'sel': {
+        const r = resolve(e.name, locals);
+        if (r.kind === 'param') throw new Error('select on parameter: ' + e.name);
+        if (r.kind === 'mem') {
+          if (e.sel.type !== 'bit')
+            throw new Error('part-select on memory is not supported: ' + e.name);
+          return { type: 'memread', name: r.flat, idx: cloneExpr(e.sel.idx, locals) };
+        }
+        const sel =
+          e.sel.type === 'bit'
+            ? { type: 'bit' as const, idx: cloneExpr(e.sel.idx, locals) as Expr }
+            : {
+                type: 'part' as const,
+                msb: cloneExpr(e.sel.msb, locals) as Expr,
+                lsb: cloneExpr(e.sel.lsb, locals) as Expr,
+              };
+        return { type: 'sel', name: r.flat, sel };
+      }
+      case 'un':
+        return { ...e, e: cloneExpr(e.e, locals) as Expr };
+      case 'bin':
+        return { ...e, l: cloneExpr(e.l, locals) as Expr, r: cloneExpr(e.r, locals) as Expr };
+      case 'cond':
+        return {
+          ...e,
+          c: cloneExpr(e.c, locals) as Expr,
+          t: cloneExpr(e.t, locals) as Expr,
+          f: cloneExpr(e.f, locals) as Expr,
+        };
+      case 'concat':
+        return { ...e, parts: e.parts.map((p) => cloneExpr(p, locals) as Expr) };
+      case 'call': {
+        const ent = scope.names.get(e.name);
+        if (!ent || ent.kind !== 'fn') throw new Error('unknown function: ' + e.name);
+        return { ...e, name: ent.flat, args: e.args.map((a) => cloneExpr(a, locals) as Expr) };
+      }
+      case 'sys':
+        return e;
     }
-    const any = e as unknown as Record<string, Expr>;
-    for (const k of ['l', 'r', 'e', 'c', 't', 'f', 'cond', 'expr']) walkExpr(any[k]);
-    if ('parts' in e && e.parts) e.parts.forEach(walkExpr);
+    throw new Error('cannot elaborate expression: ' + (e as { type?: string })?.type);
   }
-  function walkStmt(s: Stmt | null): void {
-    if (!s) return;
-    if (s.type === 'block') s.stmts.forEach(walkStmt);
-    else if (s.type === 'if') {
-      walkExpr(s.cond);
-      walkStmt(s.then);
-      walkStmt(s.else);
-    } else if (s.type === 'nba' || s.type === 'ba') {
-      seen.add(s.lv.name);
-      walkExpr(s.expr);
-      if (s.lv.sel) {
-        const sel = s.lv.sel as { idx?: Expr; msb?: Expr; lsb?: Expr };
-        walkExpr(sel.idx);
-        walkExpr(sel.msb);
-        walkExpr(sel.lsb);
+
+  function cloneLValue(
+    lv: { name: string; sel: Expr | null } | RtLValue,
+    locals?: Set<string>,
+  ): RtLValue {
+    const l = lv as {
+      name: string;
+      sel: { type: string; idx?: Expr; msb?: Expr; lsb?: Expr } | null;
+    };
+    const r = resolve(l.name, locals);
+    if (r.kind === 'param') throw new Error('assignment to parameter: ' + l.name);
+    if (r.kind === 'mem') {
+      if (!l.sel || l.sel.type !== 'bit')
+        throw new Error('memory writes need a word index: ' + l.name);
+      return {
+        name: r.flat,
+        sel: { type: 'bit', idx: cloneExpr(l.sel.idx!, locals) as Expr },
+        mem: true,
+      };
+    }
+    if (!l.sel) return { name: r.flat, sel: null };
+    if (l.sel.type === 'bit')
+      return { name: r.flat, sel: { type: 'bit', idx: cloneExpr(l.sel.idx!, locals) as Expr } };
+    return {
+      name: r.flat,
+      sel: {
+        type: 'part',
+        msb: cloneExpr(l.sel.msb!, locals) as Expr,
+        lsb: cloneExpr(l.sel.lsb!, locals) as Expr,
+      },
+    };
+  }
+
+  function cloneStmt(s: Stmt, locals?: Set<string>): RtStmt {
+    switch (s.type) {
+      case 'block':
+        return { ...s, stmts: s.stmts.map((st) => cloneStmt(st, locals)) };
+      case 'if':
+        return {
+          ...s,
+          cond: cloneExpr(s.cond, locals) as Expr,
+          then: cloneStmt(s.then, locals),
+          else: s.else ? cloneStmt(s.else, locals) : null,
+        };
+      case 'case':
+        return {
+          ...s,
+          subject: cloneExpr(s.subject, locals) as Expr,
+          items: s.items.map((it) => ({
+            exprs: it.exprs ? it.exprs.map((e) => cloneExpr(e, locals) as Expr) : null,
+            body: cloneStmt(it.body, locals),
+          })),
+        };
+      case 'delay':
+        return { ...s, stmt: s.stmt ? cloneStmt(s.stmt, locals) : null };
+      case 'syscall':
+        return {
+          ...s,
+          args: s.args.map((a) =>
+            (a as Str).type === 'str' ? a : (cloneExpr(a as Expr, locals) as Expr),
+          ),
+        };
+      case 'nba':
+      case 'ba':
+        return {
+          ...s,
+          lv: cloneLValue(s.lv as never, locals) as never,
+          expr: cloneExpr(s.expr, locals) as Expr,
+        };
+    }
+    throw new Error('cannot elaborate statement: ' + (s as { type?: string })?.type);
+  }
+
+  // functions first so bodies referencing them clone cleanly
+  for (const item of mod.items) {
+    if (item.type !== 'function') continue;
+    const flat = scope.names.get(item.name)!.flat;
+    const width = rangeWidth(item.range, scope.params);
+    const inputs = item.inputs.map((inp) => ({
+      name: inp.name,
+      width: rangeWidth(inp.range, scope.params),
+    }));
+    const locals = new Set([item.name, ...inputs.map((i) => i.name)]);
+    out.functions.set(flat, { name: item.name, width, inputs, body: cloneStmt(item.body, locals) });
+  }
+
+  for (const item of mod.items) {
+    switch (item.type) {
+      case 'decl':
+        if (item.inits)
+          for (const di of item.inits)
+            if (di.init)
+              out.assigns.push({
+                lv: { name: scope.names.get(di.name)!.flat, sel: null },
+                expr: cloneExpr(di.init),
+              });
+        break;
+      case 'assign':
+        out.assigns.push({ lv: cloneLValue(item.lv as never), expr: cloneExpr(item.expr) });
+        break;
+      case 'always': {
+        const body = cloneStmt(item.body);
+        if (item.sens === null) {
+          if (body.type !== 'delay' || body.n === 0)
+            throw new Error('free-running always must start with a nonzero # delay');
+          out.processes.push({ kind: 'freerun', sens: [], body });
+        } else if (item.sens === '*') {
+          out.processes.push({ kind: 'comb', sens: [], body });
+        } else {
+          const hasEdge = item.sens.some((s: SensItem) => s.edge !== null);
+          const allEdge = item.sens.every((s: SensItem) => s.edge !== null);
+          if (hasEdge && !allEdge)
+            throw new Error('mixed edge and level sensitivity is not supported');
+          const sens = item.sens.map((s: SensItem) => ({
+            edge: s.edge,
+            sig: resolveSig(s.sig),
+          }));
+          out.processes.push({ kind: hasEdge ? 'edge' : 'comb', sens, body });
+        }
+        break;
+      }
+      case 'initial':
+        out.processes.push({ kind: 'initial', sens: [], body: cloneStmt(item.body) });
+        break;
+      case 'inst': {
+        const child = modules.get(item.mod);
+        if (!child) throw new Error('unknown module: ' + item.mod);
+        const childPath = flatName(path, item.inst);
+        const childOverrides = new Map<string, number>();
+        item.params.forEach((c: Conn, i: number) => {
+          if (!c.expr) return;
+          const v = evalConst(cloneExpr(c.expr), new Map());
+          childOverrides.set(c.name ?? '#' + i, v);
+        });
+        const ports = instantiate(child, childPath, childOverrides, modules, out, stack);
+        connect(item.conns, ports, item.inst);
+        break;
       }
     }
   }
-  assigns.forEach((a) => {
-    seen.add(a.lv.name);
-    walkExpr(a.expr);
+
+  function resolveSig(name: string): string {
+    const r = resolve(name);
+    if (r.kind === 'param' || r.kind === 'mem')
+      throw new Error('invalid sensitivity target: ' + name);
+    return r.flat;
+  }
+
+  function connect(conns: Conn[], ports: PortInfo[], instName: string): void {
+    const named = conns.some((c) => c.name !== null);
+    if (named && conns.some((c) => c.name === null))
+      throw new Error(`mixed named and positional connections on ${instName}`);
+    const pairs: { port: PortInfo; expr: Expr | null }[] = [];
+    if (named) {
+      for (const c of conns) {
+        const port = ports.find((p) => p.name === c.name);
+        if (!port) throw new Error(`no port .${c.name} on ${instName}`);
+        pairs.push({ port, expr: c.expr });
+      }
+    } else {
+      if (conns.length > ports.length) throw new Error(`too many connections on ${instName}`);
+      conns.forEach((c, i) => pairs.push({ port: ports[i], expr: c.expr }));
+    }
+    for (const { port, expr } of pairs) {
+      if (!expr) continue; // unconnected: inputs stay 0, outputs float
+      if (port.dir === 'inout') throw new Error('inout ports are not supported');
+      const cloned = cloneExpr(expr);
+      if (port.dir === 'input') {
+        out.assigns.push({ lv: { name: port.flat, sel: null }, expr: cloned });
+      } else {
+        if (cloned.type === 'id') {
+          out.assigns.push({
+            lv: { name: cloned.name, sel: null },
+            expr: { type: 'id', name: port.flat },
+          });
+        } else if (cloned.type === 'sel') {
+          out.assigns.push({
+            lv: { name: cloned.name, sel: cloned.sel },
+            expr: { type: 'id', name: port.flat },
+          });
+        } else {
+          throw new Error(`output port .${port.name} must connect to a signal`);
+        }
+      }
+    }
+  }
+
+  // --- port info for the parent ---
+  return mod.ports.map((p) => {
+    const name = p.type === 'ansi' ? p.name : p.name;
+    const flat = scope.names.get(name)?.flat ?? flatName(path, name);
+    const sig = out.signals.get(flat);
+    const dir = sig?.dir;
+    if (!dir) throw new Error(`port ${name} of ${mod.name} has no direction`);
+    return { name, dir, flat };
   });
-  alwaysBlocks.forEach((b) => {
-    b.sens.forEach((s) => seen.add(s.sig));
-    walkStmt(b.body);
-  });
-  for (const n of seen) if (!signals.has(n)) declare(n, null, 'wire', 1);
-  return { name: ast.name, signals, order, assigns, alwaysBlocks };
+}
+
+/** Collect flat signal/memory names read by an elaborated expression/statement. */
+export function collectReads(
+  node: RtExpr | RtStmt | null,
+  design: Design,
+  into: Set<string>,
+  skip?: Set<string>,
+): Set<string> {
+  const seenFns = new Set<string>();
+  const walkExpr = (e: RtExpr | Expr | null | undefined, locals?: Set<string>): void => {
+    if (!e || typeof e !== 'object') return;
+    switch (e.type) {
+      case 'id':
+        if (!locals?.has(e.name) && !skip?.has(e.name)) into.add(e.name);
+        return;
+      case 'sel':
+        if (!locals?.has(e.name) && !skip?.has(e.name)) into.add(e.name);
+        if (e.sel.type === 'bit') walkExpr(e.sel.idx, locals);
+        else {
+          walkExpr(e.sel.msb, locals);
+          walkExpr(e.sel.lsb, locals);
+        }
+        return;
+      case 'memread':
+        into.add(e.name);
+        walkExpr((e as { idx: RtExpr }).idx, locals);
+        return;
+      case 'un':
+        walkExpr(e.e, locals);
+        return;
+      case 'bin':
+        walkExpr(e.l, locals);
+        walkExpr(e.r, locals);
+        return;
+      case 'cond':
+        walkExpr(e.c, locals);
+        walkExpr(e.t, locals);
+        walkExpr(e.f, locals);
+        return;
+      case 'concat':
+        e.parts.forEach((p) => walkExpr(p, locals));
+        return;
+      case 'call': {
+        e.args.forEach((a) => walkExpr(a, locals));
+        if (!seenFns.has(e.name)) {
+          seenFns.add(e.name);
+          const fn = design.functions.get(e.name);
+          if (fn) {
+            const fnLocals = new Set([fn.name, ...fn.inputs.map((i) => i.name)]);
+            walkStmt(fn.body, fnLocals);
+          }
+        }
+        return;
+      }
+    }
+  };
+  const walkStmt = (s: RtStmt | null, locals?: Set<string>): void => {
+    if (!s) return;
+    switch (s.type) {
+      case 'block':
+        s.stmts.forEach((st) => walkStmt(st, locals));
+        return;
+      case 'if':
+        walkExpr(s.cond, locals);
+        walkStmt(s.then, locals);
+        walkStmt(s.else, locals);
+        return;
+      case 'case':
+        walkExpr(s.subject, locals);
+        s.items.forEach((it) => {
+          it.exprs?.forEach((e) => walkExpr(e, locals));
+          walkStmt(it.body, locals);
+        });
+        return;
+      case 'delay':
+        walkStmt(s.stmt, locals);
+        return;
+      case 'syscall':
+        s.args.forEach((a) => {
+          if ((a as Str).type !== 'str') walkExpr(a as Expr, locals);
+        });
+        return;
+      case 'nba':
+      case 'ba': {
+        walkExpr(s.expr, locals);
+        const sel = (s.lv as RtLValue).sel;
+        if (sel) {
+          if (sel.type === 'bit') walkExpr(sel.idx, locals);
+          else {
+            walkExpr(sel.msb, locals);
+            walkExpr(sel.lsb, locals);
+          }
+        }
+        return;
+      }
+    }
+  };
+  if (node && 'type' in (node as object)) {
+    const t = (node as { type: string }).type;
+    if (['block', 'if', 'case', 'delay', 'syscall', 'nba', 'ba'].includes(t))
+      walkStmt(node as RtStmt);
+    else walkExpr(node as RtExpr);
+  }
+  return into;
+}
+
+/** Collect flat signal names written (BA or NBA) by an elaborated statement. */
+export function collectWrites(s: RtStmt | null, into: Set<string>): Set<string> {
+  if (!s) return into;
+  switch (s.type) {
+    case 'block':
+      s.stmts.forEach((st) => collectWrites(st, into));
+      break;
+    case 'if':
+      collectWrites(s.then, into);
+      collectWrites(s.else, into);
+      break;
+    case 'case':
+      s.items.forEach((it) => collectWrites(it.body, into));
+      break;
+    case 'delay':
+      collectWrites(s.stmt, into);
+      break;
+    case 'nba':
+    case 'ba':
+      into.add((s.lv as RtLValue).name);
+      break;
+  }
+  return into;
 }
