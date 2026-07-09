@@ -1,0 +1,254 @@
+/*
+ * Streaming VCD reader. Feed chunks with push(); call end() for the document.
+ * Tolerant of real-world output (Icarus, Verilator, GTKWave re-saves):
+ * arbitrary whitespace/CRLF, multi-char id codes, id aliases, `name [7:0]`
+ * var-name suffixes, values before the first #time, non-monotonic timestamps,
+ * $dumpall/$dumpon/$dumpoff blocks, real-valued vars (skipped).
+ *
+ * 2-state mapping: x/z bits read as 0; signals that ever carried x/z are
+ * listed in sawXZ. Vectors wider than 32 bits keep their low 32 bits and are
+ * listed in truncated. (See SEMANTICS.md.)
+ */
+
+export interface VcdVar {
+  id: string;
+  name: string;
+  /** full dotted name including scopes */
+  path: string;
+  width: number;
+  type: string;
+  scope: string[];
+}
+
+export interface VcdTimescale {
+  value: number;
+  unit: string;
+}
+
+export interface VcdDoc {
+  date: string | null;
+  version: string | null;
+  timescale: VcdTimescale | null;
+  vars: VcdVar[];
+  /** change lists keyed by var path (aliases each get a copy by reference) */
+  changes: Map<string, [number, number][]>;
+  sawXZ: Set<string>;
+  truncated: Set<string>;
+  endTime: number;
+  warnings: string[];
+}
+
+const SECTION_TEXT = new Set(['date', 'version', 'comment', 'timescale']);
+
+export class VcdParser {
+  private buf = '';
+  private inHeader = true;
+  private section: string | null = null;
+  private sectionTokens: string[] = [];
+  private scopeStack: string[] = [];
+  private pendingVector: { kind: 'b' | 'r'; digits: string } | null = null;
+  private time = 0;
+  private idChanges = new Map<string, [number, number][]>();
+  private idInfo = new Map<string, { width: number; paths: string[] }>();
+  private idSawXZ = new Set<string>();
+
+  readonly doc: VcdDoc = {
+    date: null,
+    version: null,
+    timescale: null,
+    vars: [],
+    changes: new Map(),
+    sawXZ: new Set(),
+    truncated: new Set(),
+    endTime: 0,
+    warnings: [],
+  };
+
+  push(chunk: string): void {
+    this.buf += chunk;
+    // keep a trailing partial token in the buffer
+    let end = this.buf.length;
+    while (end > 0 && !/\s/.test(this.buf[end - 1])) end--;
+    const usable = this.buf.slice(0, end);
+    this.buf = this.buf.slice(end);
+    if (usable.length === 0) return;
+    for (const tok of usable.split(/\s+/)) if (tok) this.token(tok);
+  }
+
+  end(): VcdDoc {
+    if (this.buf.trim()) this.token(this.buf.trim());
+    this.buf = '';
+    // fan changes out to all alias paths
+    for (const [id, list] of this.idChanges) {
+      const info = this.idInfo.get(id);
+      if (!info) continue;
+      for (const p of info.paths) this.doc.changes.set(p, list);
+      if (this.idSawXZ.has(id)) for (const p of info.paths) this.doc.sawXZ.add(p);
+    }
+    return this.doc;
+  }
+
+  private token(tok: string): void {
+    if (this.section !== null) {
+      if (tok === '$end') this.endSection();
+      else this.sectionTokens.push(tok);
+      return;
+    }
+    // a pending vector's id code may be ANY printable chars — including '$'
+    // (Icarus hands out '$' as an id) — so consume it before directive checks
+    if (this.pendingVector) {
+      this.valueToken(tok);
+      return;
+    }
+    if (tok[0] === '$') {
+      const kw = tok.slice(1);
+      if (kw === 'enddefinitions') {
+        this.section = 'enddefinitions';
+        this.sectionTokens = [];
+      } else if (kw === 'end') {
+        // stray $end (e.g. after $dumpvars) — ignore
+      } else if (SECTION_TEXT.has(kw) || kw === 'scope' || kw === 'var' || kw === 'upscope') {
+        this.section = kw;
+        this.sectionTokens = [];
+      } else if (['dumpvars', 'dumpall', 'dumpon', 'dumpoff'].includes(kw)) {
+        // value-change block markers: values follow until a stray $end
+      } else {
+        this.doc.warnings.push(`unknown directive ${tok} (ignored)`);
+      }
+      return;
+    }
+    if (this.inHeader) {
+      this.doc.warnings.push(`value token before $enddefinitions: ${tok}`);
+      return;
+    }
+    this.valueToken(tok);
+  }
+
+  private endSection(): void {
+    const kw = this.section!;
+    const toks = this.sectionTokens;
+    this.section = null;
+    switch (kw) {
+      case 'date':
+        this.doc.date = toks.join(' ');
+        break;
+      case 'version':
+        this.doc.version = toks.join(' ');
+        break;
+      case 'comment':
+        break;
+      case 'timescale': {
+        const text = toks.join(' ');
+        const m = text.match(/([0-9]+)\s*([munpf]?s)/);
+        if (m) this.doc.timescale = { value: parseInt(m[1], 10), unit: m[2] };
+        else this.doc.warnings.push(`unparseable $timescale: ${text}`);
+        break;
+      }
+      case 'scope':
+        // "$scope module top $end" — push the name (2nd token)
+        this.scopeStack.push(toks[1] ?? toks[0] ?? '?');
+        break;
+      case 'upscope':
+        this.scopeStack.pop();
+        break;
+      case 'var': {
+        // $var <type> <width> <id> <name...> $end  (name may include "[7:0]")
+        const [type, widthStr, id, ...nameToks] = toks;
+        if (!id || !nameToks.length) {
+          this.doc.warnings.push(`malformed $var: ${toks.join(' ')}`);
+          break;
+        }
+        let name = nameToks.join(' ');
+        name = name.replace(/\s*\[\d+(:\d+)?\]$/, '');
+        const width = parseInt(widthStr, 10) || 1;
+        const path = [...this.scopeStack, name].join('.');
+        const v: VcdVar = { id, name, path, width, type, scope: [...this.scopeStack] };
+        this.doc.vars.push(v);
+        if (width > 32) this.doc.truncated.add(path);
+        const info = this.idInfo.get(id);
+        if (info) info.paths.push(path);
+        else this.idInfo.set(id, { width, paths: [path] });
+        break;
+      }
+      case 'enddefinitions':
+        this.inHeader = false;
+        break;
+    }
+  }
+
+  private valueToken(tok: string): void {
+    if (this.pendingVector) {
+      const { kind, digits } = this.pendingVector;
+      this.pendingVector = null;
+      if (kind === 'r') return; // real values: skipped (id consumed)
+      this.record(tok, this.parseBits(tok, digits));
+      return;
+    }
+    const c = tok[0];
+    if (c === '#') {
+      const t = parseInt(tok.slice(1), 10);
+      if (Number.isFinite(t)) {
+        if (t < this.time)
+          this.doc.warnings.push(`non-monotonic timestamp #${t} (clamped to ${this.time})`);
+        else this.time = t;
+        this.doc.endTime = Math.max(this.doc.endTime, this.time);
+      }
+      return;
+    }
+    if (c === 'b' || c === 'B' || c === 'r' || c === 'R') {
+      const digits = tok.slice(1);
+      const kind = c === 'r' || c === 'R' ? 'r' : 'b';
+      this.pendingVector = { kind, digits };
+      return;
+    }
+    if ('01xXzZ'.includes(c)) {
+      const id = tok.slice(1);
+      if (!id) {
+        this.doc.warnings.push(`scalar change without id: ${tok}`);
+        return;
+      }
+      const isXZ = c !== '0' && c !== '1';
+      if (isXZ) this.idSawXZ.add(id);
+      this.record(id, c === '1' ? 1 : 0);
+      return;
+    }
+    this.doc.warnings.push(`unrecognized token: ${tok.slice(0, 20)}`);
+  }
+
+  private parseBits(id: string, digits: string): number {
+    let sawXZ = false;
+    let v = 0;
+    const start = Math.max(0, digits.length - 32);
+    for (let i = start; i < digits.length; i++) {
+      const ch = digits[i];
+      v = ((v << 1) | (ch === '1' ? 1 : 0)) >>> 0;
+      if (ch !== '0' && ch !== '1') sawXZ = true;
+    }
+    for (let i = 0; i < start; i++) if (digits[i] !== '0' && digits[i] !== '1') sawXZ = true;
+    if (sawXZ) this.idSawXZ.add(id);
+    return v;
+  }
+
+  private record(id: string, value: number): void {
+    let list = this.idChanges.get(id);
+    if (!list) {
+      list = [];
+      this.idChanges.set(id, list);
+    }
+    const last = list[list.length - 1];
+    if (last && last[0] === this.time) {
+      last[1] = value;
+      const prev = list[list.length - 2];
+      if ((prev ? prev[1] : null) === value) list.pop();
+    } else if (!last || last[1] !== value) {
+      list.push([this.time, value]);
+    }
+  }
+}
+
+/** One-shot convenience over VcdParser. */
+export function parseVcd(text: string): VcdDoc {
+  const p = new VcdParser();
+  p.push(text);
+  return p.end();
+}
