@@ -238,7 +238,11 @@ export class WaveView {
     const { w, h } = this.canvasSize();
     if (w === 0 || h === 0) return;
     this.renderer.setPixelRatio(window.devicePixelRatio || 1);
-    this.renderer.setSize(w, h, false);
+    // updateStyle must stay true: the canvas is an absolutely-positioned
+    // replaced element, so `inset: 0` does NOT stretch it — without an
+    // explicit CSS size it displays at its intrinsic (dpr-scaled) size and
+    // everything renders dpr× too large on Retina.
+    this.renderer.setSize(w, h);
     const v = this.view;
     this.camera.left = v.x0;
     this.camera.right = v.x0 + w / v.pps;
