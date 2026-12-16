@@ -4,7 +4,7 @@
   }
   // Parse a based literal, tracking x/z/? digits as don't-care masks
   // (used by casez/casex; value bits read as 0 — 2-state, see SEMANTICS.md).
-  function basedNum(widthStr, base, digits) {
+  function basedNum(widthStr, base, digits, signed = false) {
     const radix = { b: 2, h: 16, d: 10, o: 8 }[base.toLowerCase()];
     const clean = digits.replace(/_/g, "");
     let value = 0, xmask = 0, zmask = 0;
@@ -37,6 +37,7 @@
       }
     }
     const node = { type: "num", width, value };
+    if (signed) node.signed = true;
     if (xmask) node.xmask = xmask >>> 0;
     if (zmask) node.zmask = zmask >>> 0;
     return node;
@@ -72,7 +73,31 @@ PortItem
 Direction = INPUT { return "input"; } / OUTPUT { return "output"; } / INOUT { return "inout"; }
 NetKind = WIRE { return "wire"; } / REG { return "reg"; }
 
-Item = ParamItem / Decl / AssignStmt / AlwaysBlock / InitialBlock / FunctionDecl / Instantiation
+Item = ParamItem / Decl / AssignStmt / AlwaysBlock / InitialBlock / FunctionDecl / GenvarDecl / GenerateBlock / Instantiation
+
+GenvarDecl
+  = GENVAR __ names:IdentList _ ";"
+    { return { type: "genvar", names }; }
+
+GenerateBlock
+  = GENERATE _ items:(GenItem _)* ENDGENERATE
+    { return { type: "generate", items: items.map(i => i[0]) }; }
+
+GenItem = GenFor / GenIf / Item
+
+GenFor
+  = FOR _ "(" _ init:ForAssign _ ";" _ cond:Expr _ ";" _ step:ForAssign _ ")" _ body:GenBody
+    { return { type: "genfor", init, cond, step, body }; }
+
+GenIf
+  = IF _ "(" _ cond:Expr _ ")" _ thenB:GenBody elseB:(_ ELSE _ GenBody)?
+    { return { type: "genif", cond, then: thenB, else: elseB ? elseB[3] : null }; }
+
+GenBody
+  = BEGIN _ label:(":" _ Ident)? _ items:(GenItem _)* END
+    { return { label: label ? label[2] : null, items: items.map(i => i[0]) }; }
+  / item:GenItem
+    { return { label: null, items: [item] }; }
 
 ParamItem
   = kind:(PARAMETER { return "parameter"; } / LOCALPARAM { return "localparam"; })
@@ -254,10 +279,10 @@ String
   = '"' chars:$[^"]* '"' { return { type: "str", value: chars }; }
 
 Number
-  = width:$[0-9]+ _ "'" base:[bBhHdDoO] _ digits:$[0-9a-fA-FxXzZ_?]+
-    { return basedNum(width, base, digits); }
-  / "'" base:[bBhHdDoO] _ digits:$[0-9a-fA-F_]+
-    { return basedNum(null, base, digits); }
+  = width:$[0-9]+ _ "'" s:[sS]? base:[bBhHdDoO] _ digits:$[0-9a-fA-FxXzZ_?]+
+    { return basedNum(width, base, digits, !!s); }
+  / "'" s:[sS]? base:[bBhHdDoO] _ digits:$[0-9a-fA-F_]+
+    { return basedNum(null, base, digits, !!s); }
   / digits:$([0-9][0-9_]*) { return { type: "num", width: 32, value: parseInt(digits.replace(/_/g, ""), 10) >>> 0, signed: true }; }
 
 Ident
@@ -269,7 +294,7 @@ Keyword
     / "assign" / "always" / "initial" / "begin"
     / "if" / "else" / "posedge" / "negedge" / "or"
     / "parameter" / "localparam" / "casez" / "casex" / "case" / "default"
-    / "function" / "signed" / "integer" / "for") !IdChar
+    / "function" / "signed" / "integer" / "for" / "genvar" / "generate" / "endgenerate") !IdChar
 
 IdChar = [a-zA-Z0-9_$]
 
@@ -302,6 +327,9 @@ ENDFUNCTION = "endfunction" !IdChar
 SIGNED = "signed" !IdChar
 INTEGER = "integer" !IdChar
 FOR = "for" !IdChar
+GENVAR = "genvar" !IdChar
+GENERATE = "generate" !IdChar
+ENDGENERATE = "endgenerate" !IdChar
 
 _  = (WS / Comment)*
 __ = (WS / Comment)+

@@ -43,7 +43,48 @@ export interface PlainPort {
 export type Direction = 'input' | 'output' | 'inout';
 export type NetKind = 'wire' | 'reg';
 
-export type Item = ParamDecl | Decl | Assign | Always | Initial | FunctionDecl | Inst;
+export type Item =
+  | ParamDecl
+  | Decl
+  | Assign
+  | Always
+  | Initial
+  | FunctionDecl
+  | GenvarDecl
+  | GenerateBlock
+  | Inst;
+
+export type GenItem = GenFor | GenIf | Item;
+
+export interface GenvarDecl {
+  type: 'genvar';
+  names: string[];
+}
+
+export interface GenerateBlock {
+  type: 'generate';
+  items: GenItem[];
+}
+
+export interface GenBody {
+  label: string | null;
+  items: GenItem[];
+}
+
+export interface GenFor {
+  type: 'genfor';
+  init: { lv: LValue; expr: Expr };
+  cond: Expr;
+  step: { lv: LValue; expr: Expr };
+  body: GenBody;
+}
+
+export interface GenIf {
+  type: 'genif';
+  cond: Expr;
+  then: GenBody;
+  else: GenBody | null;
+}
 
 export interface ParamDecl {
   type: 'paramdecl';

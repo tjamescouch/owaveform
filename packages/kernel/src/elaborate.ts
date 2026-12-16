@@ -8,6 +8,9 @@ import type {
   Conn,
   Design as AstDesign,
   Expr,
+  GenBody,
+  GenItem,
+  Item,
   Module,
   Range,
   SensItem,
@@ -35,8 +38,18 @@ export function elaborate(ast: AstDesign, topName?: string): Design {
   for (const m of ast.modules) modules.set(m.name, m);
 
   const instantiated = new Set<string>();
-  for (const m of ast.modules)
-    for (const item of m.items) if (item.type === 'inst') instantiated.add(item.mod);
+  const scanInst = (items: GenItem[]): void => {
+    for (const item of items) {
+      if (item.type === 'inst') instantiated.add(item.mod);
+      else if (item.type === 'generate') scanInst(item.items);
+      else if (item.type === 'genfor') scanInst(item.body.items);
+      else if (item.type === 'genif') {
+        scanInst(item.then.items);
+        if (item.else) scanInst(item.else.items);
+      }
+    }
+  };
+  for (const m of ast.modules) scanInst(m.items);
   let top: Module | undefined;
   if (topName) top = modules.get(topName);
   else
@@ -148,6 +161,13 @@ function instantiate(
     scope.params.set(d.name, ov != null ? ov >>> 0 : evalConst(d.value, scope.params) >>> 0);
   }
 
+  // --- expand generate blocks ---
+  const genvars = new Set<string>();
+  for (const item of mod.items) {
+    if (item.type === 'genvar') for (const n of item.names) genvars.add(n);
+  }
+  const items = expandGenerate(mod.items, scope.params, genvars);
+
   // --- pass B: declarations (ports, nets, memories, functions) ---
   const declare = (
     name: string,
@@ -166,7 +186,7 @@ function instantiate(
       declare(p.name, p.dir, p.kind, rangeWidth(p.range, scope.params), !!p.signed);
     else declare(p.name, null, null, 1);
   }
-  for (const item of mod.items) {
+  for (const item of items) {
     if (item.type !== 'decl') continue;
     const isInteger = item.kind === 'integer';
     const w = isInteger ? 32 : rangeWidth(item.range, scope.params);
@@ -194,7 +214,7 @@ function instantiate(
       }
     });
   }
-  for (const item of mod.items) {
+  for (const item of items) {
     if (item.type !== 'function') continue;
     const flat = flatName(path, item.name);
     scope.names.set(item.name, { kind: 'fn', flat });
@@ -371,7 +391,7 @@ function instantiate(
   }
 
   // functions first so bodies referencing them clone cleanly
-  for (const item of mod.items) {
+  for (const item of items) {
     if (item.type !== 'function') continue;
     const flat = scope.names.get(item.name)!.flat;
     const width = rangeWidth(item.range, scope.params);
@@ -383,7 +403,7 @@ function instantiate(
     out.functions.set(flat, { name: item.name, width, inputs, body: cloneStmt(item.body, locals) });
   }
 
-  for (const item of mod.items) {
+  for (const item of items) {
     switch (item.type) {
       case 'decl':
         if (item.inits)
@@ -651,4 +671,147 @@ export function collectWrites(s: RtStmt | null, into: Set<string>): Set<string> 
       break;
   }
   return into;
+}
+
+function substExpr(e: Expr, env: Map<string, number>): Expr {
+  if (env.size === 0) return e;
+  switch (e.type) {
+    case 'id':
+      if (env.has(e.name)) return { type: 'num', width: 32, value: env.get(e.name)! >>> 0, signed: true };
+      return e;
+    case 'sel':
+      return { ...e, sel: substSel(e.sel, env) };
+    case 'un':
+      return { ...e, e: substExpr(e.e, env) };
+    case 'bin':
+      return { ...e, l: substExpr(e.l, env), r: substExpr(e.r, env) };
+    case 'cond':
+      return { ...e, c: substExpr(e.c, env), t: substExpr(e.t, env), f: substExpr(e.f, env) };
+    case 'concat':
+      return { ...e, parts: e.parts.map((p) => substExpr(p, env)) };
+    case 'repl':
+      return { ...e, count: substExpr(e.count, env), parts: e.parts.map((p) => substExpr(p, env)) };
+    case 'call':
+      return { ...e, args: e.args.map((a) => substExpr(a, env)) };
+    default:
+      return e;
+  }
+}
+
+function substSel(sel: any, env: Map<string, number>): any {
+  if (!sel) return sel;
+  if (sel.type === 'bit') return { type: 'bit', idx: substExpr(sel.idx, env) };
+  if (sel.type === 'part') return { type: 'part', msb: substExpr(sel.msb, env), lsb: substExpr(sel.lsb, env) };
+  return { ...sel, base: substExpr(sel.base, env), width: substExpr(sel.width, env) };
+}
+
+function substStmt(s: Stmt, env: Map<string, number>): Stmt {
+  if (env.size === 0) return s;
+  switch (s.type) {
+    case 'block':
+      return { ...s, stmts: s.stmts.map((st) => substStmt(st, env)) };
+    case 'if':
+      return { ...s, cond: substExpr(s.cond, env), then: substStmt(s.then, env), else: s.else ? substStmt(s.else, env) : null };
+    case 'case':
+      return {
+        ...s,
+        subject: substExpr(s.subject, env),
+        items: s.items.map((it) => ({
+          exprs: it.exprs ? it.exprs.map((e) => substExpr(e, env)) : null,
+          body: substStmt(it.body, env),
+        })),
+      };
+    case 'for':
+      return {
+        ...s,
+        init: { lv: { ...s.init.lv, sel: substSel(s.init.lv.sel, env) }, expr: substExpr(s.init.expr, env) },
+        cond: substExpr(s.cond, env),
+        step: { lv: { ...s.step.lv, sel: substSel(s.step.lv.sel, env) }, expr: substExpr(s.step.expr, env) },
+        body: substStmt(s.body, env),
+      };
+    case 'delay':
+      return { ...s, stmt: s.stmt ? substStmt(s.stmt, env) : null };
+    case 'syscall':
+      return { ...s, args: s.args.map((a) => (a.type === 'str' ? a : substExpr(a, env))) };
+    case 'nba':
+    case 'ba':
+      return { ...s, lv: { ...s.lv, sel: substSel(s.lv.sel, env) }, expr: substExpr(s.expr, env) };
+    default:
+      return s;
+  }
+}
+
+function substRange(r: Range | null, env: Map<string, number>): Range | null {
+  if (!r || env.size === 0) return r;
+  return { msb: substExpr(r.msb, env), lsb: substExpr(r.lsb, env) };
+}
+
+function substItem(item: Item, env: Map<string, number>, prefix: string): Item {
+  switch (item.type) {
+    case 'inst':
+      return {
+        ...item,
+        inst: prefix ? `${prefix}.${item.inst}` : item.inst,
+        params: item.params.map((c) => ({ ...c, expr: c.expr ? substExpr(c.expr, env) : null })),
+        conns: item.conns.map((c) => ({ ...c, expr: c.expr ? substExpr(c.expr, env) : null })),
+      };
+    case 'assign':
+      return { ...item, lv: { ...item.lv, sel: substSel(item.lv.sel, env) }, expr: substExpr(item.expr, env) };
+    case 'always':
+      return { ...item, body: substStmt(item.body, env) };
+    case 'initial':
+      return { ...item, body: substStmt(item.body, env) };
+    case 'decl':
+      return {
+        ...item,
+        range: substRange(item.range, env),
+        dims: item.dims ? item.dims.map((d) => substRange(d, env)) : undefined,
+        inits: item.inits
+          ? item.inits.map((di) => ({ ...di, init: di.init ? substExpr(di.init, env) : null, dim: substRange(di.dim ?? null, env) }))
+          : undefined,
+      };
+    default:
+      return item;
+  }
+}
+
+function expandGenerate(rawItems: Item[], params: Map<string, number>, genvars: Set<string>): Item[] {
+  const out: Item[] = [];
+  const evalGenExpr = (e: Expr, env: Map<string, number>): number => {
+    const merged = new Map(params);
+    for (const [k, v] of env) merged.set(k, v);
+    return evalConst(e, merged);
+  };
+  const expandBody = (body: GenBody, env: Map<string, number>, prefix: string): void => {
+    const nextPrefix = body.label ? (prefix ? `${prefix}.${body.label}` : body.label) : prefix;
+    expandList(body.items, env, nextPrefix);
+  };
+  const expandList = (list: GenItem[], env: Map<string, number>, prefix: string): void => {
+    for (const item of list) {
+      if (item.type === 'genvar') continue;
+      if (item.type === 'generate') {
+        expandList(item.items, env, prefix);
+      } else if (item.type === 'genif') {
+        if (evalGenExpr(item.cond, env) !== 0) expandBody(item.then, env, prefix);
+        else if (item.else) expandBody(item.else, env, prefix);
+      } else if (item.type === 'genfor') {
+        const gname = item.init.lv.name;
+        if (!genvars.has(gname)) throw new Error(`undeclared genvar: ${gname}`);
+        let v = evalGenExpr(item.init.expr, env);
+        for (let iter = 0; iter < 1024; iter++) {
+          const nextEnv = new Map(env);
+          nextEnv.set(gname, v);
+          if (evalGenExpr(item.cond, nextEnv) === 0) break;
+          const iterLabel = item.body.label ? `${item.body.label}[${v}]` : `g[${v}]`;
+          const iterPrefix = prefix ? `${prefix}.${iterLabel}` : iterLabel;
+          expandList(item.body.items, nextEnv, iterPrefix);
+          v = evalGenExpr(item.step.expr, nextEnv);
+        }
+      } else {
+        out.push(substItem(item, env, prefix));
+      }
+    }
+  };
+  expandList(rawItems, new Map(), '');
+  return out;
 }
