@@ -609,7 +609,9 @@ export class Kernel {
     if (kind !== 'case' && item.type === 'num') {
       dc = ((item.zmask ?? 0) | (kind === 'casex' ? (item.xmask ?? 0) : 0)) >>> 0;
     }
-    return (subj.v & ~dc) >>> 0 === (it.v & ~dc) >>> 0 && (subj.x & ~dc) >>> 0 === (it.x & ~dc) >>> 0;
+    return (
+      (subj.v & ~dc) >>> 0 === (it.v & ~dc) >>> 0 && (subj.x & ~dc) >>> 0 === (it.x & ~dc) >>> 0
+    );
   }
 }
 

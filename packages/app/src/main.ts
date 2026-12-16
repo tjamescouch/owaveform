@@ -156,7 +156,8 @@ function run(): void {
     const w = sim.warnings.length ? ' — ' + sim.warnings[0] : '';
     // when $finish ends the run before the CYCLES bound, say so — otherwise a
     // large CYCLES value looks broken when the window stays short
-    const span = sim.finished && sim.endTime < 2 * cycles ? `$finish @ t=${sim.endTime}` : `${cycles} cyc`;
+    const span =
+      sim.finished && sim.endTime < 2 * cycles ? `$finish @ t=${sim.endTime}` : `${cycles} cyc`;
     setStatus(
       `${design.name}: ${names.length} sigs, ${span}${w}`,
       sim.warnings.length ? 'err' : 'ok',

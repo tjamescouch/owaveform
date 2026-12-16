@@ -199,7 +199,8 @@ function instantiate(
       const mdim = item.mdims?.[i] ?? null;
       const dim = item.dims?.[i] ?? null;
       if (mdim && mdim.length > 1) {
-        if (mdim.length > 2) throw new Error('arrays with more than 2 dimensions are not supported: ' + n);
+        if (mdim.length > 2)
+          throw new Error('arrays with more than 2 dimensions are not supported: ' + n);
         const a0 = evalConst(mdim[0].msb, scope.params),
           b0 = evalConst(mdim[0].lsb, scope.params);
         const a1 = evalConst(mdim[1].msb, scope.params),
@@ -265,10 +266,29 @@ function instantiate(
     const i0 = cloneExpr(sels[0].idx, locals) as Expr;
     const i1 = cloneExpr(sels[1].idx, locals) as Expr;
     const off0: Expr =
-      r.base0 === 0 ? i0 : { type: 'bin', op: '-', l: i0, r: { type: 'num', width: 32, value: r.base0 >>> 0, signed: true } };
+      r.base0 === 0
+        ? i0
+        : {
+            type: 'bin',
+            op: '-',
+            l: i0,
+            r: { type: 'num', width: 32, value: r.base0 >>> 0, signed: true },
+          };
     const off1: Expr =
-      r.base1 === 0 ? i1 : { type: 'bin', op: '-', l: i1, r: { type: 'num', width: 32, value: r.base1 >>> 0, signed: true } };
-    const row: Expr = { type: 'bin', op: '*', l: off0, r: { type: 'num', width: 32, value: r.size1 >>> 0, signed: true } };
+      r.base1 === 0
+        ? i1
+        : {
+            type: 'bin',
+            op: '-',
+            l: i1,
+            r: { type: 'num', width: 32, value: r.base1 >>> 0, signed: true },
+          };
+    const row: Expr = {
+      type: 'bin',
+      op: '*',
+      l: off0,
+      r: { type: 'num', width: 32, value: r.size1 >>> 0, signed: true },
+    };
     return { type: 'bin', op: '+', l: row, r: off1 };
   };
 
@@ -287,14 +307,19 @@ function instantiate(
       case 'id': {
         const r = resolve(e.name, locals);
         if (r.kind === 'param') return { type: 'num', width: 32, value: r.value };
-        if (r.kind === 'mem' || r.kind === 'mem2d') throw new Error('memory used without an index: ' + e.name);
+        if (r.kind === 'mem' || r.kind === 'mem2d')
+          throw new Error('memory used without an index: ' + e.name);
         return { type: 'id', name: r.flat };
       }
       case 'sel': {
         const r = resolve(e.name, locals);
         if (r.kind === 'param') throw new Error('select on parameter: ' + e.name);
         if (r.kind === 'mem2d') {
-          return { type: 'memread', name: r.flat, idx: mem2dIndex(r, (e as any).sels, locals, e.name) };
+          return {
+            type: 'memread',
+            name: r.flat,
+            idx: mem2dIndex(r, (e as any).sels, locals, e.name),
+          };
         }
         if (r.kind === 'mem') {
           if (e.sel.type !== 'bit')
@@ -733,7 +758,8 @@ function substExpr(e: Expr, env: Map<string, number>): Expr {
   if (env.size === 0) return e;
   switch (e.type) {
     case 'id':
-      if (env.has(e.name)) return { type: 'num', width: 32, value: env.get(e.name)! >>> 0, signed: true };
+      if (env.has(e.name))
+        return { type: 'num', width: 32, value: env.get(e.name)! >>> 0, signed: true };
       return e;
     case 'sel': {
       const sels = (e as any).sels ? (e as any).sels.map((s: any) => substSel(s, env)) : undefined;
@@ -759,7 +785,8 @@ function substExpr(e: Expr, env: Map<string, number>): Expr {
 function substSel(sel: any, env: Map<string, number>): any {
   if (!sel) return sel;
   if (sel.type === 'bit') return { type: 'bit', idx: substExpr(sel.idx, env) };
-  if (sel.type === 'part') return { type: 'part', msb: substExpr(sel.msb, env), lsb: substExpr(sel.lsb, env) };
+  if (sel.type === 'part')
+    return { type: 'part', msb: substExpr(sel.msb, env), lsb: substExpr(sel.lsb, env) };
   return { ...sel, base: substExpr(sel.base, env), width: substExpr(sel.width, env) };
 }
 
@@ -769,7 +796,12 @@ function substStmt(s: Stmt, env: Map<string, number>): Stmt {
     case 'block':
       return { ...s, stmts: s.stmts.map((st) => substStmt(st, env)) };
     case 'if':
-      return { ...s, cond: substExpr(s.cond, env), then: substStmt(s.then, env), else: s.else ? substStmt(s.else, env) : null };
+      return {
+        ...s,
+        cond: substExpr(s.cond, env),
+        then: substStmt(s.then, env),
+        else: s.else ? substStmt(s.else, env) : null,
+      };
     case 'case':
       return {
         ...s,
@@ -782,9 +814,15 @@ function substStmt(s: Stmt, env: Map<string, number>): Stmt {
     case 'for':
       return {
         ...s,
-        init: { lv: { ...s.init.lv, sel: substSel(s.init.lv.sel, env) }, expr: substExpr(s.init.expr, env) },
+        init: {
+          lv: { ...s.init.lv, sel: substSel(s.init.lv.sel, env) },
+          expr: substExpr(s.init.expr, env),
+        },
         cond: substExpr(s.cond, env),
-        step: { lv: { ...s.step.lv, sel: substSel(s.step.lv.sel, env) }, expr: substExpr(s.step.expr, env) },
+        step: {
+          lv: { ...s.step.lv, sel: substSel(s.step.lv.sel, env) },
+          expr: substExpr(s.step.expr, env),
+        },
         body: substStmt(s.body, env),
       };
     case 'delay':
@@ -793,8 +831,14 @@ function substStmt(s: Stmt, env: Map<string, number>): Stmt {
       return { ...s, args: s.args.map((a) => (a.type === 'str' ? a : substExpr(a, env))) };
     case 'nba':
     case 'ba': {
-      const lvSels = (s.lv as any).sels ? (s.lv as any).sels.map((sl: any) => substSel(sl, env)) : undefined;
-      return { ...s, lv: { ...s.lv, sel: substSel(s.lv.sel, env), ...(lvSels ? { sels: lvSels } : {}) }, expr: substExpr(s.expr, env) };
+      const lvSels = (s.lv as any).sels
+        ? (s.lv as any).sels.map((sl: any) => substSel(sl, env))
+        : undefined;
+      return {
+        ...s,
+        lv: { ...s.lv, sel: substSel(s.lv.sel, env), ...(lvSels ? { sels: lvSels } : {}) },
+        expr: substExpr(s.expr, env),
+      };
     }
     default:
       return s;
@@ -816,7 +860,11 @@ function substItem(item: Item, env: Map<string, number>, prefix: string): Item {
         conns: item.conns.map((c) => ({ ...c, expr: c.expr ? substExpr(c.expr, env) : null })),
       };
     case 'assign':
-      return { ...item, lv: { ...item.lv, sel: substSel(item.lv.sel, env) }, expr: substExpr(item.expr, env) };
+      return {
+        ...item,
+        lv: { ...item.lv, sel: substSel(item.lv.sel, env) },
+        expr: substExpr(item.expr, env),
+      };
     case 'always':
       return { ...item, body: substStmt(item.body, env) };
     case 'initial':
@@ -830,7 +878,11 @@ function substItem(item: Item, env: Map<string, number>, prefix: string): Item {
           ? item.mdims.map((rs) => (rs ? rs.map((d) => substRange(d, env)!) : null))
           : undefined,
         inits: item.inits
-          ? item.inits.map((di) => ({ ...di, init: di.init ? substExpr(di.init, env) : null, dim: substRange(di.dim ?? null, env) }))
+          ? item.inits.map((di) => ({
+              ...di,
+              init: di.init ? substExpr(di.init, env) : null,
+              dim: substRange(di.dim ?? null, env),
+            }))
           : undefined,
       };
     default:
@@ -838,7 +890,11 @@ function substItem(item: Item, env: Map<string, number>, prefix: string): Item {
   }
 }
 
-function expandGenerate(rawItems: Item[], params: Map<string, number>, genvars: Set<string>): Item[] {
+function expandGenerate(
+  rawItems: Item[],
+  params: Map<string, number>,
+  genvars: Set<string>,
+): Item[] {
   const out: Item[] = [];
   const evalGenExpr = (e: Expr, env: Map<string, number>): number => {
     const merged = new Map(params);

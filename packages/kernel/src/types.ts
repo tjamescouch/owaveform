@@ -163,15 +163,14 @@ export function formatDisplay(fmt: string, args: (DisplayArg | number)[]): strin
             const nib = Math.min(4, a.w - n * 4);
             const xm = (a.x >>> (n * 4)) & ((1 << nib) - 1);
             if (!xm) s += ((a.v >>> (n * 4)) & 0xf).toString(16);
-            else s += xm === ((1 << nib) - 1) ? 'x' : 'X';
+            else s += xm === (1 << nib) - 1 ? 'x' : 'X';
           }
           return s.replace(/^0+(?=.)/, '');
         }
         case 'b': {
           if (!a.x) return a.v.toString(2);
           let s = '';
-          for (let n = a.w - 1; n >= 0; n--)
-            s += (a.x >>> n) & 1 ? 'x' : String((a.v >>> n) & 1);
+          for (let n = a.w - 1; n >= 0; n--) s += (a.x >>> n) & 1 ? 'x' : String((a.v >>> n) & 1);
           return s.replace(/^0+(?=.)/, '');
         }
         case 't':

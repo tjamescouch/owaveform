@@ -185,7 +185,7 @@ xmask plane event-for-event (z≡x via the reader). First 100-seed x-run: 70/100
 26 failures were one sign bug (`x | zmask` going negative without `>>> 0`), and
 the rest all traced to one real semantics bug: our `==`/`!=` returned x whenever
 any operand bit was x, but LRM 5.1.8 only allows x when the relation is
-*ambiguous* — definite differing bits prove inequality (Icarus agrees). After
+_ambiguous_ — definite differing bits prove inequality (Icarus agrees). After
 both fixes: 100/100, frozen as `xseeds` 1001–1100 in the corpus (runs in `pnpm
 test`), plus 300 fresh random seeds (half x-mode) clean. This is the D13 payoff:
 the oracle now checks x-propagation itself. Bench cost of dual-plane evaluation: sim

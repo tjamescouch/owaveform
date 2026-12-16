@@ -44,15 +44,7 @@ export type Direction = 'input' | 'output' | 'inout';
 export type NetKind = 'wire' | 'reg';
 
 export type Item =
-  | ParamDecl
-  | Decl
-  | Assign
-  | Always
-  | Initial
-  | FunctionDecl
-  | GenvarDecl
-  | GenerateBlock
-  | Inst;
+  ParamDecl | Decl | Assign | Always | Initial | FunctionDecl | GenvarDecl | GenerateBlock | Inst;
 
 export type GenItem = GenFor | GenIf | Item;
 

@@ -98,9 +98,9 @@ describe('generate / genvar blocks', () => {
         end
       endmodule
     `);
-    expect(lastVal(sim, 'y0')).toBe(210);        // 30 * 7
-    expect(lastVal(sim, 'y1')).toBe(5);          // 20 >>> 2
-    expect(lastVal(sim, 'y2')).toBe(30);         // 10 * 3
+    expect(lastVal(sim, 'y0')).toBe(210); // 30 * 7
+    expect(lastVal(sim, 'y1')).toBe(5); // 20 >>> 2
+    expect(lastVal(sim, 'y2')).toBe(30); // 10 * 3
     expect(lastVal(sim, 'y3')).toBe(0xfffffffc); // -16 >>> 2 = -4
   });
 
@@ -205,7 +205,7 @@ describe('2D unpacked arrays & 32-bit MACs', () => {
       endmodule
     `);
     expect(lastVal(sim, 'C00')).toBe(27);
-    expect(lastVal(sim, 'C01')).toBe((-9) >>> 0);
+    expect(lastVal(sim, 'C01')).toBe(-9 >>> 0);
     expect(lastVal(sim, 'C10')).toBe(23);
     expect(lastVal(sim, 'C11')).toBe(29);
   });
