@@ -48,6 +48,8 @@ export interface Memory {
   size: number;
   /** lowest declared index (data[i] holds word base+i) */
   base: number;
+  /** declared signed: element reads are signed operands (LRM) */
+  signed: boolean;
   data: Uint32Array;
   listeners: Listener[];
 }

@@ -42,8 +42,14 @@ function exprSrc(e: RtExpr, sc: CompileScope): string {
       return `(((${b}) >= 32) ? 0 : (((${base}) >>> (${b})) & ${lit(maskOf(w))}))`;
     }
     case 'memread': {
+      const mm = sc.design.memories.get(e.name);
       const m = `M[${JSON.stringify(e.name)}]`;
-      return `(((${m}.data[(${exprSrc(e.idx, sc)}) - ${m}.base]) ?? 0) >>> 0)`;
+      const raw = `(((${m}.data[(${exprSrc(e.idx, sc)}) - ${m}.base]) ?? 0) >>> 0)`;
+      if (mm?.signed && mm.width < 32) {
+        const sh = 32 - mm.width;
+        return `((((${raw}) << ${sh}) >> ${sh}) >>> 0)`;
+      }
+      return raw;
     }
     case 'un': {
       const v = exprSrc(e.e, sc);

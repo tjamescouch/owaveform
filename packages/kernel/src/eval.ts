@@ -73,6 +73,8 @@ export function exprSigned(
       if (ctx.LW && e.name in ctx.LW) return false;
       return ctx.design.signals.get(e.name)?.signed ?? false;
     }
+    case 'memread':
+      return ctx.design.memories.get(e.name)?.signed ?? false;
     case 'un':
       return (e.op === '-' || e.op === '~') && exprSigned(e.e, ctx);
     case 'bin':
@@ -197,7 +199,10 @@ export function evalExpr(e: RtExpr, ctx: EvalCtx): number {
     case 'memread': {
       const m = ctx.M[e.name];
       const i = evalExpr(e.idx, ctx) - m.base;
-      return (m.data[i] ?? 0) >>> 0;
+      const raw = (m.data[i] ?? 0) >>> 0;
+      // a signed memory element is a signed operand: extend from its
+      // declared width (idempotent if the stored word is already extended)
+      return m.signed && m.width < 32 ? signExtend(raw, m.width) >>> 0 : raw;
     }
     case 'un': {
       const v = evalExpr(e.e, ctx);
@@ -515,7 +520,12 @@ export function eval4(e: RtExpr, ctx: EvalCtx): VX {
       const idx = eval4(e.idx, ctx);
       const m = ctx.M[e.name];
       if (idx.x) return { v: 0, x: maskOf(m.width) };
-      return { v: (m.data[idx.v - m.base] ?? 0) >>> 0, x: 0 }; // memories 2-state
+      const raw = (m.data[idx.v - m.base] ?? 0) >>> 0; // memories 2-state
+      // signed memory element: extend from its declared width (idempotent)
+      return {
+        v: m.signed && m.width < 32 ? signExtend(raw, m.width) >>> 0 : raw,
+        x: 0,
+      };
     }
     case 'un': {
       const a = eval4(e.e, ctx);

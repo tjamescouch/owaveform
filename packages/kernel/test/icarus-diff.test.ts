@@ -20,6 +20,24 @@ const CASES: Record<string, string> = {
     endmodule
   `,
 
+  'signed memory elements are signed operands': `
+    module tb;
+      reg signed [31:0] lut [0:3];
+      reg signed [15:0] sm [0:1];
+      reg signed [31:0] a, p;
+      initial begin
+        lut[0] = -32'sd4096; lut[1] = 32'sd2048; lut[2] = -32'sd100;
+        sm[0] = -16'sd300; sm[1] = 16'sd7;
+        a = 32'sd3;
+        p = (a * lut[0]) >>> 12;
+        $display("p=%0d lut0=%0d cmp=%0d sh=%0d", p, lut[0],
+                 (lut[2] < 32'sd0) ? 1 : 0, lut[0] >>> 4);
+        $display("sm0=%0d ext=%0d", sm[0], sm[0] + 32'sd0);
+        $finish;
+      end
+    endmodule
+  `,
+
   'counter with async reset': `
     module tb;
       reg clk, rst;

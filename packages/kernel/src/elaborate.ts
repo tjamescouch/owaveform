@@ -215,6 +215,7 @@ function instantiate(
           width: w,
           size: size0 * size1,
           base: 0,
+          signed: !!item.signed || isInteger,
           data: new Uint32Array(size0 * size1),
           listeners: [],
         });
@@ -231,6 +232,7 @@ function instantiate(
           width: w,
           size,
           base,
+          signed: !!item.signed || isInteger,
           data: new Uint32Array(size),
           listeners: [],
         });

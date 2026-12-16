@@ -155,7 +155,9 @@ settle…`) and moves on instead of hanging.
 - **Signedness**: `signed` declarations and `integer` (32-bit signed reg).
   Comparisons are signed only when _both_ operands are signed (LRM); plain decimal
   literals are signed, based literals unsigned. `>>>` is arithmetic when its left
-  operand is signed. Everything else stays unsigned 32-bit arithmetic.
+  operand is signed. A `signed` memory's element reads are signed operands,
+  sign-extended from the declared width (Icarus-matched). Everything else stays
+  unsigned 32-bit arithmetic.
 - **Wide signals (>32 bits, up to 1024)**: word-array storage, bit/part/indexed
   selects and whole-signal constant assigns only — using a wide signal as a plain
   operand is an elaboration/runtime error. Traces and the viewer carry the low 32
