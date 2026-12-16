@@ -25,6 +25,7 @@ import {
   evalConst,
   evalExpr,
   evalZ,
+  exprSigned,
   exprWidth,
   makeInterpretedFn,
   maskOf,
@@ -443,7 +444,7 @@ export class Kernel {
   /** evaluate a $display/$monitor argument with x plane and static width */
   private dispArg(e: RtExpr): DisplayArg {
     const r = this.eval4(e);
-    return { v: r.v, x: r.x, w: exprWidth(e, this.ctx) };
+    return { v: r.v, x: r.x, w: exprWidth(e, this.ctx), s: exprSigned(e, this.ctx) };
   }
 
   private formatArgs(args: (RtExpr | Str)[]): string {

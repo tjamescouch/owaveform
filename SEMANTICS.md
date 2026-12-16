@@ -85,7 +85,9 @@ settle…`) and moves on instead of hanging.
 
 - `$display`/`$write` support `%d %0d %h %x %b %t` and `\n`/`\t`. **`%d` is not
   width-padded** (Icarus pads to the operand's decimal width) — use `%0d` in
-  differential tests. `$write` currently emits a full line, like `$display`.
+  differential tests. `%d`/`%0d` of a signed operand prints signed decimal
+  (Icarus-matched); `%t`, `%h`, `%b` and unsigned operands print the bit
+  pattern. `$write` currently emits a full line, like `$display`.
 - `$monitor` prints at the end of any time step in which a monitored argument value
   changed; `$time` in the argument list formats but does not trigger (LRM §17.1.4).
   One active monitor set per `$monitor` call; `$monitoron/off` are not implemented.

@@ -5,6 +5,21 @@ import { describe, it, expect } from 'vitest';
 import { hasIcarus, runIcarus, runOurs } from './icarus.js';
 
 const CASES: Record<string, string> = {
+  '%0d prints signed operands as signed': `
+    module tb;
+      reg signed [31:0] a;
+      reg signed [7:0] b;
+      reg [31:0] u;
+      integer i;
+      initial begin
+        a = -24157; b = -5; u = 32'hFFFFA123; i = -1;
+        $display("a=%0d b=%0d u=%0d i=%0d", a, b, u, i);
+        $display("sum=%0d diff=%0d", a + a, b - b);
+        $finish;
+      end
+    endmodule
+  `,
+
   'counter with async reset': `
     module tb;
       reg clk, rst;

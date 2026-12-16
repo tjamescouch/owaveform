@@ -132,11 +132,13 @@ export interface SimResult {
   finished: boolean;
 }
 
-/** One $display argument: value, xmask, and static width (for x digits). */
+/** One $display argument: value, xmask, static width (for x digits), and
+ * static signedness (%d prints signed operands as signed, like Icarus). */
 export interface DisplayArg {
   v: number;
   x: number;
   w: number;
+  s?: boolean;
 }
 
 /**
@@ -173,7 +175,15 @@ export function formatDisplay(fmt: string, args: (DisplayArg | number)[]): strin
         case 't':
         case 'd':
         default: {
-          if (!a.x) return String(a.v);
+          if (!a.x) {
+            // %d of a signed operand prints signed decimal (IEEE 1364,
+            // matching Icarus); %t and unsigned operands stay unsigned.
+            if (a.s && conv.toLowerCase() === 'd') {
+              const sh = 32 - Math.min(a.w, 32);
+              return String(((a.v << sh) >> sh) | 0);
+            }
+            return String(a.v);
+          }
           const full = a.w >= 32 ? 0xffffffff : ((1 << a.w) - 1) >>> 0;
           return (a.x & full) === full ? 'x' : 'X';
         }
