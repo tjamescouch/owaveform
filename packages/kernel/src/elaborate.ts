@@ -24,7 +24,11 @@ interface Scope {
   path: string;
   params: Map<string, number>;
   /** local name -> kind + flat name */
-  names: Map<string, { kind: 'sig' | 'mem' | 'fn'; flat: string }>;
+  names: Map<
+    string,
+    | { kind: 'sig' | 'mem' | 'fn'; flat: string }
+    | { kind: 'mem2d'; flat: string; base0: number; size0: number; base1: number; size1: number }
+  >;
 }
 
 interface PortInfo {
@@ -192,8 +196,30 @@ function instantiate(
     const w = isInteger ? 32 : rangeWidth(item.range, scope.params);
     const kind = isInteger ? 'reg' : (item.kind as 'wire' | 'reg' | null);
     item.names.forEach((n, i) => {
+      const mdim = item.mdims?.[i] ?? null;
       const dim = item.dims?.[i] ?? null;
-      if (dim) {
+      if (mdim && mdim.length > 1) {
+        if (mdim.length > 2) throw new Error('arrays with more than 2 dimensions are not supported: ' + n);
+        const a0 = evalConst(mdim[0].msb, scope.params),
+          b0 = evalConst(mdim[0].lsb, scope.params);
+        const a1 = evalConst(mdim[1].msb, scope.params),
+          b1 = evalConst(mdim[1].lsb, scope.params);
+        const base0 = Math.min(a0, b0),
+          size0 = Math.abs(a0 - b0) + 1;
+        const base1 = Math.min(a1, b1),
+          size1 = Math.abs(a1 - b1) + 1;
+        const flat = flatName(path, n);
+        if (out.memories.has(flat)) throw new Error('duplicate memory: ' + flat);
+        out.memories.set(flat, {
+          name: flat,
+          width: w,
+          size: size0 * size1,
+          base: 0,
+          data: new Uint32Array(size0 * size1),
+          listeners: [],
+        });
+        scope.names.set(n, { kind: 'mem2d', flat, base0, size0, base1, size1 });
+      } else if (dim) {
         const a = evalConst(dim.msb, scope.params),
           b = evalConst(dim.lsb, scope.params);
         const base = Math.min(a, b),
@@ -226,6 +252,24 @@ function instantiate(
     return scope.names.get(name)!.flat;
   };
 
+  const mem2dIndex = (
+    r: { base0: number; size1: number; base1: number },
+    sels: any[] | null | undefined,
+    locals?: Set<string>,
+    name?: string,
+  ): Expr => {
+    if (!sels || sels.length !== 2 || sels[0].type !== 'bit' || sels[1].type !== 'bit')
+      throw new Error('2D array access requires two scalar indices: ' + name);
+    const i0 = cloneExpr(sels[0].idx, locals) as Expr;
+    const i1 = cloneExpr(sels[1].idx, locals) as Expr;
+    const off0: Expr =
+      r.base0 === 0 ? i0 : { type: 'bin', op: '-', l: i0, r: { type: 'num', width: 32, value: r.base0 >>> 0, signed: true } };
+    const off1: Expr =
+      r.base1 === 0 ? i1 : { type: 'bin', op: '-', l: i1, r: { type: 'num', width: 32, value: r.base1 >>> 0, signed: true } };
+    const row: Expr = { type: 'bin', op: '*', l: off0, r: { type: 'num', width: 32, value: r.size1 >>> 0, signed: true } };
+    return { type: 'bin', op: '+', l: row, r: off1 };
+  };
+
   const resolve = (name: string, locals?: Set<string>) => {
     if (locals?.has(name)) return { kind: 'local' as const, flat: name };
     if (scope.params.has(name)) return { kind: 'param' as const, value: scope.params.get(name)! };
@@ -241,12 +285,15 @@ function instantiate(
       case 'id': {
         const r = resolve(e.name, locals);
         if (r.kind === 'param') return { type: 'num', width: 32, value: r.value };
-        if (r.kind === 'mem') throw new Error('memory used without an index: ' + e.name);
+        if (r.kind === 'mem' || r.kind === 'mem2d') throw new Error('memory used without an index: ' + e.name);
         return { type: 'id', name: r.flat };
       }
       case 'sel': {
         const r = resolve(e.name, locals);
         if (r.kind === 'param') throw new Error('select on parameter: ' + e.name);
+        if (r.kind === 'mem2d') {
+          return { type: 'memread', name: r.flat, idx: mem2dIndex(r, (e as any).sels, locals, e.name) };
+        }
         if (r.kind === 'mem') {
           if (e.sel.type !== 'bit')
             throw new Error('part-select on memory is not supported: ' + e.name);
@@ -323,6 +370,13 @@ function instantiate(
     };
     const r = resolve(l.name, locals);
     if (r.kind === 'param') throw new Error('assignment to parameter: ' + l.name);
+    if (r.kind === 'mem2d') {
+      return {
+        name: r.flat,
+        sel: { type: 'bit', idx: mem2dIndex(r, (l as any).sels, locals, l.name) },
+        mem: true,
+      };
+    }
     if (r.kind === 'mem') {
       if (!l.sel || l.sel.type !== 'bit')
         throw new Error('memory writes need a word index: ' + l.name);
@@ -460,7 +514,7 @@ function instantiate(
 
   function resolveSig(name: string): string {
     const r = resolve(name);
-    if (r.kind === 'param' || r.kind === 'mem')
+    if (r.kind === 'param' || r.kind === 'mem' || r.kind === 'mem2d')
       throw new Error('invalid sensitivity target: ' + name);
     return r.flat;
   }
@@ -679,8 +733,10 @@ function substExpr(e: Expr, env: Map<string, number>): Expr {
     case 'id':
       if (env.has(e.name)) return { type: 'num', width: 32, value: env.get(e.name)! >>> 0, signed: true };
       return e;
-    case 'sel':
-      return { ...e, sel: substSel(e.sel, env) };
+    case 'sel': {
+      const sels = (e as any).sels ? (e as any).sels.map((s: any) => substSel(s, env)) : undefined;
+      return { ...e, sel: substSel(e.sel, env), ...(sels ? { sels } : {}) };
+    }
     case 'un':
       return { ...e, e: substExpr(e.e, env) };
     case 'bin':
@@ -734,8 +790,10 @@ function substStmt(s: Stmt, env: Map<string, number>): Stmt {
     case 'syscall':
       return { ...s, args: s.args.map((a) => (a.type === 'str' ? a : substExpr(a, env))) };
     case 'nba':
-    case 'ba':
-      return { ...s, lv: { ...s.lv, sel: substSel(s.lv.sel, env) }, expr: substExpr(s.expr, env) };
+    case 'ba': {
+      const lvSels = (s.lv as any).sels ? (s.lv as any).sels.map((sl: any) => substSel(sl, env)) : undefined;
+      return { ...s, lv: { ...s.lv, sel: substSel(s.lv.sel, env), ...(lvSels ? { sels: lvSels } : {}) }, expr: substExpr(s.expr, env) };
+    }
     default:
       return s;
   }
@@ -766,6 +824,9 @@ function substItem(item: Item, env: Map<string, number>, prefix: string): Item {
         ...item,
         range: substRange(item.range, env),
         dims: item.dims ? item.dims.map((d) => substRange(d, env)) : undefined,
+        mdims: item.mdims
+          ? item.mdims.map((rs) => (rs ? rs.map((d) => substRange(d, env)!) : null))
+          : undefined,
         inits: item.inits
           ? item.inits.map((di) => ({ ...di, init: di.init ? substExpr(di.init, env) : null, dim: substRange(di.dim ?? null, env) }))
           : undefined,

@@ -103,6 +103,7 @@ export interface Decl {
   inits?: { name: string; init: Expr | null; dim?: Range | null }[];
   /** Memory dimension per name (e.g. reg [7:0] mem [0:255]), null for scalars. */
   dims?: (Range | null)[];
+  mdims?: (Range[] | null)[];
 }
 
 export interface Assign {

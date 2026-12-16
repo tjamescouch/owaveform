@@ -131,3 +131,82 @@ describe('generate / genvar blocks', () => {
     expect(lastVal(sim, 'y')).toBe(12);
   });
 });
+
+describe('2D unpacked arrays & 32-bit MACs', () => {
+  it('reads and writes 2D register arrays including non-zero bounds', () => {
+    const sim = run(`
+      module tb;
+        reg [31:0] rf [0:3][0:3];
+        reg [15:0] grid [1:2][2:4];
+        reg [31:0] r0, r1;
+        reg [15:0] g0;
+        integer i, j;
+        initial begin
+          for (i = 0; i < 4; i = i + 1)
+            for (j = 0; j < 4; j = j + 1)
+              rf[i][j] = i * 16 + j;
+          grid[2][4] = 16'hBEEF;
+          #1 r0 = rf[2][3];
+          r1 = rf[3][1];
+          g0 = grid[2][4];
+          #1 $finish;
+        end
+      endmodule
+    `);
+    expect(lastVal(sim, 'r0')).toBe(2 * 16 + 3);
+    expect(lastVal(sim, 'r1')).toBe(3 * 16 + 1);
+    expect(lastVal(sim, 'g0')).toBe(0xbeef);
+  });
+
+  it('computes a 2x2 signed 32-bit matrix multiply via 32-bit MAC PEs and 2D arrays', () => {
+    const sim = run(`
+      module mac32(
+        input clk,
+        input rst,
+        input en,
+        input signed [31:0] a,
+        input signed [31:0] b,
+        output reg signed [31:0] acc
+      );
+        always @(posedge clk) begin
+          if (rst) acc <= 32'sd0;
+          else if (en) acc <= acc + a * b;
+        end
+      endmodule
+
+      module tb;
+        reg clk, rst, en;
+        reg signed [31:0] A [0:1][0:1];
+        reg signed [31:0] B [0:1][0:1];
+        reg [1:0] k;
+        wire signed [31:0] C00, C01, C10, C11;
+
+        // C[r][c] = sum_k A[r][k] * B[k][c]
+        mac32 pe00 (.clk(clk), .rst(rst), .en(en), .a(A[0][k]), .b(B[k][0]), .acc(C00));
+        mac32 pe01 (.clk(clk), .rst(rst), .en(en), .a(A[0][k]), .b(B[k][1]), .acc(C01));
+        mac32 pe10 (.clk(clk), .rst(rst), .en(en), .a(A[1][k]), .b(B[k][0]), .acc(C10));
+        mac32 pe11 (.clk(clk), .rst(rst), .en(en), .a(A[1][k]), .b(B[k][1]), .acc(C11));
+
+        always #1 clk = ~clk;
+
+        initial begin
+          clk = 0; rst = 1; en = 0; k = 0;
+          // A = [[3, -2], [5, 4]], B = [[7, 1], [-3, 6]]
+          // C = [[27, -9], [23, 29]]
+          A[0][0] = 32'sd3;  A[0][1] = -32'sd2;
+          A[1][0] = 32'sd5;  A[1][1] = 32'sd4;
+          B[0][0] = 32'sd7;  B[0][1] = 32'sd1;
+          B[1][0] = -32'sd3; B[1][1] = 32'sd6;
+          #2 rst = 0; en = 1; k = 0;
+          #2 k = 1;
+          #2 en = 0;
+          #2 $finish;
+        end
+      endmodule
+    `);
+    expect(lastVal(sim, 'C00')).toBe(27);
+    expect(lastVal(sim, 'C01')).toBe((-9) >>> 0);
+    expect(lastVal(sim, 'C10')).toBe(23);
+    expect(lastVal(sim, 'C11')).toBe(29);
+  });
+});

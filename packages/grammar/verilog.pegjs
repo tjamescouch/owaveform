@@ -113,7 +113,8 @@ Decl
   / kind:NetKind _ sgn:(SIGNED __)? range:Range? _ names:DeclAssignList _ ";"
     { return { type: "decl", dir: null, kind, signed: !!sgn, range,
                names: names.map(n => n.name), inits: names,
-               dims: names.map(n => n.dim || null) }; }
+               dims: names.map(n => n.dim || null),
+               mdims: names.map(n => n.dims || null) }; }
   / INTEGER __ names:IdentList _ ";"
     { return { type: "decl", dir: null, kind: "integer", signed: true, range: null, names }; }
 
@@ -122,7 +123,9 @@ IdentList = head:Ident tail:(_ "," _ Ident)* { return [head, ...tail.map(t => t[
 DeclAssignList
   = head:DeclAssign tail:(_ "," _ DeclAssign)* { return [head, ...tail.map(t => t[3])]; }
 DeclAssign
-  = name:Ident _ dim:Range !(_ "=") { return { name, init: null, dim }; }
+  = name:Ident dims:(_ Range)+ !(_ "=")
+    { const rs = dims.map(d => d[1]);
+      return { name, init: null, dim: rs.length === 1 ? rs[0] : null, dims: rs }; }
   / name:Ident _ "=" _ e:Expr { return { name, init: e }; }
   / name:Ident { return { name, init: null }; }
 
@@ -227,7 +230,8 @@ SysArgs
 SysArg = String / Expr
 
 LValue
-  = name:Ident _ sel:Select? { return { name, sel }; }
+  = name:Ident sels:(_ Select)*
+    { return { name, sel: sels.length === 1 ? sels[0][1] : null, sels: sels.length > 1 ? sels.map(s => s[1]) : null }; }
 
 Select
   = "[" _ base:Expr _ "+:" _ width:Expr _ "]" { return { type: "plus", base, width }; }
@@ -264,7 +268,10 @@ Primary
   / "(" _ e:Expr _ ")" { return e; }
   / "$" name:Ident { return { type: "sys", name }; }
   / name:Ident _ "(" _ args:ExprList? _ ")" { return { type: "call", name, args: args || [] }; }
-  / name:Ident _ sel:Select? { return sel ? { type: "sel", name, sel } : { type: "id", name }; }
+  / name:Ident sels:(_ Select)*
+    { if (!sels.length) return { type: "id", name };
+      if (sels.length === 1) return { type: "sel", name, sel: sels[0][1] };
+      return { type: "sel", name, sel: sels[0][1], sels: sels.map(s => s[1]) }; }
 
 ExprList
   = head:Expr tail:(_ "," _ Expr)* { return [head, ...tail.map(t => t[3])]; }
