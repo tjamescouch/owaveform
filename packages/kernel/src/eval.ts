@@ -1076,10 +1076,16 @@ export type WideLookup = (
 export function evalWideConst(e: RtExpr, width: number, lookup?: WideLookup): Uint32Array | null {
   const sgn = wideSigned(e, lookup);
   if (sgn === null) return null;
-  const v = wideVal(e, BigInt(width), sgn, lookup);
+  // Icarus sizes the expression at the LARGER of the target and the
+  // expression's own width, then cuts (F52): a 64-bit operand shifted
+  // into a 40-bit target keeps its high bits until the final cut
+  const self = wideSelfWidth(e, lookup);
+  const EW = BigInt(Math.max(width, self ?? 0));
+  const v = wideVal(e, EW, sgn, lookup);
   if (v === null) return null;
+  const vv = v & ((1n << BigInt(width)) - 1n);
   const words = new Uint32Array(Math.ceil(width / 32));
-  for (let i = 0; i < words.length; i++) words[i] = Number((v >> BigInt(32 * i)) & 0xffffffffn);
+  for (let i = 0; i < words.length; i++) words[i] = Number((vv >> BigInt(32 * i)) & 0xffffffffn);
   return words;
 }
 
@@ -1088,6 +1094,7 @@ type WideNode = {
   value?: number;
   width?: number;
   signed?: boolean;
+  unsized?: boolean;
   wideWords?: number[];
   name?: string;
   op?: string;
@@ -1145,9 +1152,11 @@ function wideSelfWidth(e: RtExpr, lookup?: WideLookup): number | null {
   const node = e as WideNode;
   switch (node.type) {
     case 'num':
-      return node.wideWords
-        ? Math.max(node.width ?? 0, node.wideWords.length * 32)
-        : (node.width ?? null);
+      // the declared width wins: 40'h0 is 40 bits, not two words (F52);
+      // an UNSIZED wide decimal (width stored as 32) takes its words' width
+      if (node.wideWords)
+        return node.width != null && node.width > 32 ? node.width : node.wideWords.length * 32;
+      return node.width ?? null;
     case 'id': {
       const r = lookup?.(node.name!);
       return r ? r.width : null;
@@ -1213,7 +1222,12 @@ function wideVal(e: RtExpr, W: bigint, sgn: boolean, lookup?: WideLookup): bigin
         raw = BigInt(node.value! >>> 0);
       }
       raw = maskW(raw, ow < W ? ow : W);
-      if (node.signed && sgn && ow < W && (raw >> (ow - 1n)) & 1n) raw = maskW(raw - (1n << ow), W);
+      // an unsized decimal is signed in Verilog, but one written as
+      // 2147483648..4294967295 is a positive VALUE that merely sets bit
+      // 31: Icarus keeps the value, so no sign extension (F52)
+      const bigDec = !!node.unsized && !node.wideWords && node.value! >>> 0 >= 0x80000000;
+      if (node.signed && sgn && ow < W && !bigDec && (raw >> (ow - 1n)) & 1n)
+        raw = maskW(raw - (1n << ow), W);
       return raw;
     }
     case 'id': {
@@ -1237,7 +1251,9 @@ function wideVal(e: RtExpr, W: bigint, sgn: boolean, lookup?: WideLookup): bigin
     case 'bin': {
       if (node.op === '<<' || node.op === '>>' || node.op === '>>>') {
         const l = wideVal(node.l!, W, sgn, lookup);
-        const c = wideVal(node.r!, W, false, lookup);
+        // the count is self-determined (F52): 4-bit 15+1 shifts by 0
+        const rw = wideSelfWidth(node.r!, lookup) ?? 32;
+        const c = wideVal(node.r!, BigInt(rw), false, lookup);
         if (l === null || c === null || c > 2048n) return null;
         if (node.op === '<<') return maskW(l << c, W);
         if (node.op === '>>') return l >> c;
@@ -1252,6 +1268,12 @@ function wideVal(e: RtExpr, W: bigint, sgn: boolean, lookup?: WideLookup): bigin
         case '-':
           return maskW(l - r, W);
         case '*':
+          // cut at the context width, like + and - (the standard's rule).
+          // Icarus's folding of a multiply whose UNSIZED-decimal operand
+          // overflows the context is context-dependent in ways that defy
+          // a single rule (probed: three answers for one subexpression in
+          // three contexts) -- SEMANTICS.md lists the deviation; sized
+          // multiplies agree everywhere tested.
           return maskW(l * r, W);
         case '/': {
           if (r === 0n) return null;
@@ -1277,7 +1299,9 @@ function wideVal(e: RtExpr, W: bigint, sgn: boolean, lookup?: WideLookup): bigin
     case 'cond': {
       const cs = wideSigned(node.c!, lookup);
       if (cs === null) return null;
-      const c = wideVal(node.c!, W, cs, lookup);
+      // the condition is self-determined (F52): (4'd15+4'd1) tests 0
+      const cw = wideSelfWidth(node.c!, lookup) ?? 32;
+      const c = wideVal(node.c!, BigInt(cw), cs, lookup);
       if (c === null) return null;
       return wideVal(c !== 0n ? node.t! : node.f!, W, sgn, lookup);
     }

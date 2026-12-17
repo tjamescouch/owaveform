@@ -8,6 +8,61 @@ import { hasIcarus, runIcarus, runOurs } from './icarus.js';
 
 const CASES: { name: string; src: string; expect: string[] }[] = [
   {
+    name: 'a sized literal of 33-63 bits keeps its declared width (F52)',
+    src: `module t;
+  reg [63:0] b, c, d;
+  initial begin
+    b = {24'h5, 40'h0};
+    c = {2{33'h1}};
+    d = 40'shff00000000;
+    #1 $display("B %0h %0h C %0h %0h D %0h %0h", b[63:32], b[31:0], c[63:32], c[31:0], d[63:32], d[31:0]);
+    $finish;
+  end
+endmodule`,
+    expect: ['B 500 0 C 2 1 D ffffffff 0'],
+  },
+  {
+    name: 'a wider operand keeps its high bits until the final cut (F52)',
+    src: `module t;
+  reg [39:0] b, c;
+  initial begin
+    b = 64'hff00000000000000 >> 32;
+    c = 64'hff00000000000000 / 64'h100000000;
+    #1 $display("B %0h %0h C %0h %0h", b[39:32], b[31:0], c[39:32], c[31:0]);
+    $finish;
+  end
+endmodule`,
+    expect: ['B 0 ff000000 C 0 ff000000'],
+  },
+  {
+    name: 'conditions and shift counts are self-determined (F52)',
+    src: `module t;
+  reg [63:0] b, c, d;
+  initial begin
+    b = (4'd15 + 4'd1) ? 64'd1 : 64'd2;
+    c = (~32'hffffffff) ? 64'd1 : 64'd2;
+    d = 64'd1 << (4'd15 + 4'd1);
+    #1 $display("B %0d C %0d D %0d", b[31:0], c[31:0], d[31:0]);
+    $finish;
+  end
+endmodule`,
+    expect: ['B 2 C 2 D 1'],
+  },
+  {
+    name: 'an unsized decimal past 2^31 is a positive value (F52)',
+    src: `module t;
+  reg [63:0] b, c;
+  localparam [63:0] P = 4294967295;
+  initial begin
+    b = 4294967295;
+    c = P;
+    #1 $display("B %0h %0h C %0h %0h", b[63:32], b[31:0], c[63:32], c[31:0]);
+    $finish;
+  end
+endmodule`,
+    expect: ['B 0 ffffffff C 0 ffffffff'],
+  },
+  {
     name: 'a narrow signed literal sign-extends into the wide target (F49)',
     src: `module t;
   reg [63:0] b, c;

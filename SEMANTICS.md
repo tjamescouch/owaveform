@@ -193,15 +193,26 @@ settle…`) and moves on instead of hanging.
 - **Wide signals (>32 bits, up to 1024)**: word-array storage, bit/part/indexed
   selects and whole-signal constant assigns only — using a wide signal as a plain
   operand is an elaboration/runtime error. A whole-signal constant assign
-  evaluates at the target's full width, fixed-width as Icarus does (F47,
-  F49): every intermediate is cut to the context width (a carry does not
-  survive into a shift), `>>` is logical on the masked bits, `>>>` is
-  arithmetic only when the whole expression is signed, and a literal
-  sign-extends from its own width only when the whole expression is
-  signed (`b = 8'shff` fills every word; `32'shffffffff + 64'h0` does
-  not). Covers sized and wide unsized literals, `~`, unary `-`,
-  `+ - * / % & | ^ ^~`, constant shifts, `?:`, nested concatenation and
-  replication, and ranged parameters wider than 32 bits. A constant form
+  evaluates at the LARGER of the target's width and the expression's own
+  width, then cuts to the target, fixed-width as Icarus does (F47, F49,
+  F52): every intermediate is cut to that context width (a carry does
+  not survive into a shift, but a 64-bit operand keeps its high bits in
+  a 40-bit assignment until the final cut), `>>` is logical on the
+  masked bits, `>>>` is arithmetic only when the whole expression is
+  signed, a literal of any width keeps its DECLARED width (`40'h0` is 40
+  bits, not two words) and sign-extends from it only when the whole
+  expression is signed (`b = 8'shff` fills every word; `32'shffffffff +
+64'h0` does not), `?:` conditions and shift counts are evaluated at
+  their own width (`(4'd15 + 4'd1)` tests and shifts as 0), and an
+  unsized decimal written as 2147483648..4294967295 is a positive value,
+  never sign-extended. Covers sized and wide unsized literals, `~`,
+  unary `-`, `+ - * / % & | ^ ^~`, constant shifts, `?:`, nested
+  concatenation and replication, and ranged parameters wider than 32
+  bits. Known deviation: a constant multiply whose unsized-decimal
+  operand makes the product overflow the context width folds
+  context-dependently in Icarus (one subexpression, three contexts,
+  three answers when probed); owaveform cuts it at the context width
+  like every other operator. Sized multiplies agree everywhere tested. A constant form
   outside this list (a comparison, a reduction, division by zero) and
   any non-constant right-hand side evaluate at 32 bits and zero-extend.
   Traces and the viewer carry the low 32 bits.

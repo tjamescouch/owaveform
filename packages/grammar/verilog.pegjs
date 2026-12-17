@@ -331,7 +331,7 @@ Number
   / digits:$([0-9][0-9_]*) {
       const clean = digits.replace(/_/g, "");
       const full = parseInt(clean, 10);
-      const node = { type: "num", width: 32, value: full >>> 0, signed: true };
+      const node = { type: "num", width: 32, value: full >>> 0, signed: true, unsized: true };
       if (full > 0xffffffff) {
         // an unsized decimal wider than 32 bits keeps its full value for
         // wide-constant contexts (F47); 32-bit contexts still truncate
