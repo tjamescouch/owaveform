@@ -18,19 +18,20 @@ if (!hasIcarus()) {
   process.exit(2);
 }
 
-console.log(`diffuzz: ${n} cases from base seed ${base} (odd cases run in x-mode)`);
+console.log(`diffuzz: ${n} cases from base seed ${base} (cycling plain/x/signed modes)`);
 let failures = 0;
 for (let i = 0; i < n; i++) {
   const seed = (base + i * 2654435761) >>> 0;
-  const xMode = i % 2 === 1;
-  const mismatches = runCase(generate(seed, { x: xMode }));
+  const mode = i % 3; // 0 plain, 1 x, 2 signed
+  const mismatches = runCase(generate(seed, { x: mode === 1, signed: mode === 2 }));
   if (mismatches.length) {
     failures++;
     const m = mismatches[0];
-    const file = `diffuzz-fail-${seed}${xMode ? '-x' : ''}.v`;
+    const tag = mode === 1 ? '-x' : mode === 2 ? '-s' : '';
+    const file = `diffuzz-fail-${seed}${tag}.v`;
     writeFileSync(file, m.source);
     console.error(
-      `FAIL seed=${seed}${xMode ? ' (x-mode)' : ''} ${m.signal} @t=${m.time}: ` +
+      `FAIL seed=${seed}${tag} ${m.signal} @t=${m.time}: ` +
         `ours=${m.ours}/x${m.oursX} icarus=${m.icarus}/x${m.icarusX} (${m.mode}) -> ${file}`,
     );
   } else if ((i + 1) % 25 === 0) {

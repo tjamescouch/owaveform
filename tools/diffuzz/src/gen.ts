@@ -1,12 +1,14 @@
 /*
  * Random RTL + testbench generator for differential fuzzing (subset ∩ Icarus).
  *
- * Width discipline: our kernel evaluates all expressions in 32 bits
- * (SEMANTICS.md deviation); the LRM sizes intermediates by context. To keep
- * the oracle sharp on operator/scheduling semantics rather than rediscovering
- * that known deviation, every generated intermediate is a 32-bit wire (where
- * Icarus's context is also 32), and register updates use only single
- * top-level operations, which are masking-equivalent.
+ * Width discipline (default mode): every generated intermediate is a 32-bit
+ * unsigned wire, so the oracle stays sharp on operator/scheduling semantics.
+ * With `{signed: true}` (ROADMAP stage 2) that discipline is deliberately
+ * dropped: wires take mixed widths and signedness, literals can be signed,
+ * comparisons lose their 32-bit padding, and >>> / signed division and
+ * modulus appear — the oracle then checks the kernel's context-determined
+ * width calculus itself. All signed-mode draws are guarded so the other
+ * modes keep their historical random streams and frozen corpora.
  *
  * x-discipline (default mode): every reg has an async reset, every testbench
  * input is driven at t=0, so values are 2-state from the first time step
@@ -39,10 +41,13 @@ function mulberry32(seed: number): () => number {
 export interface GenOpts {
   /** drop the x-avoidance discipline (D13 stage C) */
   x?: boolean;
+  /** drop the 32-bit-unsigned-wire discipline (ROADMAP stage 2) */
+  signed?: boolean;
 }
 
 export function generate(seed: number, opts: GenOpts = {}): GenCase {
   const X = !!opts.x;
+  const SGN = !!opts.signed;
   const rnd = mulberry32(seed || 1);
   const pick = <T>(arr: T[]): T => arr[Math.floor(rnd() * arr.length)];
   const int = (n: number): number => Math.floor(rnd() * n);
@@ -56,8 +61,13 @@ export function generate(seed: number, opts: GenOpts = {}): GenCase {
   const regs = Array.from({ length: NUM_REGS }, (_, i) => ({
     name: `r${i}`,
     width: pick(REG_WIDTHS),
+    signed: SGN && rnd() < 0.5,
   }));
-  const wires = Array.from({ length: NUM_WIRES }, (_, i) => `w${i}`);
+  const wires = Array.from({ length: NUM_WIRES }, (_, i) => ({
+    name: `w${i}`,
+    width: SGN ? pick([8, 16, 32]) : 32,
+    signed: SGN && rnd() < 0.5,
+  }));
 
   /** reference usable inside a 32-bit wire expression */
   const ref = (wiresAvail: number): string => {
@@ -73,13 +83,13 @@ export function generate(seed: number, opts: GenOpts = {}): GenCase {
       return r.name;
     }
     if (wiresAvail > 0) {
-      const w = `w${int(wiresAvail)}`;
+      const w = wires[int(wiresAvail)];
       if (rnd() < 0.3) {
-        const lo = int(32);
-        const hi = Math.min(31, lo + int(16));
-        return `${w}[${hi}:${lo}]`;
+        const lo = int(w.width);
+        const hi = Math.min(w.width - 1, lo + int(16));
+        return `${w.name}[${hi}:${lo}]`;
       }
-      return w;
+      return w.name;
     }
     return pick(inputs);
   };
@@ -94,6 +104,11 @@ export function generate(seed: number, opts: GenOpts = {}): GenCase {
         for (let i = 1; i < w; i++) digits += pick(['0', '1', 'x']);
         return `${w}'b${digits}`;
       }
+      if (SGN && rnd() < 0.25) {
+        const w = pick([8, 16, 32]);
+        const v = int(1 << Math.min(w - 1, 15));
+        return rnd() < 0.5 ? `(-${w}'sd${v})` : `${w}'sd${v}`;
+      }
       if (rnd() < 0.3) return `32'd${int(0xffff)}`;
       return ref(wiresAvail);
     }
@@ -107,13 +122,18 @@ export function generate(seed: number, opts: GenOpts = {}): GenCase {
         // `!` is a self-determined boundary (LRM width context): keep its
         // operand a plain signal so truthiness matches our 32-bit evaluator
         return rnd() < 0.5 ? `(~${e()})` : `(!${ref(wiresAvail)})`;
-      case 3:
-        // relational/equality operands form their own width context (max of
-        // the two sides, independent of the assignment context) — OR with a
-        // 32-bit zero so Icarus compares at 32 bits like our evaluator
-        return `((${e()} | 32'd0) ${pick(['==', '!=', '<', '>', '<=', '>='])} (${e()} | 32'd0))`;
+      case 3: {
+        // in signed mode operands form their own context unpadded; the
+        // default mode keeps the historical 32-bit padding (and its
+        // historical draw order: left, operator, right)
+        const a = e();
+        const op = pick(['==', '!=', '<', '>', '<=', '>=']);
+        const b = e();
+        if (SGN) return `(${a} ${op} ${b})`;
+        return `((${a} | 32'd0) ${op} (${b} | 32'd0))`;
+      }
       case 4:
-        return `(${e()} ${pick(['<<', '>>'])} ${int(31)})`;
+        return `(${e()} ${pick(SGN ? ['<<', '>>', '>>>'] : ['<<', '>>'])} ${int(31)})`;
       case 5:
         // ternary conditions are self-determined: compare against unsized 0
         // to force a 32-bit context on the condition subtree
@@ -126,6 +146,10 @@ export function generate(seed: number, opts: GenOpts = {}): GenCase {
       }
       case 7:
         return `(${pick(['&', '|', '^'])}${ref(wiresAvail)})`;
+      case 8:
+        // signed mode: division/modulus by a nonzero signed constant
+        if (SGN) return `(${e()} ${pick(['/', '%'])} ${rnd() < 0.5 ? '' : '-'}16'sd${7 + int(25)})`;
+        return ref(wiresAvail);
       default:
         return ref(wiresAvail);
     }
@@ -136,16 +160,27 @@ export function generate(seed: number, opts: GenOpts = {}): GenCase {
   lines.push(`  input clk, input rst,`);
   lines.push(inputs.map((n) => `  input [7:0] ${n}`).join(',\n'));
   lines.push(`);`);
-  for (const r of regs) lines.push(`  reg [${r.width - 1}:0] ${r.name};`);
-  for (let i = 0; i < NUM_WIRES; i++) lines.push(`  wire [31:0] w${i} = ${expr32(2 + int(2), i)};`);
+  for (const r of regs)
+    lines.push(`  reg ${r.signed ? 'signed ' : ''}[${r.width - 1}:0] ${r.name};`);
+  for (let i = 0; i < NUM_WIRES; i++) {
+    const w = wires[i];
+    lines.push(
+      `  wire ${w.signed ? 'signed ' : ''}[${w.width - 1}:0] ${w.name} = ${expr32(2 + int(2), i)};`,
+    );
+  }
 
   for (const r of regs) {
     const resetVal = int(1 << Math.min(r.width, 16));
     const updates: string[] = [];
     const upd = (): string => {
       switch (int(5)) {
-        case 0:
-          return `${r.name} <= w${int(NUM_WIRES)}[${r.width - 1}:0];`;
+        case 0: {
+          // signed mode: plain truncating/extending assignment (wires may be
+          // narrower than the reg, so a fixed-range slice could leave range)
+          const w = wires[int(NUM_WIRES)];
+          if (SGN) return `${r.name} <= ${w.name};`;
+          return `${r.name} <= ${w.name}[${r.width - 1}:0];`;
+        }
         case 1:
           return `${r.name} <= ${r.name} + ${1 + int(3)};`;
         case 2:
@@ -235,7 +270,7 @@ export function generate(seed: number, opts: GenOpts = {}): GenCase {
 
   const signals = [
     ...regs.map((r) => `d0.${r.name}`),
-    ...wires.map((w) => `d0.${w}`),
+    ...wires.map((w) => `d0.${w.name}`),
     ...inputs.map((n) => `d0.${n}`),
   ];
   return { seed, source: lines.join('\n'), signals, endTime };
