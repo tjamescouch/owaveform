@@ -125,6 +125,12 @@ settle…`) and moves on instead of hanging.
 - Hierarchy is flattened; instance signals get dotted names (`u0.q`) in traces.
 - Parameters fold to 32-bit constants at elaboration; `localparam` is not
   overridable; positional overrides fill `parameter`s in declaration order.
+  A parameter's declared range sets its width and makes it unsigned, and
+  that width is seen by constant expressions; values and override
+  expressions evaluate in a 32-bit context with their own signedness.
+  Known deviation: `<<` and `~` applied to narrow ranged parameters inside
+  an instance override can disagree with Icarus (they already did before
+  ranged parameters were sized); sums, products and comparisons agree.
 - Port connections become continuous assigns (inputs: parent→child; outputs:
   child→parent, and the parent side must be a signal or bit/part-select).
   Unconnected inputs stay 0; unconnected outputs float locally.

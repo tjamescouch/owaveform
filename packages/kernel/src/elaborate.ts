@@ -113,13 +113,29 @@ function flatName(path: string, name: string): string {
   return path ? path + '.' + name : name;
 }
 
+function paramRangeWidth(
+  range: { msb: RtExpr; lsb: RtExpr },
+  params: Map<string, number>,
+  psigned: Map<string, boolean>,
+  pwidth: Map<string, number>,
+): number {
+  // parameters accept ascending ranges: [0:7] is 8 bits (F22)
+  const a = evalConst(range.msb, params, psigned, undefined, undefined, pwidth);
+  const b = evalConst(range.lsb, params, psigned, undefined, undefined, pwidth);
+  return Math.abs(a - b) + 1;
+}
+
 function rangeWidth(
   range: Range | null,
   params: Map<string, number>,
   psigned?: Map<string, boolean>,
+  pwidth?: Map<string, number>,
 ): number {
   if (!range) return 1;
-  const w = evalConst(range.msb, params, psigned) - evalConst(range.lsb, params, psigned) + 1;
+  const w =
+    evalConst(range.msb, params, psigned, undefined, undefined, pwidth) -
+    evalConst(range.lsb, params, psigned, undefined, undefined, pwidth) +
+    1;
   if (w < 1) throw new Error('invalid range width: ' + w);
   if (w > 1024) throw new Error('signal widths > 1024 are not supported');
   return w;
@@ -216,13 +232,21 @@ function instantiate(
     // unranged one takes the signedness of its value -- the override's
     // own, when overridden (F14), else the declared default's (F9)
     const ranged = d.range != null;
-    const w = ranged ? Math.min(rangeWidth(d.range, scope.params, scope.psigned), 32) : 32;
+    const w = ranged
+      ? Math.min(paramRangeWidth(d.range!, scope.params, scope.psigned, scope.pwidth), 32)
+      : 32;
     const sgn = ranged
       ? false
       : ov != null
         ? ov.s
         : exprSigned(d.value as RtExpr, { design: EMPTY_DESIGN, LW: psLW, LS: psLS });
-    let val = ov != null ? ov.v >>> 0 : evalConst(d.value, scope.params, scope.psigned) >>> 0;
+    // the value evaluates in a 32-bit context with its own signedness, so
+    // -8'sd1 is -1 and a narrow sum keeps its high bits (F18, F20)
+    const vs = exprSigned(d.value as RtExpr, { design: EMPTY_DESIGN, LW: psLW, LS: psLS });
+    let val =
+      ov != null
+        ? ov.v >>> 0
+        : evalConst(d.value, scope.params, scope.psigned, 32, vs, scope.pwidth) >>> 0;
     if (ranged) val = (val & maskOf(w)) >>> 0;
     scope.params.set(d.name, val);
     scope.psigned.set(d.name, sgn);
@@ -236,7 +260,7 @@ function instantiate(
   for (const item of mod.items) {
     if (item.type === 'genvar') for (const n of item.names) genvars.add(n);
   }
-  const items = expandGenerate(mod.items, scope.params, genvars, scope.psigned);
+  const items = expandGenerate(mod.items, scope.params, genvars, scope.psigned, scope.pwidth);
 
   // --- pass B: declarations (ports, nets, memories, functions) ---
   const declare = (
@@ -253,13 +277,19 @@ function instantiate(
 
   for (const p of mod.ports) {
     if (p.type === 'ansi')
-      declare(p.name, p.dir, p.kind, rangeWidth(p.range, scope.params, scope.psigned), !!p.signed);
+      declare(
+        p.name,
+        p.dir,
+        p.kind,
+        rangeWidth(p.range, scope.params, scope.psigned, scope.pwidth),
+        !!p.signed,
+      );
     else declare(p.name, null, null, 1);
   }
   for (const item of items) {
     if (item.type !== 'decl') continue;
     const isInteger = item.kind === 'integer';
-    const w = isInteger ? 32 : rangeWidth(item.range, scope.params, scope.psigned);
+    const w = isInteger ? 32 : rangeWidth(item.range, scope.params, scope.psigned, scope.pwidth);
     const kind = isInteger ? 'reg' : (item.kind as 'wire' | 'reg' | null);
     item.names.forEach((n, i) => {
       const mdim = item.mdims?.[i] ?? null;
@@ -267,10 +297,38 @@ function instantiate(
       if (mdim && mdim.length > 1) {
         if (mdim.length > 2)
           throw new Error('arrays with more than 2 dimensions are not supported: ' + n);
-        const a0 = evalConst(mdim[0].msb, scope.params, scope.psigned),
-          b0 = evalConst(mdim[0].lsb, scope.params, scope.psigned);
-        const a1 = evalConst(mdim[1].msb, scope.params, scope.psigned),
-          b1 = evalConst(mdim[1].lsb, scope.params, scope.psigned);
+        const a0 = evalConst(
+            mdim[0].msb,
+            scope.params,
+            scope.psigned,
+            undefined,
+            undefined,
+            scope.pwidth,
+          ),
+          b0 = evalConst(
+            mdim[0].lsb,
+            scope.params,
+            scope.psigned,
+            undefined,
+            undefined,
+            scope.pwidth,
+          );
+        const a1 = evalConst(
+            mdim[1].msb,
+            scope.params,
+            scope.psigned,
+            undefined,
+            undefined,
+            scope.pwidth,
+          ),
+          b1 = evalConst(
+            mdim[1].lsb,
+            scope.params,
+            scope.psigned,
+            undefined,
+            undefined,
+            scope.pwidth,
+          );
         const base0 = Math.min(a0, b0),
           size0 = Math.abs(a0 - b0) + 1;
         const base1 = Math.min(a1, b1),
@@ -288,8 +346,15 @@ function instantiate(
         });
         scope.names.set(n, { kind: 'mem2d', flat, base0, size0, base1, size1 });
       } else if (dim) {
-        const a = evalConst(dim.msb, scope.params, scope.psigned),
-          b = evalConst(dim.lsb, scope.params, scope.psigned);
+        const a = evalConst(
+            dim.msb,
+            scope.params,
+            scope.psigned,
+            undefined,
+            undefined,
+            scope.pwidth,
+          ),
+          b = evalConst(dim.lsb, scope.params, scope.psigned, undefined, undefined, scope.pwidth);
         const base = Math.min(a, b),
           size = Math.abs(a - b) + 1;
         const flat = flatName(path, n);
@@ -625,10 +690,13 @@ function instantiate(
         item.params.forEach((c: Conn, i: number) => {
           if (!c.expr) return;
           const oe = cloneExpr(c.expr);
+          const os = exprSigned(oe, { design: EMPTY_DESIGN, LW: {}, LS: {} });
           childOverrides.set(c.name ?? '#' + i, {
-            v: evalConst(oe, new Map()),
+            // a 32-bit context with the expression's own signedness, so a
+            // sum of narrow ranged parameters keeps its high bits (F18)
+            v: evalConst(oe, new Map(), undefined, 32, os),
             // the override brings its own signedness (F14)
-            s: exprSigned(oe, { design: EMPTY_DESIGN, LW: {}, LS: {} }),
+            s: os,
           });
         });
         const ports = instantiate(child, childPath, childOverrides, modules, out, stack);
@@ -994,6 +1062,7 @@ function expandGenerate(
   params: Map<string, number>,
   genvars: Set<string>,
   psigned: Map<string, boolean>,
+  pwidth?: Map<string, number>,
 ): Item[] {
   const out: Item[] = [];
   const evalGenExpr = (e: Expr, env: Map<string, number>): number => {
@@ -1003,7 +1072,7 @@ function expandGenerate(
       merged.set(k, v);
       sgn.set(k, true); // genvars are integers: signed (F15)
     }
-    return evalConst(e, merged, sgn);
+    return evalConst(e, merged, sgn, undefined, undefined, pwidth);
   };
   const expandBody = (body: GenBody, env: Map<string, number>, prefix: string): void => {
     const nextPrefix = body.label ? (prefix ? `${prefix}.${body.label}` : body.label) : prefix;
@@ -1021,15 +1090,21 @@ function expandGenerate(
         const gname = item.init.lv.name;
         if (!genvars.has(gname)) throw new Error(`undeclared genvar: ${gname}`);
         let v = evalGenExpr(item.init.expr, env) | 0;
+        let done = false;
         for (let iter = 0; iter < 1024; iter++) {
           const nextEnv = new Map(env);
           nextEnv.set(gname, v);
-          if (evalGenExpr(item.cond, nextEnv) === 0) break;
+          if (evalGenExpr(item.cond, nextEnv) === 0) {
+            done = true;
+            break;
+          }
           const iterLabel = item.body.label ? `${item.body.label}[${v}]` : `g[${v}]`;
           const iterPrefix = prefix ? `${prefix}.${iterLabel}` : iterLabel;
           expandList(item.body.items, nextEnv, iterPrefix);
           v = evalGenExpr(item.step.expr, nextEnv) | 0;
         }
+        // a silent cap would drop iterations without a trace (F23)
+        if (!done) throw new Error('generate for exceeds 1024 iterations');
       } else {
         out.push(substItem(item, env, prefix));
       }

@@ -273,6 +273,7 @@ export function evalConst(
   signed?: Map<string, boolean>,
   W?: number,
   S?: boolean,
+  widths?: Map<string, number>,
 ): number {
   const ctx: EvalCtx = {
     S: Object.create(null),
@@ -289,7 +290,7 @@ export function evalConst(
       functions: new Map(),
     },
     L: Object.fromEntries(params),
-    LW: Object.fromEntries([...params.keys()].map((k) => [k, 32])),
+    LW: Object.fromEntries([...params.keys()].map((k) => [k, widths?.get(k) ?? 32])),
     LS: signed ? Object.fromEntries(signed) : {},
   };
   return evalExpr(e, ctx, W, S);

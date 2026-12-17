@@ -54,11 +54,23 @@ Module
 
 ParamHeader
   = "#" _ "(" _ head:HeaderParam tail:(_ "," _ HeaderParam)* _ ")"
-    { return [head, ...tail.map(t => t[3])]; }
+    { // a list entry without its own `parameter` keyword or range inherits
+      // the previous entry's range: #(parameter [7:0] A = 1, B = 4) makes
+      // B an 8-bit unsigned parameter too (F19)
+      const out = [head];
+      let prev = head;
+      for (const t of tail) {
+        const p = t[3];
+        if (!p.kw && !p.range) p.range = prev.range;
+        out.push(p);
+        prev = p;
+      }
+      for (const p of out) delete p.kw;
+      return out; }
 
 HeaderParam
-  = (PARAMETER __)? range:Range? _ name:Ident _ "=" _ e:Expr
-    { return { name, value: e, range: range || null }; }
+  = kw:(PARAMETER __)? range:Range? _ name:Ident _ "=" _ e:Expr
+    { return { name, value: e, range: range || null, kw: !!kw }; }
 
 PortList
   = "(" _ head:PortItem tail:(_ "," _ PortItem)* _ ")"

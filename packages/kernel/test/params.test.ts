@@ -3,6 +3,8 @@
 // with different contexts (F10). Hardcoded expectations verified against
 // Icarus; with Icarus installed each case is cross-checked live.
 import { describe, expect, it } from 'vitest';
+import { parse } from '@owaveform/grammar';
+import { elaborate } from '../src/elaborate.js';
 import { hasIcarus, runIcarus, runOurs } from './icarus.js';
 
 const CASES: { name: string; src: string; expect: string[] }[] = [
@@ -83,8 +85,8 @@ endmodule`,
     expect: ['LT 0 MOD 5'],
   },
   {
-    name: 'a ranged header parameter is unsigned too (F13)',
-    src: `module m(y, i); parameter [7:0] N = 4; input signed [7:0] i; output y;
+    name: 'a ranged header parameter is unsigned too (F13/F24)',
+    src: `module m #(parameter [7:0] N = 4)(y, i); input signed [7:0] i; output y;
   assign y = i < N;
 endmodule
 module t;
@@ -144,6 +146,105 @@ endmodule`,
 endmodule`,
     expect: ['N 1 W 15 H 15'],
   },
+  {
+    name: 'override arithmetic on narrow ranged parameters keeps its high bits (F18)',
+    src: `module c(o); parameter N = 4; output [31:0] o; assign o = N; endmodule
+module m #(parameter [7:0] A = 200, parameter [7:0] B = 100)(o);
+  output [31:0] o;
+  c #(.N(A + B)) u(.o(o));
+endmodule
+module t;
+  wire [31:0] o;
+  m u(.o(o));
+  initial begin
+    #1 $display("SUM %0d", o);
+    $finish;
+  end
+endmodule`,
+    expect: ['SUM 300'],
+  },
+  {
+    name: 'an overridden product sizes a range at full width (F18)',
+    src: `module c(y); parameter W = 4; output [31:0] y;
+  wire [W-1:0] v = ~0;
+  assign y = v;
+endmodule
+module m #(parameter [3:0] A = 4, parameter [3:0] B = 5)(y);
+  output [31:0] y;
+  c #(.W(A * B)) u(.y(y));
+endmodule
+module t;
+  wire [31:0] y;
+  m u(.y(y));
+  initial begin
+    #1 $display("WIDE %0d", y);
+    $finish;
+  end
+endmodule`,
+    expect: ['WIDE 1048575'],
+  },
+  {
+    name: 'a shared header range covers every entry in the list (F19)',
+    src: `module m #(parameter [7:0] A = 1, B = 300)(y, i, b);
+  input signed [7:0] i; output y; output [31:0] b;
+  assign y = i < B;
+  assign b = B;
+endmodule
+module t;
+  reg signed [7:0] i;
+  wire y;
+  wire [31:0] b;
+  m u(.y(y), .i(i), .b(b));
+  initial begin
+    i = -1;
+    #1 $display("LT %0d B %0d", y, b);
+    $finish;
+  end
+endmodule`,
+    expect: ['LT 0 B 44'],
+  },
+  {
+    name: 'a narrow signed constant keeps its sign as a parameter value (F20)',
+    src: `module t;
+  parameter N = -8'sd1;
+  parameter [7:0] R = -4'sd3;
+  wire [31:0] r = R;
+  reg g;
+  generate if (N < 0) initial g = 1; else initial g = 0; endgenerate
+  initial begin
+    #1 $display("NEG %0d R %0d", g, r);
+    $finish;
+  end
+endmodule`,
+    expect: ['NEG 1 R 253'],
+  },
+  {
+    name: 'a parameter range width reaches constant expressions (F21)',
+    src: `module t;
+  parameter [7:0] N = 5;
+  parameter [3:0] F = 15;
+  localparam [15:0] M = {N, N};
+  reg g;
+  generate if (&F) initial g = 1; else initial g = 0; endgenerate
+  initial begin
+    #1 $display("CAT %0d AND %0d", M, g);
+    $finish;
+  end
+endmodule`,
+    expect: ['CAT 1285 AND 1'],
+  },
+  {
+    name: 'an ascending parameter range is a width, not an error (F22)',
+    src: `module t;
+  parameter [0:7] N = 4;
+  wire [31:0] y = N;
+  initial begin
+    #1 $display("ASC %0d", y);
+    $finish;
+  end
+endmodule`,
+    expect: ['ASC 4'],
+  },
 ];
 CASES.push(...MORE);
 
@@ -162,4 +263,17 @@ describe.skipIf(!hasIcarus())('parameter signedness matches Icarus', () => {
       expect(runIcarus(c.src)).toEqual(c.expect);
     });
   }
+});
+
+describe('generate limits', () => {
+  it('a generate for past 1024 iterations refuses loudly (F23)', () => {
+    const src = `module t;
+  genvar k;
+  reg n;
+  generate for (k = 0; k < 1500; k = k + 1) begin : g
+    if (k == 1400) initial n = 1;
+  end endgenerate
+endmodule`;
+    expect(() => elaborate(parse(src))).toThrow(/1024/);
+  });
 });
