@@ -64,13 +64,13 @@ export function signExtend(v: number, w: number): number {
 /** static signedness of an expression (LRM-lite: signed only if all operands signed) */
 export function exprSigned(
   e: RtExpr,
-  ctx: { design: Design; LW?: Record<string, number> },
+  ctx: { design: Design; LW?: Record<string, number>; LS?: Record<string, boolean> },
 ): boolean {
   switch (e.type) {
     case 'num':
       return !!e.signed;
     case 'id': {
-      if (ctx.LW && e.name in ctx.LW) return false;
+      if (ctx.LW && e.name in ctx.LW) return !!ctx.LS?.[e.name];
       return ctx.design.signals.get(e.name)?.signed ?? false;
     }
     case 'memread':
@@ -260,10 +260,20 @@ export interface EvalCtx {
   /** function-local values (shadow signals) and their widths */
   L?: Record<string, number>;
   LW?: Record<string, number>;
+  /** local signedness: parameters are signed unless declared otherwise */
+  LS?: Record<string, boolean>;
 }
 
-/** Constant expression evaluation during elaboration: ids resolve via `params` only. */
-export function evalConst(e: RtExpr, params: Map<string, number>): number {
+/** Constant expression evaluation during elaboration: ids resolve via
+ * `params` only, with `signed` carrying each parameter's signedness (F9).
+ * W/S evaluate in an assignment context instead of self-determined. */
+export function evalConst(
+  e: RtExpr,
+  params: Map<string, number>,
+  signed?: Map<string, boolean>,
+  W?: number,
+  S?: boolean,
+): number {
   const ctx: EvalCtx = {
     S: Object.create(null),
     M: Object.create(null),
@@ -279,9 +289,10 @@ export function evalConst(e: RtExpr, params: Map<string, number>): number {
       functions: new Map(),
     },
     L: Object.fromEntries(params),
-    LW: {},
+    LW: Object.fromEntries([...params.keys()].map((k) => [k, 32])),
+    LS: signed ? Object.fromEntries(signed) : {},
   };
-  return evalExpr(e, ctx);
+  return evalExpr(e, ctx, W, S);
 }
 
 /**

@@ -18,17 +18,41 @@ import type {
   Str,
 } from '@owaveform/grammar';
 import type { ContAssign, Design, ProcDef, RtExpr, RtFunction, RtLValue, RtStmt } from './types.js';
-import { evalConst, maskOf } from './eval.js';
+import { evalConst, exprSigned, maskOf } from './eval.js';
 
 interface Scope {
   path: string;
   params: Map<string, number>;
+  /** a parameter without a range takes the signedness of its declared value */
+  psigned: Map<string, boolean>;
   /** local name -> kind + flat name */
   names: Map<
     string,
     | { kind: 'sig' | 'mem' | 'fn'; flat: string }
     | { kind: 'mem2d'; flat: string; base0: number; size0: number; base1: number; size1: number }
   >;
+}
+
+const EMPTY_DESIGN: Design = {
+  name: '',
+  aliases: new Map(),
+  signals: new Map(),
+  memories: new Map(),
+  order: [],
+  assigns: [],
+  processes: [],
+  functions: new Map(),
+};
+
+/** spread clones must not carry the evaluator's per-node width/sign caches,
+ * which evalConst may have stashed on the AST during elaboration (F10) */
+function scrub<T extends object>(c: T): T {
+  const r = c as Record<string, unknown>;
+  delete r._sw;
+  delete r._ss;
+  delete r._cc;
+  delete r._ac;
+  return c;
 }
 
 interface PortInfo {
@@ -138,7 +162,7 @@ function instantiate(
   if (stack.has(mod.name)) throw new Error('recursive instantiation of module ' + mod.name);
   stack = new Set(stack).add(mod.name);
 
-  const scope: Scope = { path, params: new Map(), names: new Map() };
+  const scope: Scope = { path, params: new Map(), psigned: new Map(), names: new Map() };
   const orderedParams: string[] = [];
 
   // --- pass A: parameters ---
@@ -159,10 +183,21 @@ function instantiate(
       );
     resolvedOverrides.set(name, v);
   }
+  const psLW: Record<string, number> = {};
+  const psLS: Record<string, boolean> = {};
   for (const d of defs) {
     orderedParams.push(d.name);
     const ov = resolvedOverrides.get(d.name);
-    scope.params.set(d.name, ov != null ? ov >>> 0 : evalConst(d.value, scope.params) >>> 0);
+    // signedness comes from the declared value (plain decimals are signed);
+    // an override replaces the value and keeps that signedness (F9)
+    const sgn = exprSigned(d.value as RtExpr, { design: EMPTY_DESIGN, LW: psLW, LS: psLS });
+    scope.params.set(
+      d.name,
+      ov != null ? ov >>> 0 : evalConst(d.value, scope.params, scope.psigned) >>> 0,
+    );
+    scope.psigned.set(d.name, sgn);
+    psLW[d.name] = 32;
+    psLS[d.name] = sgn;
   }
 
   // --- expand generate blocks ---
@@ -294,7 +329,12 @@ function instantiate(
 
   const resolve = (name: string, locals?: Set<string>) => {
     if (locals?.has(name)) return { kind: 'local' as const, flat: name };
-    if (scope.params.has(name)) return { kind: 'param' as const, value: scope.params.get(name)! };
+    if (scope.params.has(name))
+      return {
+        kind: 'param' as const,
+        value: scope.params.get(name)!,
+        signed: scope.psigned.get(name) ?? false,
+      };
     const ent = scope.names.get(name);
     if (ent) return ent;
     return { kind: 'sig' as const, flat: implicitDeclare(name) };
@@ -303,10 +343,20 @@ function instantiate(
   function cloneExpr(e: Expr, locals?: Set<string>): RtExpr {
     switch (e.type) {
       case 'num':
-        return e;
+        // a fresh node per use: instances evaluate literals in their own
+        // contexts, and the evaluator caches context on the node (F10)
+        return {
+          type: 'num',
+          width: e.width,
+          value: e.value,
+          ...(e.signed ? { signed: true } : {}),
+          ...(e.xmask ? { xmask: e.xmask } : {}),
+          ...(e.zmask ? { zmask: e.zmask } : {}),
+        };
       case 'id': {
         const r = resolve(e.name, locals);
-        if (r.kind === 'param') return { type: 'num', width: 32, value: r.value };
+        if (r.kind === 'param')
+          return { type: 'num', width: 32, value: r.value, ...(r.signed ? { signed: true } : {}) };
         if (r.kind === 'mem' || r.kind === 'mem2d')
           throw new Error('memory used without an index: ' + e.name);
         return { type: 'id', name: r.flat };
@@ -329,18 +379,22 @@ function instantiate(
         return { type: 'sel', name: r.flat, sel: cloneSel(e.sel, locals) };
       }
       case 'un':
-        return { ...e, e: cloneExpr(e.e, locals) as Expr };
+        return scrub({ ...e, e: cloneExpr(e.e, locals) as Expr });
       case 'bin':
-        return { ...e, l: cloneExpr(e.l, locals) as Expr, r: cloneExpr(e.r, locals) as Expr };
+        return scrub({
+          ...e,
+          l: cloneExpr(e.l, locals) as Expr,
+          r: cloneExpr(e.r, locals) as Expr,
+        });
       case 'cond':
-        return {
+        return scrub({
           ...e,
           c: cloneExpr(e.c, locals) as Expr,
           t: cloneExpr(e.t, locals) as Expr,
           f: cloneExpr(e.f, locals) as Expr,
-        };
+        });
       case 'concat':
-        return { ...e, parts: e.parts.map((p) => cloneExpr(p, locals) as Expr) };
+        return scrub({ ...e, parts: e.parts.map((p) => cloneExpr(p, locals) as Expr) });
       case 'repl': {
         const count = evalConst(cloneExpr(e.count, locals), new Map());
         if (count < 1 || count > 1024) throw new Error('invalid replication count: ' + count);
@@ -352,7 +406,11 @@ function instantiate(
       case 'call': {
         const ent = scope.names.get(e.name);
         if (!ent || ent.kind !== 'fn') throw new Error('unknown function: ' + e.name);
-        return { ...e, name: ent.flat, args: e.args.map((a) => cloneExpr(a, locals) as Expr) };
+        return scrub({
+          ...e,
+          name: ent.flat,
+          args: e.args.map((a) => cloneExpr(a, locals) as Expr),
+        });
       }
       case 'sys':
         return e;
