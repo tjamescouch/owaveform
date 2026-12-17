@@ -35,8 +35,12 @@ interface Scope {
   >;
 }
 
-/** an instantiation override: the value and ITS OWN signedness (F14) */
+/** an instantiation override: the expression (parent parameters already
+ * inlined as literals), its value for an unranged target, and ITS OWN
+ * signedness (F14). The expression is kept because a ranged target
+ * re-evaluates it at the declared width (F37). */
 interface Override {
+  e?: RtExpr;
   v: number;
   s: boolean;
 }
@@ -240,13 +244,15 @@ function instantiate(
       : ov != null
         ? ov.s
         : exprSigned(d.value as RtExpr, { design: EMPTY_DESIGN, LW: psLW, LS: psLS });
-    // the value runs at its own width unless its top operator carries
-    // (+, -, *), then extends by its own sign, matching Icarus for
-    // ~8'h0F, -8'sd1 and narrow sums alike (F18, F20, F35)
+    // the value runs at the larger of its own and the declared width
+    // unless an arithmetic op carries to its top (then 32 bits), and
+    // extends by its own sign, matching Icarus for ~8'h0F, -8'sd1,
+    // narrow sums, and ~A into a wider range alike (F18/F20/F35/F37/F38)
+    const dw = ranged ? w : undefined;
     let val =
       ov != null
-        ? ov.v >>> 0
-        : evalConstParamValue(d.value, scope.params, scope.psigned, scope.pwidth) >>> 0;
+        ? (ov.e ? evalConstParamValue(ov.e, new Map(), undefined, undefined, dw) : ov.v) >>> 0
+        : evalConstParamValue(d.value, scope.params, scope.psigned, scope.pwidth, dw) >>> 0;
     if (ranged) val = (val & maskOf(w)) >>> 0;
     scope.params.set(d.name, val);
     scope.psigned.set(d.name, sgn);
@@ -692,7 +698,8 @@ function instantiate(
           const oe = cloneExpr(c.expr);
           const os = exprSigned(oe, { design: EMPTY_DESIGN, LW: {}, LS: {} });
           childOverrides.set(c.name ?? '#' + i, {
-            // same width rule as a declared value (F18, F35)
+            // same width rule as a declared value (F18, F35, F37)
+            e: oe,
             v: evalConstParamValue(oe, new Map()),
             // the override brings its own signedness (F14)
             s: os,

@@ -108,11 +108,48 @@ describe('techmap: JSON backend', () => {
       const c = (mod.cells as Record<string, JCell>)['ff' + k];
       expect(c.connections.DI).toEqual([jbit(f.d)]);
       expect(c.connections.Q).toEqual([jbit(f.q)]);
+      expect(c.connections.CLK).toEqual([jbit(f.clk)]);
+      expect(c.connections.LSR).toEqual([f.arst ? jbit(f.arst.lsr) : '0']);
       expect(c.parameters.REGSET).toBe(f.arst?.value ? 'SET' : 'RESET');
       expect(c.parameters.CEMUX).toBe('1 ');
+      expect(c.parameters.CLKMUX).toBe(f.edge === 'negedge' ? 'INV' : 'CLK');
+      expect(c.parameters.LSRMUX).toBe(f.arst?.inv ? 'INV' : 'LSR');
+      expect(c.parameters.SRMODE).toBe(f.arst ? 'ASYNC' : 'LSR_OVER_CE');
     });
     for (const p of m.ports)
       expect(mod.ports[p.name].bits.length).toBe(m.portBits.get(p.name)!.length);
+  });
+
+  it('wires flop clock and async reset through to the JSON (F31)', () => {
+    const dut = `module m(input clk, input rst, input [3:0] d, output reg [3:0] q);
+  always @(posedge clk or posedge rst) if (rst) q <= 4'd9; else q <= q + d;
+endmodule`;
+    const m = techmap(optimize(synthesize(elaborate(parse(dut)))));
+    const doc = JSON.parse(emitMappedJson(m));
+    const mod = doc.modules[m.name];
+    type JCell = {
+      type: string;
+      parameters: Record<string, unknown>;
+      connections: Record<string, (number | string)[]>;
+    };
+    const ffs = Object.values(mod.cells as Record<string, JCell>).filter(
+      (c) => c.type === 'TRELLIS_FF',
+    );
+    expect(ffs.length).toBe(4);
+    const clkBit = mod.ports.clk.bits[0];
+    const rstBit = mod.ports.rst.bits[0];
+    const regset: string[] = [];
+    for (const c of ffs) {
+      expect(c.connections.CLK).toEqual([clkBit]);
+      expect(c.connections.LSR).toEqual([rstBit]);
+      expect(c.parameters.SRMODE).toBe('ASYNC');
+      expect(c.parameters.CLKMUX).toBe('CLK');
+      expect(c.parameters.LSRMUX).toBe('LSR');
+      regset.push(c.parameters.REGSET as string);
+    }
+    // the reset value 4'd9 = 1001: two SET bits, two RESET bits
+    expect(regset.filter((r) => r === 'SET').length).toBe(2);
+    expect(regset.filter((r) => r === 'RESET').length).toBe(2);
   });
 });
 

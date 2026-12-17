@@ -317,6 +317,52 @@ endmodule`,
 endmodule`,
     expect: ['TOP 1'],
   },
+  {
+    name: 'a ranged parameter widens ~, unary - and shifts to its range (F37)',
+    src: `module t;
+  parameter [7:0] A = 200;
+  localparam [11:0] M = A << 3;
+  localparam [15:0] INV = ~A;
+  localparam [11:0] K = -8'd1;
+  initial begin
+    #1 $display("M %0d INV %0d K %0d", M, INV, K);
+    $finish;
+  end
+endmodule`,
+    expect: ['M 1600 INV 65335 K 4095'],
+  },
+  {
+    name: 'an override of a ranged parameter widens the same way (F37)',
+    src: `module c;
+  parameter [11:0] M = 0;
+  parameter [15:0] INV = 0;
+  initial begin
+    #1 $display("M %0d INV %0d", M, INV);
+    $finish;
+  end
+endmodule
+module t;
+  parameter [7:0] A = 200;
+  c #(.M(A << 3), .INV(~A)) u();
+endmodule`,
+    expect: ['M 1600 INV 65335'],
+  },
+  {
+    name: 'a sum keeps its carry below ?:, bitwise ops, / and % (F38)',
+    src: `module t;
+  parameter [7:0] A = 200;
+  parameter [7:0] B = 100;
+  localparam C = A ? A+B : B;
+  localparam D = (A+B) | A;
+  localparam E = (4'd15+4'd1) / 4'd2;
+  localparam F = (A+B) >> 1;
+  initial begin
+    #1 $display("C %0d D %0d E %0d F %0d", C, D, E, F);
+    $finish;
+  end
+endmodule`,
+    expect: ['C 300 D 492 E 8 F 22'],
+  },
 ];
 CASES.push(...MORE);
 

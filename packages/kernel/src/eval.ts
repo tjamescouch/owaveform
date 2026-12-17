@@ -297,24 +297,43 @@ export function evalConst(
 }
 
 /**
+ * Does a +, - or * reach the top of the expression through operators
+ * that keep their operands' carry: ?: branches, the bitwise ops, / and
+ * %? Shifts, ~ and everything else cut the walk off (F38).
+ */
+function carriesArith(e: RtExpr): boolean {
+  if (e.type === 'bin') {
+    if (['+', '-', '*'].includes(e.op)) return true;
+    if (['|', '&', '^', '~^', '^~', '/', '%'].includes(e.op))
+      return carriesArith(e.l) || carriesArith(e.r);
+    return false;
+  }
+  if (e.type === 'cond') return carriesArith(e.t) || carriesArith(e.f);
+  return false;
+}
+
+/**
  * A parameter value or instance override evaluates in a 32-bit context
- * only when its top operator is +, - or *; any other expression runs at
- * its own width and is then extended by its own sign, which is how
- * Icarus sizes ~8'h0F (240), -8'd1 (255) and 4'd15 << 1 (14) while
- * keeping the carry in A + B over narrow ranged parameters (F18, F35).
+ * when a +, - or * carries to its top (through ?:, bitwise ops, / and
+ * %, per carriesArith); any other expression runs at the larger of its
+ * own width and the parameter's declared width, then extends by its
+ * own sign. That is how Icarus sizes ~8'h0F (240), -8'd1 (255) and
+ * 4'd15 << 1 (14) on an unranged parameter, keeps the carry in A + B
+ * and A ? A+B : B (F18, F35, F38), and widens ~A to a [15:0] target
+ * (65335, F37).
  */
 export function evalConstParamValue(
   e: RtExpr,
   params: Map<string, number>,
   signed?: Map<string, boolean>,
   widths?: Map<string, number>,
+  declWidth?: number,
 ): number {
-  if (e.type === 'bin' && ['+', '-', '*'].includes(e.op)) {
-    const ctx = paramCtx(params, signed, widths);
+  const ctx = paramCtx(params, signed, widths);
+  if (carriesArith(e)) {
     return evalExpr(e, ctx, 32, selfSigned(e, ctx));
   }
-  const ctx = paramCtx(params, signed, widths);
-  const w = selfWidth(e, ctx);
+  const w = Math.min(Math.max(declWidth ?? 0, selfWidth(e, ctx)), 32);
   const s = selfSigned(e, ctx);
   return ext(evalExpr(e, ctx, w, s), w, 32, s) >>> 0;
 }

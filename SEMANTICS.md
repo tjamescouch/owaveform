@@ -71,6 +71,10 @@ documented here. The seed differential corpus lives in
 - `always @(*)` infers its sensitivity from the statically collected read set,
   including signals read inside called functions and memory words (whole-memory
   sensitivity, not per-word).
+- **Deviation (F41):** an `always @(*)` that reads nothing (`always @(*) z = 4'd3;`)
+  runs once at time 0 here, so `z` is 3. Icarus never triggers such a block (and
+  warns), leaving `z` at x. The constant-block reading is kept on purpose: it is
+  what generated and hand-written test code means.
 - Continuous assigns are level-sensitive processes; `assign` order is not
   significant. Multiple drivers are not diagnosed — last write wins per event.
 - **Combinational loop guard:** an active-region budget (100k wakeups) and delta
@@ -126,11 +130,16 @@ settle…`) and moves on instead of hanging.
 - Parameters fold to 32-bit constants at elaboration; `localparam` is not
   overridable; positional overrides fill `parameter`s in declaration order.
   A parameter's declared range sets its width and makes it unsigned, and
-  that width is seen by constant expressions. A value or override whose
-  top operator is `+`, `-` or `*` evaluates in a 32-bit context with its
-  own signedness (so sums over narrow parameters keep their carry);
-  every other expression runs at its own width and is then extended by
-  its own sign, so `~8'h0F` is 240 and `-8'd1` is 255, as in Icarus.
+  that width is seen by constant expressions. A value or override
+  evaluates in a 32-bit context when a `+`, `-` or `*` carries to its
+  top through `?:` branches, the bitwise operators, `/` or `%` (so sums
+  over narrow parameters keep their carry, also inside `A ? A+B : B`
+  and `(A+B) | A`; shifts and `~` cut the carry off, F38). Every other
+  expression runs at the larger of its own width and the declared range
+  width, then extends by its own sign — so on an unranged parameter
+  `~8'h0F` is 240 and `-8'd1` is 255, while `[15:0] INV = ~A` with
+  8-bit A is 65335 and `[11:0] K = -8'd1` is 4095, as in Icarus (F35,
+  F37).
   Reduction `~&`, `~|` and `~^`/`^~` are single prefix operators that
   return one bit, in any context.
 - Port connections become continuous assigns (inputs: parent→child; outputs:
