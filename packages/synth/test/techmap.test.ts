@@ -151,6 +151,32 @@ endmodule`;
     expect(regset.filter((r) => r === 'SET').length).toBe(2);
     expect(regset.filter((r) => r === 'RESET').length).toBe(2);
   });
+
+  it('a negative-edge clock and active-low reset set the MUX fields (F31)', () => {
+    // every other JSON test design clocks posedge with an active-high
+    // reset, so a backend that always wrote CLKMUX=CLK and LSRMUX=LSR
+    // still passed; this one fails it
+    const dut = `module m(input clk, input rst_n, input [1:0] d, output reg [1:0] q);
+  always @(negedge clk or negedge rst_n) if (!rst_n) q <= 2'd0; else q <= d;
+endmodule`;
+    const m = techmap(optimize(synthesize(elaborate(parse(dut)))));
+    const doc = JSON.parse(emitMappedJson(m));
+    const mod = doc.modules[m.name];
+    type JCell = {
+      type: string;
+      parameters: Record<string, unknown>;
+      connections: Record<string, (number | string)[]>;
+    };
+    const ffs = Object.values(mod.cells as Record<string, JCell>).filter(
+      (c) => c.type === 'TRELLIS_FF',
+    );
+    expect(ffs.length).toBe(2);
+    for (const c of ffs) {
+      expect(c.parameters.CLKMUX).toBe('INV');
+      expect(c.parameters.LSRMUX).toBe('INV');
+      expect(c.parameters.SRMODE).toBe('ASYNC');
+    }
+  });
 });
 
 describe.runIf(hasIcarus())('techmap: Icarus referees the mapped network', () => {

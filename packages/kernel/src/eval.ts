@@ -1058,130 +1058,262 @@ export function evalZ(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): { v: nu
  * Full-width constant evaluation for a target wider than 32 bits (F47).
  * Returns the value as 32-bit words (two's complement at `width`), or null
  * when the expression is not a constant this evaluator understands; the
- * caller then falls back to the 32-bit path. Covers the constant surface
- * SEMANTICS.md supports for wide signals: sized literals (full precision
- * via the parser's wideWords), ~, unary -, + - * & | ^, shifts by
- * constants, concatenation and replication of sized literals.
+ * caller then falls back to the 32-bit path. Evaluation is fixed-width,
+ * as Icarus does it (F49): every intermediate result is cut to the
+ * context width, so a carry does not survive into a shift; >> is always
+ * logical on the masked bits; >>> is arithmetic only when the whole
+ * expression is signed; and a literal extends from its own width by its
+ * sign only when the whole expression is signed. Covers sized and wide
+ * unsized literals, ~ and unary -, + - * / % & | ^ ^~, shifts by
+ * constants, ?:, concatenation and replication (nested elements
+ * included), and identifiers the optional `lookup` resolves (wide
+ * ranged parameters at elaboration time).
  */
-export function evalWideConst(e: RtExpr, width: number): Uint32Array | null {
-  const big = wideBig(e, BigInt(width));
-  if (big === null) return null;
-  const mask = (1n << BigInt(width)) - 1n;
-  const v = ((big % (mask + 1n)) + mask + 1n) & mask;
+export type WideLookup = (
+  name: string,
+) => { words: number[]; width: number; signed: boolean } | null;
+
+export function evalWideConst(e: RtExpr, width: number, lookup?: WideLookup): Uint32Array | null {
+  const sgn = wideSigned(e, lookup);
+  if (sgn === null) return null;
+  const v = wideVal(e, BigInt(width), sgn, lookup);
+  if (v === null) return null;
   const words = new Uint32Array(Math.ceil(width / 32));
   for (let i = 0; i < words.length; i++) words[i] = Number((v >> BigInt(32 * i)) & 0xffffffffn);
   return words;
 }
 
-function wideBig(e: RtExpr, width: bigint): bigint | null {
-  const node = e as {
-    type: string;
-    value?: number;
-    width?: number;
-    signed?: boolean;
-    wideWords?: number[];
-    op?: string;
-    e?: RtExpr;
-    l?: RtExpr;
-    r?: RtExpr;
-    parts?: RtExpr[];
-    count?: RtExpr;
-    xmask?: number;
-    zmask?: number;
-  };
+type WideNode = {
+  type: string;
+  value?: number;
+  width?: number;
+  signed?: boolean;
+  wideWords?: number[];
+  name?: string;
+  op?: string;
+  e?: RtExpr;
+  l?: RtExpr;
+  r?: RtExpr;
+  c?: RtExpr;
+  t?: RtExpr;
+  f?: RtExpr;
+  parts?: RtExpr[];
+  count?: RtExpr;
+  xmask?: number;
+  zmask?: number;
+};
+
+/** the signedness of a constant expression, Verilog-style: any unsigned
+ * operand makes the whole expression unsigned; concatenation is always
+ * unsigned; a shift takes the signedness of its left operand. */
+function wideSigned(e: RtExpr, lookup?: WideLookup): boolean | null {
+  const node = e as WideNode;
   switch (node.type) {
-    case 'num': {
-      if (node.xmask || node.zmask) return null;
-      if (node.wideWords) {
-        let v = 0n;
-        for (let i = node.wideWords.length - 1; i >= 0; i--)
-          v = (v << 32n) | BigInt(node.wideWords[i] >>> 0);
-        return v;
-      }
-      const raw = BigInt(node.value! >>> 0);
-      // a signed 32-bit literal extends by its sign into the wide target
-      return node.signed && node.value! >>> 31 ? raw - (1n << 32n) : raw;
+    case 'num':
+      return !!node.signed;
+    case 'id': {
+      const r = lookup?.(node.name!);
+      return r ? r.signed : null;
     }
-    case 'un': {
-      const v = wideBig(node.e!, width);
-      if (v === null) return null;
-      if (node.op === '~') return ~v;
-      if (node.op === '-') return -v;
-      if (node.op === '+') return v;
-      return null;
-    }
+    case 'un':
+      return node.op === '~' || node.op === '-' || node.op === '+'
+        ? wideSigned(node.e!, lookup)
+        : null;
     case 'bin': {
-      const l = wideBig(node.l!, width);
-      const r = wideBig(node.r!, width);
-      if (l === null || r === null) return null;
-      switch (node.op) {
-        case '+':
-          return l + r;
-        case '-':
-          return l - r;
-        case '*':
-          return l * r;
-        case '&':
-          return l & r;
-        case '|':
-          return l | r;
-        case '^':
-          return l ^ r;
-        case '<<':
-          return r >= 0n && r < 2048n ? l << r : null;
-        case '>>':
-          return r >= 0n && r < 2048n ? l >> r : null;
-        default:
-          return null;
-      }
+      if (node.op === '<<' || node.op === '>>' || node.op === '>>>')
+        return wideSigned(node.l!, lookup);
+      const l = wideSigned(node.l!, lookup);
+      const r = wideSigned(node.r!, lookup);
+      return l === null || r === null ? null : l && r;
+    }
+    case 'cond': {
+      const t = wideSigned(node.t!, lookup);
+      const f = wideSigned(node.f!, lookup);
+      return t === null || f === null ? null : t && f;
+    }
+    case 'concat':
+    case 'repl':
+      return false;
+    default:
+      return null;
+  }
+}
+
+/** the self-determined width of a constant expression (for concatenation
+ * elements, which do not take the outer context's width) */
+function wideSelfWidth(e: RtExpr, lookup?: WideLookup): number | null {
+  const node = e as WideNode;
+  switch (node.type) {
+    case 'num':
+      return node.wideWords
+        ? Math.max(node.width ?? 0, node.wideWords.length * 32)
+        : (node.width ?? null);
+    case 'id': {
+      const r = lookup?.(node.name!);
+      return r ? r.width : null;
+    }
+    case 'un':
+      return node.op === '~' || node.op === '-' || node.op === '+'
+        ? wideSelfWidth(node.e!, lookup)
+        : null;
+    case 'bin': {
+      if (node.op === '<<' || node.op === '>>' || node.op === '>>>')
+        return wideSelfWidth(node.l!, lookup);
+      const l = wideSelfWidth(node.l!, lookup);
+      const r = wideSelfWidth(node.r!, lookup);
+      return l === null || r === null ? null : Math.max(l, r);
+    }
+    case 'cond': {
+      const t = wideSelfWidth(node.t!, lookup);
+      const f = wideSelfWidth(node.f!, lookup);
+      return t === null || f === null ? null : Math.max(t, f);
     }
     case 'concat': {
-      let v = 0n;
+      let w = 0;
       for (const p of node.parts!) {
-        const w = litWidth(p);
-        if (w === null) return null;
-        const pv = wideBig(p, BigInt(w));
-        if (pv === null) return null;
-        const m = (1n << BigInt(w)) - 1n;
-        v = (v << BigInt(w)) | (((pv % (m + 1n)) + m + 1n) & m);
+        const pw = wideSelfWidth(p, lookup);
+        if (pw === null) return null;
+        w += pw;
       }
-      return v;
+      return w;
     }
     case 'repl': {
       const c = node.count as { type: string; value?: number };
-      if (c.type !== 'num' || !node.parts) return null;
+      if (c.type !== 'num' || c.value == null || !node.parts) return null;
       let w = 0;
-      let unit = 0n;
       for (const p of node.parts) {
-        const pw = litWidth(p);
+        const pw = wideSelfWidth(p, lookup);
         if (pw === null) return null;
-        const pv = wideBig(p, BigInt(pw));
-        if (pv === null) return null;
-        const m = (1n << BigInt(pw)) - 1n;
-        unit = (unit << BigInt(pw)) | (((pv % (m + 1n)) + m + 1n) & m);
         w += pw;
       }
-      let v = 0n;
-      for (let i = 0; i < c.value!; i++) v = (v << BigInt(w)) | unit;
-      return v;
+      return w * c.value;
     }
     default:
       return null;
   }
 }
 
-/** the declared width of a sized literal (or a replication of ones) */
-function litWidth(e: RtExpr): number | null {
-  const node = e as { type: string; width?: number; count?: { value?: number }; parts?: RtExpr[] };
-  if (node.type === 'num') return node.width ?? null;
-  if (node.type === 'repl' && node.parts && node.count?.value != null) {
-    let w = 0;
-    for (const p of node.parts) {
-      const pw = litWidth(p);
-      if (pw === null) return null;
-      w += pw;
+const maskW = (v: bigint, W: bigint): bigint => v & ((1n << W) - 1n);
+const toSigned = (v: bigint, W: bigint): bigint => ((v >> (W - 1n)) & 1n ? v - (1n << W) : v);
+
+/** the value of a constant expression as the unsigned bit pattern of its
+ * two's-complement representation at W bits; every step is masked. */
+function wideVal(e: RtExpr, W: bigint, sgn: boolean, lookup?: WideLookup): bigint | null {
+  const node = e as WideNode;
+  switch (node.type) {
+    case 'num': {
+      if (node.xmask || node.zmask) return null;
+      const ow = BigInt(wideSelfWidth(e, lookup) ?? 32);
+      let raw: bigint;
+      if (node.wideWords) {
+        raw = 0n;
+        for (let i = node.wideWords.length - 1; i >= 0; i--)
+          raw = (raw << 32n) | BigInt(node.wideWords[i] >>> 0);
+      } else {
+        raw = BigInt(node.value! >>> 0);
+      }
+      raw = maskW(raw, ow < W ? ow : W);
+      if (node.signed && sgn && ow < W && (raw >> (ow - 1n)) & 1n) raw = maskW(raw - (1n << ow), W);
+      return raw;
     }
-    return w * node.count.value;
+    case 'id': {
+      const r = lookup?.(node.name!);
+      if (!r) return null;
+      let raw = 0n;
+      for (let i = r.words.length - 1; i >= 0; i--) raw = (raw << 32n) | BigInt(r.words[i] >>> 0);
+      const ow = BigInt(r.width);
+      raw = maskW(raw, ow < W ? ow : W);
+      if (r.signed && sgn && ow < W && (raw >> (ow - 1n)) & 1n) raw = maskW(raw - (1n << ow), W);
+      return raw;
+    }
+    case 'un': {
+      const v = wideVal(node.e!, W, sgn, lookup);
+      if (v === null) return null;
+      if (node.op === '~') return maskW(~v, W);
+      if (node.op === '-') return maskW(-v, W);
+      if (node.op === '+') return v;
+      return null;
+    }
+    case 'bin': {
+      if (node.op === '<<' || node.op === '>>' || node.op === '>>>') {
+        const l = wideVal(node.l!, W, sgn, lookup);
+        const c = wideVal(node.r!, W, false, lookup);
+        if (l === null || c === null || c > 2048n) return null;
+        if (node.op === '<<') return maskW(l << c, W);
+        if (node.op === '>>') return l >> c;
+        return sgn ? maskW(toSigned(l, W) >> c, W) : l >> c;
+      }
+      const l = wideVal(node.l!, W, sgn, lookup);
+      const r = wideVal(node.r!, W, sgn, lookup);
+      if (l === null || r === null) return null;
+      switch (node.op) {
+        case '+':
+          return maskW(l + r, W);
+        case '-':
+          return maskW(l - r, W);
+        case '*':
+          return maskW(l * r, W);
+        case '/': {
+          if (r === 0n) return null;
+          return sgn ? maskW(toSigned(l, W) / toSigned(r, W), W) : l / r;
+        }
+        case '%': {
+          if (r === 0n) return null;
+          return sgn ? maskW(toSigned(l, W) % toSigned(r, W), W) : l % r;
+        }
+        case '&':
+          return l & r;
+        case '|':
+          return l | r;
+        case '^':
+          return l ^ r;
+        case '^~':
+        case '~^':
+          return maskW(~(l ^ r), W);
+        default:
+          return null;
+      }
+    }
+    case 'cond': {
+      const cs = wideSigned(node.c!, lookup);
+      if (cs === null) return null;
+      const c = wideVal(node.c!, W, cs, lookup);
+      if (c === null) return null;
+      return wideVal(c !== 0n ? node.t! : node.f!, W, sgn, lookup);
+    }
+    case 'concat': {
+      let v = 0n;
+      for (const p of node.parts!) {
+        const pw = wideSelfWidth(p, lookup);
+        if (pw === null) return null;
+        const ps = wideSigned(p, lookup);
+        if (ps === null) return null;
+        const pv = wideVal(p, BigInt(pw), ps, lookup);
+        if (pv === null) return null;
+        v = (v << BigInt(pw)) | maskW(pv, BigInt(pw));
+      }
+      return maskW(v, W);
+    }
+    case 'repl': {
+      const c = node.count as { type: string; value?: number };
+      if (c.type !== 'num' || c.value == null || !node.parts) return null;
+      let w = 0n;
+      let unit = 0n;
+      for (const p of node.parts) {
+        const pw = wideSelfWidth(p, lookup);
+        if (pw === null) return null;
+        const ps = wideSigned(p, lookup);
+        if (ps === null) return null;
+        const pv = wideVal(p, BigInt(pw), ps, lookup);
+        if (pv === null) return null;
+        unit = (unit << BigInt(pw)) | maskW(pv, BigInt(pw));
+        w += BigInt(pw);
+      }
+      let v = 0n;
+      for (let i = 0; i < c.value; i++) v = (v << w) | unit;
+      return maskW(v, W);
+    }
+    default:
+      return null;
   }
-  return null;
 }

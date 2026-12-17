@@ -328,7 +328,20 @@ Number
     { return basedNum(width, base, digits, !!s); }
   / "'" s:[sS]? base:[bBhHdDoO] _ digits:$[0-9a-fA-F_]+
     { return basedNum(null, base, digits, !!s); }
-  / digits:$([0-9][0-9_]*) { return { type: "num", width: 32, value: parseInt(digits.replace(/_/g, ""), 10) >>> 0, signed: true }; }
+  / digits:$([0-9][0-9_]*) {
+      const clean = digits.replace(/_/g, "");
+      const full = parseInt(clean, 10);
+      const node = { type: "num", width: 32, value: full >>> 0, signed: true };
+      if (full > 0xffffffff) {
+        // an unsized decimal wider than 32 bits keeps its full value for
+        // wide-constant contexts (F47); 32-bit contexts still truncate
+        let big = BigInt(clean);
+        const words = [];
+        while (big > 0n) { words.push(Number(big & 0xffffffffn)); big >>= 32n; }
+        node.wideWords = words;
+      }
+      return node;
+    }
 
 Ident
   = !Keyword name:$([a-zA-Z_][a-zA-Z0-9_$]*) { return name; }

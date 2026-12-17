@@ -193,10 +193,17 @@ settle…`) and moves on instead of hanging.
 - **Wide signals (>32 bits, up to 1024)**: word-array storage, bit/part/indexed
   selects and whole-signal constant assigns only — using a wide signal as a plain
   operand is an elaboration/runtime error. A whole-signal constant assign
-  evaluates at the target's full width (sized literals keep all their words;
-  `~`, unary `-`, `+ - * & | ^`, constant shifts, concatenation and
-  replication carry past 32 bits — `b = -1` fills every word, F47). A
-  non-constant right-hand side still evaluates at 32 bits and zero-extends.
+  evaluates at the target's full width, fixed-width as Icarus does (F47,
+  F49): every intermediate is cut to the context width (a carry does not
+  survive into a shift), `>>` is logical on the masked bits, `>>>` is
+  arithmetic only when the whole expression is signed, and a literal
+  sign-extends from its own width only when the whole expression is
+  signed (`b = 8'shff` fills every word; `32'shffffffff + 64'h0` does
+  not). Covers sized and wide unsized literals, `~`, unary `-`,
+  `+ - * / % & | ^ ^~`, constant shifts, `?:`, nested concatenation and
+  replication, and ranged parameters wider than 32 bits. A constant form
+  outside this list (a comparison, a reduction, division by zero) and
+  any non-constant right-hand side evaluate at 32 bits and zero-extend.
   Traces and the viewer carry the low 32 bits.
 - **Indexed part-selects** `[base +: w]` / `[base -: w]`: width constant, base may
   be dynamic (reads, blocking/non-blocking writes, functions).

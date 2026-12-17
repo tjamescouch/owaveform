@@ -18,7 +18,7 @@ import type {
   Str,
 } from '@owaveform/grammar';
 import type { ContAssign, Design, ProcDef, RtExpr, RtFunction, RtLValue, RtStmt } from './types.js';
-import { evalConst, evalConstParamValue, exprSigned, maskOf } from './eval.js';
+import { evalConst, evalConstParamValue, evalWideConst, exprSigned, maskOf } from './eval.js';
 
 interface Scope {
   path: string;
@@ -27,6 +27,8 @@ interface Scope {
   psigned: Map<string, boolean>;
   /** a ranged parameter's width (32 otherwise) */
   pwidth: Map<string, number>;
+  /** full-width words of a ranged parameter wider than 32 bits (F47) */
+  pwide: Map<string, { words: number[]; width: number }>;
   /** local name -> kind + flat name */
   names: Map<
     string,
@@ -198,6 +200,7 @@ function instantiate(
     path,
     params: new Map(),
     psigned: new Map(),
+    pwide: new Map(),
     pwidth: new Map(),
     names: new Map(),
   };
@@ -239,6 +242,9 @@ function instantiate(
     const w = ranged
       ? Math.min(paramRangeWidth(d.range!, scope.params, scope.psigned, scope.pwidth), 32)
       : 32;
+    const wFull = ranged
+      ? paramRangeWidth(d.range!, scope.params, scope.psigned, scope.pwidth)
+      : 32;
     const sgn = ranged
       ? false
       : ov != null
@@ -254,6 +260,25 @@ function instantiate(
         ? (ov.e ? evalConstParamValue(ov.e, new Map(), undefined, undefined, dw) : ov.v) >>> 0
         : evalConstParamValue(d.value, scope.params, scope.psigned, scope.pwidth, dw) >>> 0;
     if (ranged) val = (val & maskOf(w)) >>> 0;
+    if (wFull > 32) {
+      // a ranged parameter wider than 32 bits keeps its full value for
+      // wide-constant contexts (F47); the capped 32-bit value stays for
+      // every other use
+      const lk = (n: string) => {
+        const wide = scope.pwide.get(n);
+        if (wide) return { words: wide.words, width: wide.width, signed: false };
+        if (scope.params.has(n))
+          return {
+            words: [scope.params.get(n)! >>> 0],
+            width: scope.pwidth.get(n) ?? 32,
+            signed: scope.psigned.get(n) ?? false,
+          };
+        return null;
+      };
+      const src = ov != null && ov.e ? ov.e : ov != null && !ov.e ? null : d.value;
+      const words = src ? evalWideConst(src as RtExpr, wFull, lk) : null;
+      if (words) scope.pwide.set(d.name, { words: Array.from(words), width: wFull });
+    }
     scope.params.set(d.name, val);
     scope.psigned.set(d.name, sgn);
     scope.pwidth.set(d.name, w);
@@ -437,6 +462,7 @@ function instantiate(
         value: scope.params.get(name)!,
         signed: scope.psigned.get(name) ?? false,
         width: scope.pwidth.get(name) ?? 32,
+        wide: scope.pwide.get(name),
       };
     const ent = scope.names.get(name);
     if (ent) return ent;
@@ -467,6 +493,7 @@ function instantiate(
             width: r.width,
             value: r.value,
             ...(r.signed ? { signed: true } : {}),
+            ...(r.wide ? { wideWords: r.wide.words, width: r.wide.width } : {}),
           };
         if (r.kind === 'mem' || r.kind === 'mem2d')
           throw new Error('memory used without an index: ' + e.name);
