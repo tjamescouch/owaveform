@@ -22,6 +22,8 @@ export interface Module {
 export interface HeaderParam {
   name: string;
   value: Expr;
+  /** a ranged parameter is unsigned and masked to its range (F13) */
+  range: Range | null;
 }
 
 export type PortItem = AnsiPort | PlainPort;

@@ -301,6 +301,28 @@ export const fixtures: Fixture[] = [
       endmodule`,
   },
   {
+    name: 'an undriven clock is still declared (F16)',
+    dut: `
+      module uclk(a, y);
+        input [3:0] a;
+        output [3:0] y;
+        reg [3:0] y;
+        wire ck;
+        always @(posedge ck) y <= a;
+      endmodule`,
+    tb: `
+      module tb;
+        reg [3:0] a;
+        wire [3:0] y;
+        uclk dut(.a(a), .y(y));
+        initial begin
+          a = 4'd9;
+          #2 $display("Y %b", y);
+          $finish;
+        end
+      endmodule`,
+  },
+  {
     name: 'reduction operators feed a datapath',
     dut: `
       module reduce(a, b, y);

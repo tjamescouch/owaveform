@@ -25,12 +25,20 @@ interface Scope {
   params: Map<string, number>;
   /** a parameter without a range takes the signedness of its declared value */
   psigned: Map<string, boolean>;
+  /** a ranged parameter's width (32 otherwise) */
+  pwidth: Map<string, number>;
   /** local name -> kind + flat name */
   names: Map<
     string,
     | { kind: 'sig' | 'mem' | 'fn'; flat: string }
     | { kind: 'mem2d'; flat: string; base0: number; size0: number; base1: number; size1: number }
   >;
+}
+
+/** an instantiation override: the value and ITS OWN signedness (F14) */
+interface Override {
+  v: number;
+  s: boolean;
 }
 
 const EMPTY_DESIGN: Design = {
@@ -105,9 +113,13 @@ function flatName(path: string, name: string): string {
   return path ? path + '.' + name : name;
 }
 
-function rangeWidth(range: Range | null, params: Map<string, number>): number {
+function rangeWidth(
+  range: Range | null,
+  params: Map<string, number>,
+  psigned?: Map<string, boolean>,
+): number {
   if (!range) return 1;
-  const w = evalConst(range.msb, params) - evalConst(range.lsb, params) + 1;
+  const w = evalConst(range.msb, params, psigned) - evalConst(range.lsb, params, psigned) + 1;
   if (w < 1) throw new Error('invalid range width: ' + w);
   if (w > 1024) throw new Error('signal widths > 1024 are not supported');
   return w;
@@ -154,7 +166,7 @@ function declareSignal(
 function instantiate(
   mod: Module,
   path: string,
-  overrides: Map<string, number>,
+  overrides: Map<string, Override>,
   modules: Map<string, Module>,
   out: Design,
   stack: Set<string>,
@@ -162,18 +174,30 @@ function instantiate(
   if (stack.has(mod.name)) throw new Error('recursive instantiation of module ' + mod.name);
   stack = new Set(stack).add(mod.name);
 
-  const scope: Scope = { path, params: new Map(), psigned: new Map(), names: new Map() };
+  const scope: Scope = {
+    path,
+    params: new Map(),
+    psigned: new Map(),
+    pwidth: new Map(),
+    names: new Map(),
+  };
   const orderedParams: string[] = [];
 
   // --- pass A: parameters ---
   // Declaration-ordered defs; overridable = `parameter` (header or item), not localparam.
-  const defs: { name: string; value: Expr; overridable: boolean }[] = [];
-  for (const p of mod.params) defs.push({ name: p.name, value: p.value, overridable: true });
+  const defs: { name: string; value: Expr; overridable: boolean; range: Range | null }[] = [];
+  for (const p of mod.params)
+    defs.push({ name: p.name, value: p.value, overridable: true, range: p.range ?? null });
   for (const item of mod.items)
     if (item.type === 'paramdecl')
       for (const p of item.params)
-        defs.push({ name: p.name, value: p.value, overridable: item.kind === 'parameter' });
-  const resolvedOverrides = new Map<string, number>();
+        defs.push({
+          name: p.name,
+          value: p.value,
+          overridable: item.kind === 'parameter',
+          range: item.range,
+        });
+  const resolvedOverrides = new Map<string, Override>();
   const overridable = defs.filter((d) => d.overridable);
   for (const [k, v] of overrides) {
     const name = k.startsWith('#') ? overridable[Number(k.slice(1))]?.name : k;
@@ -188,15 +212,22 @@ function instantiate(
   for (const d of defs) {
     orderedParams.push(d.name);
     const ov = resolvedOverrides.get(d.name);
-    // signedness comes from the declared value (plain decimals are signed);
-    // an override replaces the value and keeps that signedness (F9)
-    const sgn = exprSigned(d.value as RtExpr, { design: EMPTY_DESIGN, LW: psLW, LS: psLS });
-    scope.params.set(
-      d.name,
-      ov != null ? ov >>> 0 : evalConst(d.value, scope.params, scope.psigned) >>> 0,
-    );
+    // a ranged parameter is unsigned and masked to its range (F13); an
+    // unranged one takes the signedness of its value -- the override's
+    // own, when overridden (F14), else the declared default's (F9)
+    const ranged = d.range != null;
+    const w = ranged ? Math.min(rangeWidth(d.range, scope.params, scope.psigned), 32) : 32;
+    const sgn = ranged
+      ? false
+      : ov != null
+        ? ov.s
+        : exprSigned(d.value as RtExpr, { design: EMPTY_DESIGN, LW: psLW, LS: psLS });
+    let val = ov != null ? ov.v >>> 0 : evalConst(d.value, scope.params, scope.psigned) >>> 0;
+    if (ranged) val = (val & maskOf(w)) >>> 0;
+    scope.params.set(d.name, val);
     scope.psigned.set(d.name, sgn);
-    psLW[d.name] = 32;
+    scope.pwidth.set(d.name, w);
+    psLW[d.name] = w;
     psLS[d.name] = sgn;
   }
 
@@ -205,7 +236,7 @@ function instantiate(
   for (const item of mod.items) {
     if (item.type === 'genvar') for (const n of item.names) genvars.add(n);
   }
-  const items = expandGenerate(mod.items, scope.params, genvars);
+  const items = expandGenerate(mod.items, scope.params, genvars, scope.psigned);
 
   // --- pass B: declarations (ports, nets, memories, functions) ---
   const declare = (
@@ -222,13 +253,13 @@ function instantiate(
 
   for (const p of mod.ports) {
     if (p.type === 'ansi')
-      declare(p.name, p.dir, p.kind, rangeWidth(p.range, scope.params), !!p.signed);
+      declare(p.name, p.dir, p.kind, rangeWidth(p.range, scope.params, scope.psigned), !!p.signed);
     else declare(p.name, null, null, 1);
   }
   for (const item of items) {
     if (item.type !== 'decl') continue;
     const isInteger = item.kind === 'integer';
-    const w = isInteger ? 32 : rangeWidth(item.range, scope.params);
+    const w = isInteger ? 32 : rangeWidth(item.range, scope.params, scope.psigned);
     const kind = isInteger ? 'reg' : (item.kind as 'wire' | 'reg' | null);
     item.names.forEach((n, i) => {
       const mdim = item.mdims?.[i] ?? null;
@@ -236,10 +267,10 @@ function instantiate(
       if (mdim && mdim.length > 1) {
         if (mdim.length > 2)
           throw new Error('arrays with more than 2 dimensions are not supported: ' + n);
-        const a0 = evalConst(mdim[0].msb, scope.params),
-          b0 = evalConst(mdim[0].lsb, scope.params);
-        const a1 = evalConst(mdim[1].msb, scope.params),
-          b1 = evalConst(mdim[1].lsb, scope.params);
+        const a0 = evalConst(mdim[0].msb, scope.params, scope.psigned),
+          b0 = evalConst(mdim[0].lsb, scope.params, scope.psigned);
+        const a1 = evalConst(mdim[1].msb, scope.params, scope.psigned),
+          b1 = evalConst(mdim[1].lsb, scope.params, scope.psigned);
         const base0 = Math.min(a0, b0),
           size0 = Math.abs(a0 - b0) + 1;
         const base1 = Math.min(a1, b1),
@@ -257,8 +288,8 @@ function instantiate(
         });
         scope.names.set(n, { kind: 'mem2d', flat, base0, size0, base1, size1 });
       } else if (dim) {
-        const a = evalConst(dim.msb, scope.params),
-          b = evalConst(dim.lsb, scope.params);
+        const a = evalConst(dim.msb, scope.params, scope.psigned),
+          b = evalConst(dim.lsb, scope.params, scope.psigned);
         const base = Math.min(a, b),
           size = Math.abs(a - b) + 1;
         const flat = flatName(path, n);
@@ -334,6 +365,7 @@ function instantiate(
         kind: 'param' as const,
         value: scope.params.get(name)!,
         signed: scope.psigned.get(name) ?? false,
+        width: scope.pwidth.get(name) ?? 32,
       };
     const ent = scope.names.get(name);
     if (ent) return ent;
@@ -356,7 +388,12 @@ function instantiate(
       case 'id': {
         const r = resolve(e.name, locals);
         if (r.kind === 'param')
-          return { type: 'num', width: 32, value: r.value, ...(r.signed ? { signed: true } : {}) };
+          return {
+            type: 'num',
+            width: r.width,
+            value: r.value,
+            ...(r.signed ? { signed: true } : {}),
+          };
         if (r.kind === 'mem' || r.kind === 'mem2d')
           throw new Error('memory used without an index: ' + e.name);
         return { type: 'id', name: r.flat };
@@ -584,11 +621,15 @@ function instantiate(
         const child = modules.get(item.mod);
         if (!child) throw new Error('unknown module: ' + item.mod);
         const childPath = flatName(path, item.inst);
-        const childOverrides = new Map<string, number>();
+        const childOverrides = new Map<string, Override>();
         item.params.forEach((c: Conn, i: number) => {
           if (!c.expr) return;
-          const v = evalConst(cloneExpr(c.expr), new Map());
-          childOverrides.set(c.name ?? '#' + i, v);
+          const oe = cloneExpr(c.expr);
+          childOverrides.set(c.name ?? '#' + i, {
+            v: evalConst(oe, new Map()),
+            // the override brings its own signedness (F14)
+            s: exprSigned(oe, { design: EMPTY_DESIGN, LW: {}, LS: {} }),
+          });
         });
         const ports = instantiate(child, childPath, childOverrides, modules, out, stack);
         connect(item.conns, ports, item.inst);
@@ -952,12 +993,17 @@ function expandGenerate(
   rawItems: Item[],
   params: Map<string, number>,
   genvars: Set<string>,
+  psigned: Map<string, boolean>,
 ): Item[] {
   const out: Item[] = [];
   const evalGenExpr = (e: Expr, env: Map<string, number>): number => {
     const merged = new Map(params);
-    for (const [k, v] of env) merged.set(k, v);
-    return evalConst(e, merged);
+    const sgn = new Map(psigned);
+    for (const [k, v] of env) {
+      merged.set(k, v);
+      sgn.set(k, true); // genvars are integers: signed (F15)
+    }
+    return evalConst(e, merged, sgn);
   };
   const expandBody = (body: GenBody, env: Map<string, number>, prefix: string): void => {
     const nextPrefix = body.label ? (prefix ? `${prefix}.${body.label}` : body.label) : prefix;
@@ -974,7 +1020,7 @@ function expandGenerate(
       } else if (item.type === 'genfor') {
         const gname = item.init.lv.name;
         if (!genvars.has(gname)) throw new Error(`undeclared genvar: ${gname}`);
-        let v = evalGenExpr(item.init.expr, env);
+        let v = evalGenExpr(item.init.expr, env) | 0;
         for (let iter = 0; iter < 1024; iter++) {
           const nextEnv = new Map(env);
           nextEnv.set(gname, v);
@@ -982,7 +1028,7 @@ function expandGenerate(
           const iterLabel = item.body.label ? `${item.body.label}[${v}]` : `g[${v}]`;
           const iterPrefix = prefix ? `${prefix}.${iterLabel}` : iterLabel;
           expandList(item.body.items, nextEnv, iterPrefix);
-          v = evalGenExpr(item.step.expr, nextEnv);
+          v = evalGenExpr(item.step.expr, nextEnv) | 0;
         }
       } else {
         out.push(substItem(item, env, prefix));

@@ -58,7 +58,7 @@ ParamHeader
 
 HeaderParam
   = (PARAMETER __)? range:Range? _ name:Ident _ "=" _ e:Expr
-    { return { name, value: e }; }
+    { return { name, value: e, range: range || null }; }
 
 PortList
   = "(" _ head:PortItem tail:(_ "," _ PortItem)* _ ")"

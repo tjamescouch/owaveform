@@ -508,16 +508,23 @@ export function synthesize(design: Design): Netlist {
   // still need declarations in the emitted module (F5)
   const declared = new Set<string>([...wires.keys(), ...b.dffs.map((f) => f.q)]);
   for (const sig of design.signals.values()) if (sig.dir) declared.add(sig.name);
-  const externs = [];
+  const externs: { name: string; width: number; signed: boolean; reg: boolean }[] = [];
   const seen = new Set<string>();
-  for (const c of b.cells) {
-    const name = c.kind === 'sig' || c.kind === 'slice' || c.kind === 'bitsel' ? c.name : null;
-    if (!name || declared.has(name) || seen.has(name)) continue;
+  const extern = (name: string | null): void => {
+    if (!name || declared.has(name) || seen.has(name)) return;
     seen.add(name);
     const s = design.signals.get(name);
     if (!s) throw new SynthError(`unknown signal '${name}'`);
     externs.push({ name, width: s.width, signed: s.signed, reg: s.kind === 'reg' });
+  };
+  for (const c of b.cells)
+    extern(c.kind === 'sig' || c.kind === 'slice' || c.kind === 'bitsel' ? c.name : null);
+  // clocks and resets are read too, even when no cell mentions them (F16)
+  for (const f of b.dffs) {
+    extern(f.clk);
+    if (f.arst) extern(f.arst.sig);
   }
+  for (const m of b.memWrites) extern(m.clk);
 
   const ports = [];
   for (const name of design.order) {
