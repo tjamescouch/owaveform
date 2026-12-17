@@ -333,3 +333,16 @@ describe('grammar CPU milestone: signed, selects, loops, case equality', () => {
     expect((m.items[0] as Assign).lv.name).toBe('signed_x');
   });
 });
+
+describe('grammar performance (F42)', () => {
+  it('parses a 64-deep nested parenthesized ternary in linear time', () => {
+    // the shape sel2rtl's priority encoder emits; the unfactored Ternary
+    // rule reparsed the left side per level, exponential in depth
+    let e = `7'd64`;
+    for (let i = 63; i >= 0; i--) e = `b${i} ? 7'd${i} : (` + e + ')';
+    const t = Date.now();
+    const d = parse(`module m;\n  assign pred = ${e};\nendmodule\n`);
+    expect(Date.now() - t).toBeLessThan(2000);
+    expect(d).toBeTruthy();
+  });
+});

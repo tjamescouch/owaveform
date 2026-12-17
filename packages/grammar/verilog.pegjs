@@ -255,9 +255,14 @@ Select
 
 Expr = Ternary
 
+// The condition is parsed once and the "? t : f" tail is optional. The
+// obvious two-alternative form (cond-with-tail / LogOr) reparses the whole
+// left side when the "?" is absent, which is exponential on nested
+// parenthesized ternaries -- a 64-way priority encoder took an hour (F42).
 Ternary
-  = c:LogOr _ "?" _ t:Expr _ ":" _ f:Expr { return { type: "cond", c, t, f }; }
-  / LogOr
+  = c:LogOr tail:(_ "?" _ t:Expr _ ":" _ f:Expr { return { t, f }; })? {
+      return tail ? { type: "cond", c, t: tail.t, f: tail.f } : c;
+    }
 
 LogOr  = head:LogAnd tail:(_ "||" _ LogAnd)* { return binfold(head, tail); }
 LogAnd = head:BitOr  tail:(_ "&&" _ BitOr)*  { return binfold(head, tail); }
