@@ -43,6 +43,9 @@ export interface Dff {
   d: number;
   clk: string;
   edge: Edge;
+  /** asynchronous reset, from the canonical two-edge shape: on `edge` of
+   * `sig` the register loads the constant `value` (masked to its width) */
+  arst?: { sig: string; edge: Edge; value: number };
 }
 
 export interface MemWrite {
@@ -53,6 +56,9 @@ export interface MemWrite {
   en: number | null;
   clk: string;
   edge: Edge;
+  /** when the write sits in an async-reset process it fires only in the
+   * non-reset branch of that process's always block */
+  arst?: { sig: string; edge: Edge };
 }
 
 export interface PortDecl {

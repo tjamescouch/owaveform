@@ -211,6 +211,46 @@ const fixtures: Fixture[] = [
       endmodule`,
   },
   {
+    name: 'async-reset counter (two-edge canonical shape)',
+    dut: `
+      module arst_counter(clk, rst, rstn, count, shadow);
+        input clk, rst, rstn;
+        output [7:0] count;
+        output [7:0] shadow;
+        reg [7:0] count, shadow;
+        always @(posedge clk or posedge rst) begin
+          if (rst) count <= 8'd17;
+          else begin
+            if (count == 8'd21) count <= 8'd0;
+            else count <= count + 8'd1;
+          end
+        end
+        always @(posedge clk or negedge rstn) begin
+          if (!rstn) shadow <= 8'd0;
+          else shadow <= count;
+        end
+      endmodule`,
+    tb: `
+      module tb;
+        reg clk, rst, rstn;
+        wire [7:0] count, shadow;
+        arst_counter u(.clk(clk), .rst(rst), .rstn(rstn), .count(count), .shadow(shadow));
+        always #1 clk = ~clk;
+        integer i;
+        initial begin
+          clk = 0; rst = 1; rstn = 0;
+          #3 rst = 0; rstn = 1;
+          for (i = 0; i < 10; i = i + 1)
+            #2 $display("SAMPLE %0d: count=%0d shadow=%0d", i, count, shadow);
+          rst = 1;           // async: fires between clock edges
+          #1 $display("MIDRESET count=%0d", count);
+          rst = 0;
+          #4 $display("AFTER count=%0d shadow=%0d", count, shadow);
+          $finish;
+        end
+      endmodule`,
+  },
+  {
     name: 'narrow unsigned context wraps before a right shift',
     dut: `
       module wrap8(a, b, y);
@@ -297,6 +337,30 @@ describe('outside the subset fails loudly, never silently', () => {
         always @(posedge clk) casez (s) 2'b1?: y <= 1; default: y <= 0; endcase
         endmodule`),
     ).toThrowError(/casez/);
+  });
+
+  it('rejects x/z literals (a masked constant would be silently wrong)', () => {
+    expect(
+      synth(`module t(a, y); input [3:0] a; output [3:0] y;
+        assign y = a & 4'b10x1; endmodule`),
+    ).toThrowError(/x\/z digits/);
+  });
+
+  it('rejects a two-edge process that is not the canonical reset shape', () => {
+    expect(
+      synth(`module t(clk, rst, y); input clk, rst; output [3:0] y; reg [3:0] y;
+        always @(posedge clk or posedge rst) y <= y + 1; endmodule`),
+    ).toThrowError(/canonical async-reset shape/);
+  });
+
+  it('rejects a register written under async reset but never reset', () => {
+    expect(
+      synth(`module t(clk, rst, y, z); input clk, rst; output [3:0] y, z; reg [3:0] y, z;
+        always @(posedge clk or posedge rst) begin
+          if (rst) y <= 4'd0;
+          else begin y <= y + 1; z <= z + 1; end
+        end endmodule`),
+    ).toThrowError(/never reset/);
   });
 
   it('rejects signals wider than 32 bits', () => {

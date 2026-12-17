@@ -108,6 +108,8 @@ class Builder {
     const sx = S === true;
     switch (e.type) {
       case 'num': {
+        if (e.xmask || e.zmask)
+          throw new SynthError(`literal with x/z digits is not synthesizable`);
         let v = (e.value & maskOf(e.width)) >>> 0;
         if (sx && e.width < W && e.width < 32) v = (signExtend(v, e.width) & maskOf(W)) >>> 0;
         return this.constN(v, W, sx);
@@ -245,14 +247,57 @@ class Builder {
 
 /** Symbolic execution of one @(edge clk) body. NBA right-hand sides read
  * pre-edge values, so expressions always build against base signal nets;
- * `env` only accumulates what each register will load at the edge. */
+ * `env` only accumulates what each register will load at the edge. A
+ * two-edge sensitivity is accepted only in the canonical async-reset
+ * shape: `if (rst) <constant NBAs> else <body>` (or `if (!rstn)` with a
+ * negedge), every written register reset in the reset branch. */
 function execEdge(b: Builder, proc: ProcDef): void {
-  if (proc.sens.length !== 1 || proc.sens[0].edge === null)
-    throw new SynthError(
-      `edge process with sensitivity '${proc.sens.map((s) => `${s.edge ?? ''} ${s.sig}`).join(', ')}' (one clock, stage 1)`,
-    );
-  const clk = proc.sens[0].sig;
-  const edge = proc.sens[0].edge as Edge;
+  const sensStr = proc.sens.map((s) => `${s.edge ?? ''} ${s.sig}`).join(', ');
+  let body: RtStmt = proc.body;
+  let arst: { sig: string; edge: Edge } | undefined;
+  const resetVals = new Map<string, number>();
+  let clk: string, edge: Edge;
+
+  if (proc.sens.length === 2 && proc.sens.every((x) => x.edge !== null)) {
+    let s: RtStmt = proc.body;
+    while (s.type === 'block' && s.stmts.length === 1) s = s.stmts[0];
+    const cond =
+      s.type === 'if'
+        ? s.cond.type === 'id'
+          ? { name: s.cond.name, edge: 'posedge' as Edge }
+          : s.cond.type === 'un' && s.cond.op === '!' && s.cond.e.type === 'id'
+            ? { name: s.cond.e.name, edge: 'negedge' as Edge }
+            : null
+        : null;
+    const rst = cond && proc.sens.find((x) => x.sig === cond.name && x.edge === cond.edge);
+    const other = rst && proc.sens.find((x) => x !== rst);
+    if (s.type !== 'if' || !s.else || !rst || !other)
+      throw new SynthError(
+        `edge process with sensitivity '${sensStr}' is not the canonical async-reset shape`,
+      );
+    // the reset branch: constant NBAs only
+    const stmts = s.then.type === 'block' ? s.then.stmts : [s.then];
+    for (const st of stmts) {
+      if (st.type !== 'nba' || st.lv.sel || (st.lv as RtLValue).mem || hasXZ(st.expr))
+        throw new SynthError(`reset branch of '${rst.sig}' is not constant register resets`);
+      const sig = b.design.signals.get(st.lv.name);
+      if (!sig) throw new SynthError(`reset of unknown signal '${st.lv.name}'`);
+      try {
+        resetVals.set(st.lv.name, (evalConst(st.expr, NO_PARAMS) & maskOf(sig.width)) >>> 0);
+      } catch {
+        throw new SynthError(`non-constant reset value for '${st.lv.name}'`);
+      }
+    }
+    arst = { sig: rst.sig, edge: rst.edge as Edge };
+    clk = other.sig;
+    edge = other.edge as Edge;
+    body = s.else;
+  } else if (proc.sens.length === 1 && proc.sens[0].edge !== null) {
+    clk = proc.sens[0].sig;
+    edge = proc.sens[0].edge as Edge;
+  } else {
+    throw new SynthError(`edge process with sensitivity '${sensStr}' (one clock, stage 1)`);
+  }
   const env = new Map<string, number>();
 
   const hold = (base: Map<string, number>, name: string): number => base.get(name) ?? b.sig(name);
@@ -320,6 +365,7 @@ function execEdge(b: Builder, proc: ProcDef): void {
             en: pc,
             clk,
             edge,
+            ...(arst ? { arst } : {}),
           });
           return;
         }
@@ -339,11 +385,26 @@ function execEdge(b: Builder, proc: ProcDef): void {
     }
   };
 
-  walk(proc.body, env, null);
+  walk(body, env, null);
+  if (arst) {
+    for (const q of env.keys())
+      if (!resetVals.has(q))
+        throw new SynthError(
+          `register '${q}' is written under async reset '${arst.sig}' but never reset`,
+        );
+    // a register that is only reset still needs its flop (it holds otherwise)
+    for (const q of resetVals.keys()) if (!env.has(q)) env.set(q, b.sig(q));
+  }
   for (const [q, d] of env) {
     if (b.dffs.some((f) => f.q === q))
       throw new SynthError(`register '${q}' is written from two edge processes`);
-    b.dffs.push({ q, d, clk, edge });
+    b.dffs.push({
+      q,
+      d,
+      clk,
+      edge,
+      ...(arst ? { arst: { ...arst, value: resetVals.get(q)! } } : {}),
+    });
   }
 }
 
@@ -363,6 +424,17 @@ function combTarget(proc: ProcDef): { lv: RtLValue; expr: RtExpr } {
   throw new SynthError('comb process with control flow (stage 3)');
 }
 
+/** does this constant expression contain an x/z literal anywhere? */
+function hasXZ(e: RtExpr): boolean {
+  if (!e || typeof e !== 'object') return false;
+  if (e.type === 'num') return !!(e.xmask || e.zmask);
+  for (const k of ['l', 'r', 'e', 'c', 't', 'f'] as const) {
+    const sub = (e as unknown as Record<string, RtExpr>)[k];
+    if (sub && hasXZ(sub)) return true;
+  }
+  return false;
+}
+
 /** An initial block is synthesizable only as a constant memory init (ROM). */
 function romInit(
   design: Design,
@@ -373,6 +445,7 @@ function romInit(
   for (const s of stmts) {
     if (s.type !== 'ba' || !(s.lv as RtLValue).mem || !s.lv.sel || s.lv.sel.type !== 'bit')
       throw new SynthError('initial block is not a constant memory init (testbench construct)');
+    if (hasXZ(s.expr)) throw new SynthError(`x/z digits in initial write to '${s.lv.name}'`);
     let idx: number, value: number;
     try {
       idx = evalConst(s.lv.sel.idx, NO_PARAMS);

@@ -70,24 +70,56 @@ export function emitVerilog(nl: Netlist): string {
   lines.push('');
   for (const w of nl.wires) lines.push(`  assign ${w.name} = ${n(w.drive)};`);
 
-  // one always block per clock domain, flops first, then memory writes in
-  // source order (relative order among writes to one memory is meaningful)
-  const domains = new Map<string, { flops: string[]; mems: string[] }>();
-  const domain = (clk: string, edge: string): { flops: string[]; mems: string[] } => {
-    const key = `${edge} ${clk}`;
+  // one always block per clock domain (clock edge + async reset, if any);
+  // flops first, then memory writes in source order (relative order among
+  // writes to one memory is meaningful)
+  interface Domain {
+    sens: string;
+    arst?: { sig: string; edge: string };
+    resets: string[];
+    flops: string[];
+    mems: string[];
+  }
+  const regWidth = new Map(nl.regs.map((r) => [r.name, r.width]));
+  const domains = new Map<string, Domain>();
+  const domain = (clk: string, edge: string, arst?: { sig: string; edge: string }): Domain => {
+    const key = arst ? `${edge} ${clk} / ${arst.edge} ${arst.sig}` : `${edge} ${clk}`;
     let d = domains.get(key);
-    if (!d) domains.set(key, (d = { flops: [], mems: [] }));
+    if (!d)
+      domains.set(
+        key,
+        (d = {
+          sens: arst ? `${edge} ${clk} or ${arst.edge} ${arst.sig}` : `${edge} ${clk}`,
+          arst,
+          resets: [],
+          flops: [],
+          mems: [],
+        }),
+      );
     return d;
   };
-  for (const f of nl.dffs) domain(f.clk, f.edge).flops.push(`    ${f.q} <= ${n(f.d)};`);
+  for (const f of nl.dffs) {
+    const d = domain(f.clk, f.edge, f.arst);
+    if (f.arst) d.resets.push(`      ${f.q} <= ${regWidth.get(f.q) ?? 32}'d${f.arst.value >>> 0};`);
+    d.flops.push(`${f.q} <= ${n(f.d)};`);
+  }
   for (const m of nl.memWrites) {
     const w = `${m.mem}[${n(m.addr)}] <= ${n(m.data)};`;
-    domain(m.clk, m.edge).mems.push(m.en === null ? `    ${w}` : `    if (${n(m.en)}) ${w}`);
+    domain(m.clk, m.edge, m.arst).mems.push(m.en === null ? w : `if (${n(m.en)}) ${w}`);
   }
-  for (const [key, d] of domains) {
+  for (const d of domains.values()) {
     lines.push('');
-    lines.push(`  always @(${key}) begin`);
-    lines.push(...d.flops, ...d.mems);
+    lines.push(`  always @(${d.sens}) begin`);
+    if (d.arst) {
+      const test = d.arst.edge === 'negedge' ? `!${d.arst.sig}` : d.arst.sig;
+      lines.push(`    if (${test}) begin`);
+      lines.push(...d.resets);
+      lines.push(`    end else begin`);
+      lines.push(...d.flops.map((s) => `      ${s}`), ...d.mems.map((s) => `      ${s}`));
+      lines.push(`    end`);
+    } else {
+      lines.push(...d.flops.map((s) => `    ${s}`), ...d.mems.map((s) => `    ${s}`));
+    }
     lines.push('  end');
   }
 
