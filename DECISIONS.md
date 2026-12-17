@@ -193,3 +193,31 @@ the oracle now checks x-propagation itself. Bench cost of dual-plane evaluation:
 7.5 is the recovery path. Also fixed en route: the app's CYCLES input now bounds
 testbench-mode runs via `maxTime` (it was silently ignored whenever a design had
 an `initial` block); `$finish` still ends runs earlier.
+
+## D14 — Synthesis direction: a netlist IR consuming the elaborated design (2026-12-16)
+
+owaveform grows a synthesis arm (see `ROADMAP.md`; supersedes the v1 "not a
+synthesis tool" scope line in `plan.md` §1). Shape decisions, made now so they
+aren't relitigated:
+
+- **`packages/synth` consumes the kernel's elaborated `Design`**, not raw AST:
+  parameters resolved, generates expanded, hierarchy flattened — elaboration is
+  not duplicated. Kernel never depends on synth.
+- **The width/signedness calculus is single-sourced**: synth uses the kernel's
+  `exprWidth`/`exprSigned` (now both exported) rather than its own copy, so the
+  simulator and the synthesizer cannot drift on Verilog's one genuinely
+  dangerous corner.
+- **Verification is differential simulation, same as everything else**: every
+  stage must reproduce bit-identical `$display` output on the unchanged
+  testbench, in our kernel, with Icarus as outside oracle; later, diffuzz
+  fuzzes passes. No formal equivalence engine until the simulation harness has
+  earned us one (stage 2+).
+- **Subset-first, fail loudly**: the synthesizable subset starts as "what
+  sel2rtl emits" (assign datapaths, single-blocking-assign `@(*)`, posedge
+  FSMs with NBAs/if/case, memory write ports, ROM-init `initial`). Anything
+  else is a `SynthError` naming the construct. A silently wrong netlist is the
+  one unforgivable output.
+- **IR semantics follow the kernel**: 32-bit two's-complement evaluation,
+  truncation at named-signal boundaries — because that is what the kernel does
+  and what the emitted Verilog reproduces in both simulators. Nets wider than
+  32 are out of scope until the kernel's wide-value story extends to synth.
