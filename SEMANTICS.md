@@ -126,11 +126,13 @@ settle…`) and moves on instead of hanging.
 - Parameters fold to 32-bit constants at elaboration; `localparam` is not
   overridable; positional overrides fill `parameter`s in declaration order.
   A parameter's declared range sets its width and makes it unsigned, and
-  that width is seen by constant expressions; values and override
-  expressions evaluate in a 32-bit context with their own signedness.
-  Known deviation: `<<` and `~` applied to narrow ranged parameters inside
-  an instance override can disagree with Icarus (they already did before
-  ranged parameters were sized); sums, products and comparisons agree.
+  that width is seen by constant expressions. A value or override whose
+  top operator is `+`, `-` or `*` evaluates in a 32-bit context with its
+  own signedness (so sums over narrow parameters keep their carry);
+  every other expression runs at its own width and is then extended by
+  its own sign, so `~8'h0F` is 240 and `-8'd1` is 255, as in Icarus.
+  Reduction `~&`, `~|` and `~^`/`^~` are single prefix operators that
+  return one bit, in any context.
 - Port connections become continuous assigns (inputs: parent→child; outputs:
   child→parent, and the parent side must be a signal or bit/part-select).
   Unconnected inputs stay 0; unconnected outputs float locally.

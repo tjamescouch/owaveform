@@ -73,9 +73,44 @@ describe('techmap: JSON backend', () => {
     const doc = JSON.parse(emitMappedJson(m));
     const mod = doc.modules[m.name];
     expect(mod.attributes.top).toBe(1);
-    const cells = Object.values(mod.cells) as { type: string }[];
-    expect(cells.filter((c) => c.type === 'LUT4').length).toBe(m.luts.length);
-    expect(cells.filter((c) => c.type === 'TRELLIS_FF').length).toBe(m.ffs.length);
+    type JCell = {
+      type: string;
+      parameters: Record<string, unknown>;
+      connections: Record<string, (number | string)[]>;
+    };
+    const cells = Object.values(mod.cells) as JCell[];
+    const jluts = cells.filter((c) => c.type === 'LUT4');
+    const jffs = cells.filter((c) => c.type === 'TRELLIS_FF');
+    expect(jluts.length).toBe(m.luts.length);
+    expect(jffs.length).toBe(m.ffs.length);
+    // each LUT carries its truth table and its exact input nets (F31)
+    const jbit = (id: number): number | string => (id === 0 ? '0' : id === 1 ? '1' : id);
+    const expand = (l: { init: number; ins: number[] }): number => {
+      // the emitters expand the table to 4 address bits (unused tied 0)
+      let init = 0;
+      for (let row = 0; row < 16; row++) {
+        const base = row & ((1 << l.ins.length) - 1);
+        if ((l.init >> base) & 1) init |= 1 << row;
+      }
+      return init;
+    };
+    m.luts.forEach((l, k) => {
+      const c = (mod.cells as Record<string, JCell>)['lut' + k];
+      expect(c.parameters.INIT).toBe(expand(l));
+      const ins = [0, 1, 2, 3].map((i) => (i < l.ins.length ? jbit(l.ins[i]) : '0'));
+      expect(c.connections.A).toEqual([ins[0]]);
+      expect(c.connections.B).toEqual([ins[1]]);
+      expect(c.connections.C).toEqual([ins[2]]);
+      expect(c.connections.D).toEqual([ins[3]]);
+      expect(c.connections.Z).toEqual([jbit(l.out)]);
+    });
+    m.ffs.forEach((f, k) => {
+      const c = (mod.cells as Record<string, JCell>)['ff' + k];
+      expect(c.connections.DI).toEqual([jbit(f.d)]);
+      expect(c.connections.Q).toEqual([jbit(f.q)]);
+      expect(c.parameters.REGSET).toBe(f.arst?.value ? 'SET' : 'RESET');
+      expect(c.parameters.CEMUX).toBe('1 ');
+    });
     for (const p of m.ports)
       expect(mod.ports[p.name].bits.length).toBe(m.portBits.get(p.name)!.length);
   });
@@ -171,10 +206,13 @@ describe('techmap refines diffuzz designs (defined bits identical)', () => {
           if (!va) continue;
           const defined = ~va.x;
           if (defined === 0) continue;
-          expect(
-            ((vb?.v ?? 0) ^ va.v) & defined & ~(vb?.x ?? 0),
-            `seed ${seed} ${signed ? 'signed' : 'plain'} ${sig} @${t}`,
-          ).toBe(0);
+          // the corpus drives every input, so a mapped x where the
+          // original is defined is a violation, not a skip (F31)
+          const violation =
+            vb === undefined
+              ? defined
+              : ((((vb.v ^ va.v) & defined) | (vb.x & defined)) & 0xffffffff) >>> 0;
+          expect(violation, `seed ${seed} ${signed ? 'signed' : 'plain'} ${sig} @${t}`).toBe(0);
           comparedBits++;
         }
       }

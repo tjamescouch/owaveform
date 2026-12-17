@@ -44,13 +44,28 @@ module OWF_FF (input CLK, input LSR, input DI, output reg Q);
 endmodule
 `;
 
-function bitName(id: number): string {
-  if (id === 0) return "1'b0";
-  if (id === 1) return "1'b1";
-  return `b${id}`;
+function freePrefix(base: string, names: Set<string>): string {
+  // a prefix is free when no port spells prefix + digits (F28)
+  let p = base;
+  for (;;) {
+    const re = new RegExp(`^${p}\\d+$`);
+    let clash = false;
+    for (const n of names) if (re.test(n)) clash = true;
+    if (!clash) return p;
+    p = '_' + p;
+  }
 }
 
 export function emitMappedVerilog(m: MappedNetlist): string {
+  const portNames = new Set(m.ports.map((p) => p.name));
+  const bp = freePrefix('b', portNames);
+  const lutp = freePrefix('lut', portNames);
+  const ffp = freePrefix('ff', portNames);
+  const bitName = (id: number): string => {
+    if (id === 0) return "1'b0";
+    if (id === 1) return "1'b1";
+    return `${bp}${id}`;
+  };
   const lines: string[] = [];
   lines.push(`module ${m.name}(${m.ports.map((p) => p.name).join(', ')});`);
   for (const p of m.ports) {
@@ -73,7 +88,7 @@ export function emitMappedVerilog(m: MappedNetlist): string {
     if (f.arst) mark(f.arst.lsr);
   }
   for (const bits of m.portBits.values()) bits.forEach(mark);
-  for (const id of [...used].sort((x, y) => x - y)) lines.push(`  wire b${id};`);
+  for (const id of [...used].sort((x, y) => x - y)) lines.push(`  wire ${bp}${id};`);
 
   for (const p of m.ports) {
     const bits = m.portBits.get(p.name) ?? [];
@@ -95,7 +110,7 @@ export function emitMappedVerilog(m: MappedNetlist): string {
     }
     const hex = init.toString(16).padStart(4, '0');
     lines.push(
-      `  OWF_LUT4 #(.INIT(16'h${hex})) lut${k} (.A(${ins[0]}), .B(${ins[1]}), ` +
+      `  OWF_LUT4 #(.INIT(16'h${hex})) ${lutp}${k} (.A(${ins[0]}), .B(${ins[1]}), ` +
         `.C(${ins[2]}), .D(${ins[3]}), .Z(${bitName(l.out)}));`,
     );
   });
@@ -111,7 +126,7 @@ export function emitMappedVerilog(m: MappedNetlist): string {
     const params = ps.length ? ` #(${ps.join(', ')})` : '';
     const lsr = f.arst ? bitName(f.arst.lsr) : "1'b0";
     lines.push(
-      `  OWF_FF${params} ff${k} (.CLK(${bitName(f.clk)}), .LSR(${lsr}), ` +
+      `  OWF_FF${params} ${ffp}${k} (.CLK(${bitName(f.clk)}), .LSR(${lsr}), ` +
         `.DI(${bitName(f.d)}), .Q(${bitName(f.q)}));`,
     );
   });
@@ -156,7 +171,7 @@ export function emitMappedJson(m: MappedNetlist): string {
   m.ffs.forEach((f, k) => {
     const params: Record<string, string> = {
       GSR: 'DISABLED',
-      CEMUX: '1',
+      CEMUX: '1 ', // trailing space: Yosys JSON strings of 0/1 digits read as numbers (F27)
       CLKMUX: f.edge === 'negedge' ? 'INV' : 'CLK',
       LSRMUX: f.arst?.inv ? 'INV' : 'LSR',
       SRMODE: f.arst ? 'ASYNC' : 'LSR_OVER_CE',

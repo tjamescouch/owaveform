@@ -98,10 +98,17 @@ export function constFold(nl: Netlist): Netlist {
             return K(v === 0 ? 1 : 0);
           case '&':
             return K(v === maskOf(aw) ? 1 : 0);
+          case '~&':
+            return K(v === maskOf(aw) ? 0 : 1);
           case '|':
             return K(v !== 0 ? 1 : 0);
+          case '~|':
+            return K(v !== 0 ? 0 : 1);
           case '^':
             return K(parity(v));
+          case '~^':
+          case '^~':
+            return K(parity(v) ^ 1);
         }
         return c;
       }

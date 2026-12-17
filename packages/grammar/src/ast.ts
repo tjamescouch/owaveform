@@ -289,7 +289,7 @@ export interface Sel {
 
 export interface Unary {
   type: 'un';
-  op: '~' | '!' | '-' | '&' | '|' | '^';
+  op: '~' | '!' | '-' | '&' | '|' | '^' | '~&' | '~|' | '~^' | '^~';
   e: Expr;
 }
 

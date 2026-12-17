@@ -271,7 +271,7 @@ Additive = head:Mult tail:(_ $("+" / "-") _ Mult)* { return binfold(head, tail);
 Mult = head:Unary tail:(_ $("*" / "/" / "%") _ Unary)* { return binfold(head, tail); }
 
 Unary
-  = op:$("~" / "!" / "-" / "&" / "|" / "^") _ e:Unary { return { type: "un", op, e }; }
+  = op:$("~&" / "~|" / "~^" / "^~" / "~" / "!" / "-" / "&" / "|" / "^") _ e:Unary { return { type: "un", op, e }; }
   / Primary
 
 Primary

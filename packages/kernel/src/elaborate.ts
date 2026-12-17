@@ -18,7 +18,7 @@ import type {
   Str,
 } from '@owaveform/grammar';
 import type { ContAssign, Design, ProcDef, RtExpr, RtFunction, RtLValue, RtStmt } from './types.js';
-import { evalConst, exprSigned, maskOf } from './eval.js';
+import { evalConst, evalConstParamValue, exprSigned, maskOf } from './eval.js';
 
 interface Scope {
   path: string;
@@ -240,13 +240,13 @@ function instantiate(
       : ov != null
         ? ov.s
         : exprSigned(d.value as RtExpr, { design: EMPTY_DESIGN, LW: psLW, LS: psLS });
-    // the value evaluates in a 32-bit context with its own signedness, so
-    // -8'sd1 is -1 and a narrow sum keeps its high bits (F18, F20)
-    const vs = exprSigned(d.value as RtExpr, { design: EMPTY_DESIGN, LW: psLW, LS: psLS });
+    // the value runs at its own width unless its top operator carries
+    // (+, -, *), then extends by its own sign, matching Icarus for
+    // ~8'h0F, -8'sd1 and narrow sums alike (F18, F20, F35)
     let val =
       ov != null
         ? ov.v >>> 0
-        : evalConst(d.value, scope.params, scope.psigned, 32, vs, scope.pwidth) >>> 0;
+        : evalConstParamValue(d.value, scope.params, scope.psigned, scope.pwidth) >>> 0;
     if (ranged) val = (val & maskOf(w)) >>> 0;
     scope.params.set(d.name, val);
     scope.psigned.set(d.name, sgn);
@@ -692,9 +692,8 @@ function instantiate(
           const oe = cloneExpr(c.expr);
           const os = exprSigned(oe, { design: EMPTY_DESIGN, LW: {}, LS: {} });
           childOverrides.set(c.name ?? '#' + i, {
-            // a 32-bit context with the expression's own signedness, so a
-            // sum of narrow ranged parameters keeps its high bits (F18)
-            v: evalConst(oe, new Map(), undefined, 32, os),
+            // same width rule as a declared value (F18, F35)
+            v: evalConstParamValue(oe, new Map()),
             // the override brings its own signedness (F14)
             s: os,
           });
@@ -1091,19 +1090,20 @@ function expandGenerate(
         if (!genvars.has(gname)) throw new Error(`undeclared genvar: ${gname}`);
         let v = evalGenExpr(item.init.expr, env) | 0;
         let done = false;
-        for (let iter = 0; iter < 1024; iter++) {
+        for (let iter = 0; iter <= 1024; iter++) {
           const nextEnv = new Map(env);
           nextEnv.set(gname, v);
           if (evalGenExpr(item.cond, nextEnv) === 0) {
             done = true;
             break;
           }
+          if (iter === 1024) break; // the condition still holds past the cap
           const iterLabel = item.body.label ? `${item.body.label}[${v}]` : `g[${v}]`;
           const iterPrefix = prefix ? `${prefix}.${iterLabel}` : iterLabel;
           expandList(item.body.items, nextEnv, iterPrefix);
           v = evalGenExpr(item.step.expr, nextEnv) | 0;
         }
-        // a silent cap would drop iterations without a trace (F23)
+        // a silent cap would drop iterations without a trace (F23, F36)
         if (!done) throw new Error('generate for exceeds 1024 iterations');
       } else {
         out.push(substItem(item, env, prefix));

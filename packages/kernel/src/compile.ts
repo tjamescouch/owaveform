@@ -99,10 +99,17 @@ function exprSrc(e: RtExpr, sc: CompileScope, W?: number, S?: boolean): string {
           return `((${exprSrc(e.e, sc)}) === 0 ? 1 : 0)`;
         case '&':
           return `((${exprSrc(e.e, sc)}) === ${lit(maskOf(widthOf(e.e, sc)))} ? 1 : 0)`;
+        case '~&':
+          return `((${exprSrc(e.e, sc)}) === ${lit(maskOf(widthOf(e.e, sc)))} ? 0 : 1)`;
         case '|':
           return `((${exprSrc(e.e, sc)}) !== 0 ? 1 : 0)`;
+        case '~|':
+          return `((${exprSrc(e.e, sc)}) !== 0 ? 0 : 1)`;
         case '^':
           return `K.par(${exprSrc(e.e, sc)})`;
+        case '~^':
+        case '^~':
+          return `(K.par(${exprSrc(e.e, sc)}) ^ 1)`;
       }
       break;
     }

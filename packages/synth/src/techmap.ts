@@ -303,14 +303,18 @@ class Mapper {
       this.sigBits.set(d.q, bits);
     }
 
-    const wireByDrive = new Map<number, { name: string; width: number; signed: boolean }>();
-    for (const w of nl.wires) wireByDrive.set(w.drive, w);
+    // several signals may share one driving net (F30)
+    const wiresByDrive = new Map<number, { name: string; width: number; signed: boolean }[]>();
+    for (const w of nl.wires) {
+      const l = wiresByDrive.get(w.drive);
+      if (l) l.push(w);
+      else wiresByDrive.set(w.drive, [w]);
+    }
 
     for (const c of nl.cells) {
       const bits = this.cell(c);
       this.netBits.set(c.out, bits);
-      const w = wireByDrive.get(c.out);
-      if (w) {
+      for (const w of wiresByDrive.get(c.out) ?? []) {
         const src = this.netW(c.out);
         this.sigBits.set(w.name, this.extend(bits, w.width, src.signed));
       }

@@ -245,6 +245,78 @@ endmodule`,
 endmodule`,
     expect: ['ASC 4'],
   },
+  {
+    name: 'sized constants with ~, unary - and shifts size like Icarus (F35)',
+    src: `module t;
+  localparam MASK = ~8'h0F;
+  localparam K = -8'd1;
+  localparam W = 4'd15 << 1;
+  reg [7:0] x;
+  initial begin
+    x = 8'hF0;
+    #1 $display("EQ %0d K %0d W %0d", x == MASK, K, W);
+    $finish;
+  end
+endmodule`,
+    expect: ['EQ 1 K 255 W 14'],
+  },
+  {
+    name: 'an override with ~ on a sized constant sizes the same way (F35)',
+    src: `module c(o); parameter M = 0; output [31:0] o; assign o = M; endmodule
+module t;
+  wire [31:0] o;
+  c #(.M(~8'h0F)) u(.o(o));
+  initial begin
+    #1 $display("OV %0d", o);
+    $finish;
+  end
+endmodule`,
+    expect: ['OV 240'],
+  },
+  {
+    name: 'reduction nand, nor and xnor are one bit wide (F29)',
+    src: `module t;
+  reg [3:0] a, b;
+  wire [7:0] w = ~|a;
+  integer i;
+  reg g;
+  initial begin
+    a = 0; b = 15;
+    #1 i = ~^a;
+    if ((~&b) == 0) g = 1; else g = 0;
+    #1 $display("NOR %0d G %0d XNOR %0d", w, g, i);
+    $finish;
+  end
+endmodule`,
+    expect: ['NOR 1 G 1 XNOR 1'],
+  },
+  {
+    name: 'a reduction in a parameter value stays one bit (F29)',
+    src: `module t;
+  localparam [7:0] X = ~&4'd5;
+  wire [31:0] y = X;
+  initial begin
+    #1 $display("X %0d", y);
+    $finish;
+  end
+endmodule`,
+    expect: ['X 1'],
+  },
+  {
+    name: 'a generate loop of exactly 1024 iterations is legal (F36)',
+    src: `module t;
+  genvar k;
+  wire [1023:0] w;
+  generate for (k = 0; k < 1024; k = k + 1) begin : g
+    assign w[k] = 1;
+  end endgenerate
+  initial begin
+    #1 $display("TOP %0d", w[1023]);
+    $finish;
+  end
+endmodule`,
+    expect: ['TOP 1'],
+  },
 ];
 CASES.push(...MORE);
 

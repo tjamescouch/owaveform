@@ -299,6 +299,17 @@ structure, so what simulates is what gets placed. Mapped flops power up
 at their REGSET value, as ECP5's GSR leaves them after configuration --
 a deliberate 2-state deviation from RTL's pre-reset x, so the fuzz
 check is refinement: wherever the RTL trace is defined the mapped trace
-must match bit-for-bit; x bits constrain nothing. Without this, x from
-an uninitialized flop cycles through LUT truth-table lookups forever,
-which no configured FPGA exhibits.
+must be defined and equal bit-for-bit; RTL x bits constrain nothing.
+Without this, x from an uninitialized flop cycles through LUT
+truth-table lookups forever, which no configured FPGA exhibits.
+
+Stated precisely (review finding F31): of the 80-design corpus prefix,
+designs using division or modulo are refused by techmap and skipped
+(22 at last count), the rest must map and compare; the comparison
+fails on any mapped x where the original is defined, which the corpus
+can demand because its testbenches drive every input. An undriven data
+input remains a known gap: `y = a & b` with `a = 0` and `b` undriven
+is 0 in RTL and x after mapping, because a LUT reads its table by
+index and an x index yields x. The JSON mirror test compares each
+cell's expanded INIT and exact connections against the network, not
+just counts.

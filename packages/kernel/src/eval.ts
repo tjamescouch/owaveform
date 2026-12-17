@@ -297,6 +297,54 @@ export function evalConst(
 }
 
 /**
+ * A parameter value or instance override evaluates in a 32-bit context
+ * only when its top operator is +, - or *; any other expression runs at
+ * its own width and is then extended by its own sign, which is how
+ * Icarus sizes ~8'h0F (240), -8'd1 (255) and 4'd15 << 1 (14) while
+ * keeping the carry in A + B over narrow ranged parameters (F18, F35).
+ */
+export function evalConstParamValue(
+  e: RtExpr,
+  params: Map<string, number>,
+  signed?: Map<string, boolean>,
+  widths?: Map<string, number>,
+): number {
+  if (e.type === 'bin' && ['+', '-', '*'].includes(e.op)) {
+    const ctx = paramCtx(params, signed, widths);
+    return evalExpr(e, ctx, 32, selfSigned(e, ctx));
+  }
+  const ctx = paramCtx(params, signed, widths);
+  const w = selfWidth(e, ctx);
+  const s = selfSigned(e, ctx);
+  return ext(evalExpr(e, ctx, w, s), w, 32, s) >>> 0;
+}
+
+function paramCtx(
+  params: Map<string, number>,
+  signed?: Map<string, boolean>,
+  widths?: Map<string, number>,
+): EvalCtx {
+  return {
+    S: Object.create(null),
+    M: Object.create(null),
+    K: { time: 0, fn: {} },
+    design: {
+      name: '',
+      aliases: new Map(),
+      signals: new Map(),
+      memories: new Map(),
+      order: [],
+      assigns: [],
+      processes: [],
+      functions: new Map(),
+    },
+    L: Object.fromEntries(params),
+    LW: Object.fromEntries([...params.keys()].map((k) => [k, widths?.get(k) ?? 32])),
+    LS: signed ? Object.fromEntries(signed) : {},
+  };
+}
+
+/**
  * Interpreted expression evaluator — the reference implementation (D5).
  * W/S name the context the expression evaluates in (see the width calculus
  * above); omitted they default to the expression's own self-determined
@@ -359,10 +407,17 @@ export function evalExpr(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): numb
           return evalExpr(e.e, ctx) === 0 ? 1 : 0;
         case '&':
           return evalExpr(e.e, ctx) === maskOf(selfWidth(e.e, ctx)) ? 1 : 0;
+        case '~&':
+          return evalExpr(e.e, ctx) === maskOf(selfWidth(e.e, ctx)) ? 0 : 1;
         case '|':
           return evalExpr(e.e, ctx) !== 0 ? 1 : 0;
+        case '~|':
+          return evalExpr(e.e, ctx) !== 0 ? 0 : 1;
         case '^':
           return parity(evalExpr(e.e, ctx));
+        case '~^':
+        case '^~':
+          return parity(evalExpr(e.e, ctx)) ^ 1;
       }
       break;
     }
@@ -499,7 +554,7 @@ export function exprWidth(e: RtExpr, ctx: { design: Design; LW?: Record<string, 
     case 'memread':
       return ctx.design.memories.get(e.name)?.width ?? 32;
     case 'un':
-      return e.op === '!' || '&|^'.includes(e.op) ? 1 : exprWidth(e.e, ctx);
+      return ['!', '&', '|', '^', '~&', '~|', '~^', '^~'].includes(e.op) ? 1 : exprWidth(e.e, ctx);
     case 'bin':
       if (['||', '&&', '==', '!=', '===', '!==', '<', '>', '<=', '>='].includes(e.op)) return 1;
       if (['<<', '>>', '>>>', '<<<'].includes(e.op)) return exprWidth(e.l, ctx);
@@ -723,14 +778,30 @@ export function eval4(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): VX {
           if ((~a.v & ~a.x & w) >>> 0) return { v: 0, x: 0 }; // a definite 0 bit
           return a.x !== 0 ? { v: 0, x: 1 } : { v: 1, x: 0 };
         }
+        case '~&': {
+          const a = eval4(e.e, ctx);
+          const w = maskOf(selfWidth(e.e, ctx));
+          if ((~a.v & ~a.x & w) >>> 0) return { v: 1, x: 0 };
+          return a.x !== 0 ? { v: 0, x: 1 } : { v: 0, x: 0 };
+        }
         case '|': {
           const a = eval4(e.e, ctx);
           if (a.v !== 0) return { v: 1, x: 0 };
           return a.x !== 0 ? { v: 0, x: 1 } : { v: 0, x: 0 };
         }
+        case '~|': {
+          const a = eval4(e.e, ctx);
+          if (a.v !== 0) return { v: 0, x: 0 };
+          return a.x !== 0 ? { v: 0, x: 1 } : { v: 1, x: 0 };
+        }
         case '^': {
           const a = eval4(e.e, ctx);
           return a.x !== 0 ? { v: 0, x: 1 } : { v: parity(a.v), x: 0 };
+        }
+        case '~^':
+        case '^~': {
+          const a = eval4(e.e, ctx);
+          return a.x !== 0 ? { v: 0, x: 1 } : { v: parity(a.v) ^ 1, x: 0 };
         }
       }
       break;
