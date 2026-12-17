@@ -6,7 +6,10 @@ logic-analyzer ergonomics.
 
 The honest pitch: **the fastest path from RTL idea to waveform on a screen** — for
 education, interview prep, quick experiments, and embedding in docs and blog posts.
-Not a synthesis tool, not SystemVerilog-complete, not a Verilator replacement.
+Not SystemVerilog-complete, not a Verilator replacement — and, as of stage 4,
+quietly also a synthesis tool: the same differential discipline that built the
+simulator now lowers a verified subset to LUT networks for a real FPGA
+([ROADMAP.md](ROADMAP.md)).
 
 ![owaveform simulating an unmodified third-party single-cycle CPU — hierarchy tree, control signals, and $display console output](docs/cpu-milestone.png)
 
