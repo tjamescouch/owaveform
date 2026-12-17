@@ -131,10 +131,13 @@ settle…`) and moves on instead of hanging.
   overridable; positional overrides fill `parameter`s in declaration order.
   A parameter's declared range sets its width and makes it unsigned, and
   that width is seen by constant expressions. A value or override
-  evaluates in a 32-bit context when a `+`, `-` or `*` carries to its
-  top through `?:` branches, the bitwise operators, `/` or `%` (so sums
-  over narrow parameters keep their carry, also inside `A ? A+B : B`
-  and `(A+B) | A`; shifts and `~` cut the carry off, F38). Every other
+  evaluates in a 32-bit context when it has no declared range and a
+  `+`, `-` or `*` carries to its top through `?:` branches, the bitwise
+  operators, `/` or `%` (so sums over narrow parameters keep their
+  carry, also inside `A ? A+B : B` and `(A+B) | A`; shifts and `~` cut
+  the carry off, F38). A ranged parameter never takes the 32-bit
+  context: `[7:0] P = (A+B) / 8'd2` drops the carry before dividing,
+  as in Icarus (F42). Every other
   expression runs at the larger of its own width and the declared range
   width, then extends by its own sign — so on an unranged parameter
   `~8'h0F` is 240 and `-8'd1` is 255, while `[15:0] INV = ~A` with
@@ -189,8 +192,12 @@ settle…`) and moves on instead of hanging.
   (see the context-determined width entry above, updated 2026-12-16).
 - **Wide signals (>32 bits, up to 1024)**: word-array storage, bit/part/indexed
   selects and whole-signal constant assigns only — using a wide signal as a plain
-  operand is an elaboration/runtime error. Traces and the viewer carry the low 32
-  bits.
+  operand is an elaboration/runtime error. A whole-signal constant assign
+  evaluates at the target's full width (sized literals keep all their words;
+  `~`, unary `-`, `+ - * & | ^`, constant shifts, concatenation and
+  replication carry past 32 bits — `b = -1` fills every word, F47). A
+  non-constant right-hand side still evaluates at 32 bits and zero-extends.
+  Traces and the viewer carry the low 32 bits.
 - **Indexed part-selects** `[base +: w]` / `[base -: w]`: width constant, base may
   be dynamic (reads, blocking/non-blocking writes, functions).
 - **Tristate (Z-plane lite)**: whole-signal continuous assigns evaluate a (value,

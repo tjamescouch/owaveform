@@ -455,6 +455,9 @@ function instantiate(
           ...(e.signed ? { signed: true } : {}),
           ...(e.xmask ? { xmask: e.xmask } : {}),
           ...(e.zmask ? { zmask: e.zmask } : {}),
+          ...((e as { wideWords?: number[] }).wideWords
+            ? { wideWords: (e as { wideWords?: number[] }).wideWords }
+            : {}),
         };
       case 'id': {
         const r = resolve(e.name, locals);

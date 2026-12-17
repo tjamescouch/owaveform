@@ -363,6 +363,20 @@ endmodule`,
 endmodule`,
     expect: ['C 300 D 492 E 8 F 22'],
   },
+  {
+    name: 'a ranged parameter drops its carry before / and % (F42)',
+    src: `module t;
+  parameter [7:0] A = 200;
+  parameter [7:0] B = 100;
+  localparam [7:0] P = (A + B) / 8'd2;
+  localparam [3:0] Q = (4'd15 + 4'd1) / 4'd2;
+  initial begin
+    #1 $display("P %0d Q %0d", P, Q);
+    $finish;
+  end
+endmodule`,
+    expect: ['P 22 Q 0'],
+  },
 ];
 CASES.push(...MORE);
 

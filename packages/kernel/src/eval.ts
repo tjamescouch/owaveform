@@ -330,7 +330,11 @@ export function evalConstParamValue(
   declWidth?: number,
 ): number {
   const ctx = paramCtx(params, signed, widths);
-  if (carriesArith(e)) {
+  // The 32-bit carry context applies only to a parameter without a range
+  // (F42): Icarus evaluates a ranged parameter at the larger of the
+  // declared width and the expression's own width, so a / or % after a
+  // sum must not see carry bits the declared width has dropped.
+  if (declWidth === undefined && carriesArith(e)) {
     return evalExpr(e, ctx, 32, selfSigned(e, ctx));
   }
   const w = Math.min(Math.max(declWidth ?? 0, selfWidth(e, ctx)), 32);
@@ -1048,4 +1052,136 @@ export function evalZ(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): { v: nu
     default:
       return { v: evalExpr(e, ctx, W, S), z: 0 };
   }
+}
+
+/**
+ * Full-width constant evaluation for a target wider than 32 bits (F47).
+ * Returns the value as 32-bit words (two's complement at `width`), or null
+ * when the expression is not a constant this evaluator understands; the
+ * caller then falls back to the 32-bit path. Covers the constant surface
+ * SEMANTICS.md supports for wide signals: sized literals (full precision
+ * via the parser's wideWords), ~, unary -, + - * & | ^, shifts by
+ * constants, concatenation and replication of sized literals.
+ */
+export function evalWideConst(e: RtExpr, width: number): Uint32Array | null {
+  const big = wideBig(e, BigInt(width));
+  if (big === null) return null;
+  const mask = (1n << BigInt(width)) - 1n;
+  const v = ((big % (mask + 1n)) + mask + 1n) & mask;
+  const words = new Uint32Array(Math.ceil(width / 32));
+  for (let i = 0; i < words.length; i++) words[i] = Number((v >> BigInt(32 * i)) & 0xffffffffn);
+  return words;
+}
+
+function wideBig(e: RtExpr, width: bigint): bigint | null {
+  const node = e as {
+    type: string;
+    value?: number;
+    width?: number;
+    signed?: boolean;
+    wideWords?: number[];
+    op?: string;
+    e?: RtExpr;
+    l?: RtExpr;
+    r?: RtExpr;
+    parts?: RtExpr[];
+    count?: RtExpr;
+    xmask?: number;
+    zmask?: number;
+  };
+  switch (node.type) {
+    case 'num': {
+      if (node.xmask || node.zmask) return null;
+      if (node.wideWords) {
+        let v = 0n;
+        for (let i = node.wideWords.length - 1; i >= 0; i--)
+          v = (v << 32n) | BigInt(node.wideWords[i] >>> 0);
+        return v;
+      }
+      const raw = BigInt(node.value! >>> 0);
+      // a signed 32-bit literal extends by its sign into the wide target
+      return node.signed && node.value! >>> 31 ? raw - (1n << 32n) : raw;
+    }
+    case 'un': {
+      const v = wideBig(node.e!, width);
+      if (v === null) return null;
+      if (node.op === '~') return ~v;
+      if (node.op === '-') return -v;
+      if (node.op === '+') return v;
+      return null;
+    }
+    case 'bin': {
+      const l = wideBig(node.l!, width);
+      const r = wideBig(node.r!, width);
+      if (l === null || r === null) return null;
+      switch (node.op) {
+        case '+':
+          return l + r;
+        case '-':
+          return l - r;
+        case '*':
+          return l * r;
+        case '&':
+          return l & r;
+        case '|':
+          return l | r;
+        case '^':
+          return l ^ r;
+        case '<<':
+          return r >= 0n && r < 2048n ? l << r : null;
+        case '>>':
+          return r >= 0n && r < 2048n ? l >> r : null;
+        default:
+          return null;
+      }
+    }
+    case 'concat': {
+      let v = 0n;
+      for (const p of node.parts!) {
+        const w = litWidth(p);
+        if (w === null) return null;
+        const pv = wideBig(p, BigInt(w));
+        if (pv === null) return null;
+        const m = (1n << BigInt(w)) - 1n;
+        v = (v << BigInt(w)) | (((pv % (m + 1n)) + m + 1n) & m);
+      }
+      return v;
+    }
+    case 'repl': {
+      const c = node.count as { type: string; value?: number };
+      if (c.type !== 'num' || !node.parts) return null;
+      let w = 0;
+      let unit = 0n;
+      for (const p of node.parts) {
+        const pw = litWidth(p);
+        if (pw === null) return null;
+        const pv = wideBig(p, BigInt(pw));
+        if (pv === null) return null;
+        const m = (1n << BigInt(pw)) - 1n;
+        unit = (unit << BigInt(pw)) | (((pv % (m + 1n)) + m + 1n) & m);
+        w += pw;
+      }
+      let v = 0n;
+      for (let i = 0; i < c.value!; i++) v = (v << BigInt(w)) | unit;
+      return v;
+    }
+    default:
+      return null;
+  }
+}
+
+/** the declared width of a sized literal (or a replication of ones) */
+function litWidth(e: RtExpr): number | null {
+  const node = e as { type: string; width?: number; count?: { value?: number }; parts?: RtExpr[] };
+  if (node.type === 'num') return node.width ?? null;
+  if (node.type === 'repl' && node.parts && node.count?.value != null) {
+    let w = 0;
+    for (const p of node.parts) {
+      const pw = litWidth(p);
+      if (pw === null) return null;
+      w += pw;
+    }
+    return w * node.count.value;
+  }
+  return null;
 }

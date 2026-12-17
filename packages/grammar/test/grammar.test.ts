@@ -334,7 +334,7 @@ describe('grammar CPU milestone: signed, selects, loops, case equality', () => {
   });
 });
 
-describe('grammar performance (F42)', () => {
+describe('grammar performance (F48)', () => {
   it('parses a 64-deep nested parenthesized ternary in linear time', () => {
     // the shape sel2rtl's priority encoder emits; the unfactored Ternary
     // rule reparsed the left side per level, exponential in depth

@@ -34,6 +34,7 @@ import {
   parity,
   readWideBits,
   writeWideBits,
+  evalWideConst,
   type EvalCtx,
   type VX,
 } from './eval.js';
@@ -300,6 +301,46 @@ export class Kernel {
     sig.value = words[0] >>> 0; // low word mirrors for traces/plain reads
     this.recordChange(sig.name, words[0] >>> 0, 0);
     this.wake(sig, oldLsb, 0, words[0] & 1, 0);
+  }
+
+  /** whole write of a wide signal from full-width words (F47) */
+  private writeWideWords(sig: Signal, src: Uint32Array): void {
+    const words = sig.wide!;
+    const oldLsb = words[0] & 1;
+    let changed = false;
+    for (let i = 0; i < words.length; i++) {
+      const v = (src[i] ?? 0) >>> 0;
+      if (words[i] !== v) {
+        words[i] = v;
+        changed = true;
+      }
+    }
+    const top = sig.width % 32;
+    if (top) {
+      const last = words.length - 1;
+      const m = maskOf(top);
+      if ((words[last] & ~m) >>> 0) {
+        words[last] = (words[last] & m) >>> 0;
+      }
+    }
+    if (!changed) return;
+    sig.value = words[0] >>> 0;
+    this.recordChange(sig.name, words[0] >>> 0, 0);
+    this.wake(sig, oldLsb, 0, words[0] & 1, 0);
+  }
+
+  /** a whole assign to a wide target: full precision for constants (F47) */
+  wideWholeWrite(lv: RtLValue, expr: RtExpr, value: number): boolean {
+    if (lv.sel || lv.mem) return false;
+    const sig = this.S[lv.name];
+    if (!sig || !sig.wide) return false;
+    const words = evalWideConst(expr, sig.width);
+    if (words) {
+      this.writeWideWords(sig, words);
+      return true;
+    }
+    this.writeSignal(sig, value);
+    return true;
   }
 
   /**
@@ -599,12 +640,20 @@ export class Kernel {
         break;
       case 'nba': {
         const r = this.eval4(s.expr, ...this.assignCtx(s.lv as RtLValue, s.expr));
-        this.scheduleNBA(s.lv as RtLValue, r.v, r.x);
+        const lv = s.lv as RtLValue;
+        const sig = !lv.sel && !lv.mem ? this.S[lv.name] : undefined;
+        if (sig && sig.wide) {
+          this.nba.push(() => this.wideWholeWrite(lv, s.expr, r.v));
+        } else {
+          this.scheduleNBA(lv, r.v, r.x);
+        }
         break;
       }
       case 'ba': {
         const r = this.eval4(s.expr, ...this.assignCtx(s.lv as RtLValue, s.expr));
-        this.writeLValue(s.lv as RtLValue, r.v, r.x);
+        if (!this.wideWholeWrite(s.lv as RtLValue, s.expr, r.v)) {
+          this.writeLValue(s.lv as RtLValue, r.v, r.x);
+        }
         break;
       }
       default:
@@ -722,7 +771,9 @@ class ContAssignProc implements Wakeable {
 
   run(): void {
     const r = this.kernel.eval4(this.expr, this.cw, this.cs);
-    this.kernel.writeLValue(this.lv, r.v, r.x);
+    if (!this.kernel.wideWholeWrite(this.lv, this.expr, r.v)) {
+      this.kernel.writeLValue(this.lv, r.v, r.x);
+    }
   }
 }
 

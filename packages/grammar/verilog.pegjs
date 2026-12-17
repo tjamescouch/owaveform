@@ -37,6 +37,27 @@
       }
     }
     const node = { type: "num", width, value };
+    if (width > 32 && radix !== 10) {
+      // keep the full constant for targets wider than 32 bits (F47);
+      // value above stays the truncated low word for the 32-bit paths
+      let big = 0n;
+      const bits = BigInt({ 2: 1, 8: 3, 16: 4 }[radix]);
+      for (const ch of clean) {
+        const isXZ = /[xXzZ?]/.test(ch);
+        big = (big << bits) | BigInt(isXZ ? 0 : parseInt(ch, radix));
+      }
+      big &= (1n << BigInt(width)) - 1n;
+      const words = [];
+      for (let i = 0; i < Math.ceil(width / 32); i++)
+        words.push(Number((big >> BigInt(32 * i)) & 0xffffffffn));
+      node.wideWords = words;
+    } else if (width > 32) {
+      const big = BigInt(clean.replace(/[xXzZ?]/g, "0")) & ((1n << BigInt(width)) - 1n);
+      const words = [];
+      for (let i = 0; i < Math.ceil(width / 32); i++)
+        words.push(Number((big >> BigInt(32 * i)) & 0xffffffffn));
+      node.wideWords = words;
+    }
     if (signed) node.signed = true;
     if (xmask) node.xmask = xmask >>> 0;
     if (zmask) node.zmask = zmask >>> 0;
@@ -258,7 +279,7 @@ Expr = Ternary
 // The condition is parsed once and the "? t : f" tail is optional. The
 // obvious two-alternative form (cond-with-tail / LogOr) reparses the whole
 // left side when the "?" is absent, which is exponential on nested
-// parenthesized ternaries -- a 64-way priority encoder took an hour (F42).
+// parenthesized ternaries -- a 64-way priority encoder took an hour (F48).
 Ternary
   = c:LogOr tail:(_ "?" _ t:Expr _ ":" _ f:Expr { return { t, f }; })? {
       return tail ? { type: "cond", c, t: tail.t, f: tail.f } : c;
