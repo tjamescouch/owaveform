@@ -139,8 +139,7 @@ class Builder {
         return this.ext(out, W, sx);
       }
       case 'un': {
-        if ('&|^'.includes(e.op)) throw new SynthError(`reduction '${e.op}' (stage 3)`);
-        if (e.op === '!') {
+        if ('&|^'.includes(e.op) || e.op === '!') {
           const out = this.net(1, false);
           this.cells.push({ kind: 'un', op: e.op, a: this.expr(e.e), out });
           return this.ext(out, W, sx);
