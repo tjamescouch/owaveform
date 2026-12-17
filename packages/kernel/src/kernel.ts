@@ -21,6 +21,8 @@ import {
   type Wakeable,
 } from './types.js';
 import {
+  assignCtx,
+  caseCtx,
   eval4,
   evalConst,
   evalExpr,
@@ -202,13 +204,18 @@ export class Kernel {
   }
 
   /** four-state dual-plane evaluation — the datapath evaluator, always interpreted (D13) */
-  eval4(e: RtExpr): VX {
-    return eval4(e, this.ctx);
+  eval4(e: RtExpr, W?: number, S?: boolean): VX {
+    return eval4(e, this.ctx, W, S);
   }
 
   /** dual (value, zmask) evaluation — tristate drivers are always interpreted */
-  evalWithZ(e: RtExpr): { v: number; z: number } {
-    return evalZ(e, this.ctx);
+  evalWithZ(e: RtExpr, W?: number, S?: boolean): { v: number; z: number } {
+    return evalZ(e, this.ctx, W, S);
+  }
+
+  /** context of an assignment to `lv` (see the width calculus in eval.ts) */
+  assignCtx(lv: RtLValue, expr: RtExpr): [number, boolean] {
+    return assignCtx(lv, expr, this.ctx);
   }
 
   enqueue(w: Wakeable): void {
@@ -550,7 +557,8 @@ export class Kernel {
         else if (s.else) yield* this.exec(s.else);
         break;
       case 'case': {
-        const subj = this.eval4(s.subject);
+        const [cw, cs] = caseCtx(s, this.ctx);
+        const subj = this.eval4(s.subject, cw, cs);
         let dflt: RtStmt | null = null;
         let matched = false;
         for (const item of s.items) {
@@ -558,7 +566,7 @@ export class Kernel {
             dflt = item.body;
             continue;
           }
-          if (item.exprs.some((e) => this.caseMatch(s.kind, subj, e))) {
+          if (item.exprs.some((e) => this.caseMatch(s.kind, subj, e, cw, cs))) {
             matched = true;
             yield* this.exec(item.body);
             break;
@@ -568,12 +576,15 @@ export class Kernel {
         break;
       }
       case 'for': {
-        const init = this.eval4(s.init.expr);
+        const init = this.eval4(s.init.expr, ...this.assignCtx(s.init.lv as RtLValue, s.init.expr));
         this.writeLValue(s.init.lv as RtLValue, init.v, init.x);
         let guard = 0;
         while (this.eval4(s.cond).v !== 0) {
           yield* this.exec(s.body);
-          const step = this.eval4(s.step.expr);
+          const step = this.eval4(
+            s.step.expr,
+            ...this.assignCtx(s.step.lv as RtLValue, s.step.expr),
+          );
           this.writeLValue(s.step.lv as RtLValue, step.v, step.x);
           if (++guard > 1_000_000) throw new Error('for loop exceeded 1M iterations');
         }
@@ -587,12 +598,12 @@ export class Kernel {
         this.handleSyscall(s.name, s.args as (RtExpr | Str)[]);
         break;
       case 'nba': {
-        const r = this.eval4(s.expr);
+        const r = this.eval4(s.expr, ...this.assignCtx(s.lv as RtLValue, s.expr));
         this.scheduleNBA(s.lv as RtLValue, r.v, r.x);
         break;
       }
       case 'ba': {
-        const r = this.eval4(s.expr);
+        const r = this.eval4(s.expr, ...this.assignCtx(s.lv as RtLValue, s.expr));
         this.writeLValue(s.lv as RtLValue, r.v, r.x);
         break;
       }
@@ -601,8 +612,14 @@ export class Kernel {
     }
   }
 
-  private caseMatch(kind: 'case' | 'casez' | 'casex', subj: VX, item: RtExpr): boolean {
-    const it = this.eval4(item);
+  private caseMatch(
+    kind: 'case' | 'casez' | 'casex',
+    subj: VX,
+    item: RtExpr,
+    cw?: number,
+    cs?: boolean,
+  ): boolean {
+    const it = this.eval4(item, cw, cs);
     // plain case is case equality (x must match x); casez/casex widen the
     // item's literal z (and x) bits into don't-cares
     let dc = 0;
@@ -692,15 +709,19 @@ class NativeProcess implements Wakeable {
 /** Continuous assign: re-evaluate and drive on any read-set change. */
 class ContAssignProc implements Wakeable {
   queued = false;
+  private readonly cw: number;
+  private readonly cs: boolean;
 
   constructor(
     private kernel: Kernel,
     private lv: RtLValue,
     private expr: RtExpr,
-  ) {}
+  ) {
+    [this.cw, this.cs] = kernel.assignCtx(lv, expr);
+  }
 
   run(): void {
-    const r = this.kernel.eval4(this.expr);
+    const r = this.kernel.eval4(this.expr, this.cw, this.cs);
     this.kernel.writeLValue(this.lv, r.v, r.x);
   }
 }
@@ -728,6 +749,10 @@ function hasZLiteral(e: RtExpr): boolean {
 class TristateNet {
   slots: { v: number; x: number; z: number }[];
 
+  get sigName(): string {
+    return this.sig.name;
+  }
+
   constructor(
     private kernel: Kernel,
     private sig: Signal,
@@ -754,19 +779,23 @@ class TristateNet {
 
 class TristateDriverProc implements Wakeable {
   queued = false;
+  private readonly cw: number;
+  private readonly cs: boolean;
 
   constructor(
     private kernel: Kernel,
     private net: TristateNet,
     private index: number,
     private expr: RtExpr,
-  ) {}
+  ) {
+    [this.cw, this.cs] = kernel.assignCtx({ name: net.sigName, sel: null }, expr);
+  }
 
   run(): void {
     // value and x planes come from the datapath evaluator; the z-lite plane
     // (z-transparent shapes only) splits eval4's unknowns into true z vs x
-    const r = this.kernel.eval4(this.expr);
-    const z = this.kernel.evalWithZ(this.expr).z;
+    const r = this.kernel.eval4(this.expr, this.cw, this.cs);
+    const z = this.kernel.evalWithZ(this.expr, this.cw, this.cs).z;
     const x = (r.x & ~z) >>> 0;
     const slot = this.net.slots[this.index];
     if (slot.v === r.v && slot.x === x && slot.z === z) return;

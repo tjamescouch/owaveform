@@ -90,6 +90,130 @@ export function exprSigned(
   }
 }
 
+/*
+ * Context-determined width calculus (IEEE 1364-2005 §5.4/5.5). Every operand
+ * group — an assignment RHS together with its LHS width, both sides of a
+ * comparison, a case subject with its items — evaluates at the group's width
+ * W (the max of the self-determined widths involved, capped at 32) and the
+ * group's signedness S (true only when every operand is signed). Leaves
+ * extend from their declared width to W: sign-extended when S, zero-extended
+ * otherwise. Self-determined boundaries (shift counts, concat parts, reduction
+ * and logical operands, indices, conditions) start fresh groups.
+ */
+
+type WidthCtx = { design: Design; LW?: Record<string, number> };
+
+/** per-node caches live as non-enumerable properties: invisible to spread
+ * clones and JSON, and much faster than WeakMaps on the hot path */
+interface Cached {
+  _sw?: number;
+  _ss?: boolean;
+  _cc?: [number, boolean];
+}
+
+function stash<K extends keyof Cached>(o: object, key: K, value: Cached[K]): void {
+  // plain assignment: caches are pure functions of the node, so a spread
+  // clone copying them stays correct, and shape transitions stay cheap
+  (o as Cached)[key] = value;
+}
+
+/** cached self-determined width (constant per node: trees are per-design) */
+export function selfWidth(e: RtExpr, ctx: WidthCtx): number {
+  let w = (e as Cached)._sw;
+  if (w === undefined) stash(e, '_sw', (w = exprWidth(e, ctx)));
+  return w;
+}
+
+/** cached self-determined signedness */
+export function selfSigned(e: RtExpr, ctx: WidthCtx): boolean {
+  let s = (e as Cached)._ss;
+  if (s === undefined) stash(e, '_ss', (s = exprSigned(e, ctx)));
+  return s;
+}
+
+/** comparison operands form their own context: common width, common signedness */
+function cmpCtx(e: { l: RtExpr; r: RtExpr }, ctx: WidthCtx): [number, boolean] {
+  let c = (e as Cached)._cc;
+  if (!c) {
+    c = [
+      Math.max(selfWidth(e.l, ctx), selfWidth(e.r, ctx)),
+      selfSigned(e.l, ctx) && selfSigned(e.r, ctx),
+    ];
+    stash(e, '_cc', c);
+  }
+  return c;
+}
+
+/** case subject and items form one context (LRM 9.5) */
+export function caseCtx(
+  s: { subject: RtExpr; items: { exprs: RtExpr[] | null }[] },
+  ctx: WidthCtx,
+): [number, boolean] {
+  let c = (s as Cached)._cc;
+  if (!c) {
+    let w = selfWidth(s.subject, ctx);
+    let sg = selfSigned(s.subject, ctx);
+    for (const item of s.items) {
+      for (const it of item.exprs ?? []) {
+        w = Math.max(w, selfWidth(it, ctx));
+        sg = sg && selfSigned(it, ctx);
+      }
+    }
+    stash(s, '_cc', (c = [w, sg]));
+  }
+  return c;
+}
+
+/** width of an assignment target (the select width when the LHS is a select) */
+export function lvalueWidth(
+  lv: { name: string; sel: unknown; mem?: boolean },
+  ctx: WidthCtx,
+): number {
+  if (lv.mem) return ctx.design.memories.get(lv.name)?.width ?? 32;
+  const full =
+    ctx.LW && lv.name in ctx.LW ? ctx.LW[lv.name] : (ctx.design.signals.get(lv.name)?.width ?? 32);
+  const sel = lv.sel as { type: string; msb?: RtExpr; lsb?: RtExpr; width?: RtExpr } | null;
+  if (!sel) return full;
+  try {
+    if (sel.type === 'bit') return 1;
+    const c = new Map<string, number>();
+    if (sel.type === 'part') return evalConst(sel.msb!, c) - evalConst(sel.lsb!, c) + 1;
+    return evalConst(sel.width!, c);
+  } catch {
+    return full; // variable part bounds: over-approximate with the full width
+  }
+}
+
+/** context of an assignment: max(RHS self width, target width); sign from the RHS */
+export function assignCtx(
+  lv: { name: string; sel: unknown; mem?: boolean },
+  expr: RtExpr,
+  ctx: WidthCtx,
+): [number, boolean] {
+  let c = (expr as { _ac?: [number, boolean] })._ac;
+  if (c === undefined) {
+    c = [Math.max(selfWidth(expr, ctx), lvalueWidth(lv, ctx)), selfSigned(expr, ctx)];
+    (expr as { _ac?: [number, boolean] })._ac = c;
+  }
+  return c;
+}
+
+/** extend a leaf's masked value from its declared width into its context */
+function ext(v: number, fromW: number, W: number, S: boolean): number {
+  if (!S || fromW >= W || fromW >= 32) return v;
+  return (signExtend(v, fromW) & maskOf(W)) >>> 0;
+}
+
+/** four-state leaf extension: an x sign bit extends as x, a 1 sign bit as 1 */
+function ext4(r: VX, fromW: number, W: number, S: boolean): VX {
+  if (!S || fromW >= W || fromW >= 32) return r;
+  const add = (maskOf(W) & ~maskOf(fromW)) >>> 0;
+  const sb = (1 << (fromW - 1)) >>> 0;
+  if (r.x & sb) return { v: r.v, x: (r.x | add) >>> 0 };
+  if (r.v & sb) return { v: (r.v | add) >>> 0, x: r.x };
+  return r;
+}
+
 /** limited z/x-mask of an expression: only z-transparent shapes carry masks */
 export function zmaskOf(e: RtExpr, ctx: EvalCtx): number {
   switch (e.type) {
@@ -160,20 +284,31 @@ export function evalConst(e: RtExpr, params: Map<string, number>): number {
   return evalExpr(e, ctx);
 }
 
-/** Interpreted expression evaluator — the reference implementation (D5). */
-export function evalExpr(e: RtExpr, ctx: EvalCtx): number {
+/**
+ * Interpreted expression evaluator — the reference implementation (D5).
+ * W/S name the context the expression evaluates in (see the width calculus
+ * above); omitted they default to the expression's own self-determined
+ * context. The result is the W-bit pattern of the value, as unsigned bits.
+ */
+export function evalExpr(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): number {
+  if (W === undefined) {
+    W = selfWidth(e, ctx);
+    S = selfSigned(e, ctx);
+  }
+  const sx = S === true;
+  const m = maskOf(W);
   switch (e.type) {
     case 'num':
-      return (e.value & maskOf(e.width)) >>> 0;
+      return ext((e.value & maskOf(e.width)) >>> 0, e.width, W, sx);
     case 'id': {
-      if (ctx.L && e.name in ctx.L) return ctx.L[e.name];
+      if (ctx.L && e.name in ctx.L) return ext(ctx.L[e.name], ctx.LW?.[e.name] ?? 32, W, sx);
       const s = ctx.S[e.name];
       if (s) {
         if (s.wide)
           throw new Error(
             `signal ${e.name} is wider than 32 bits — only bit/part selects are supported (SEMANTICS.md)`,
           );
-        return s.value;
+        return ext(s.value, s.width, W, sx);
       }
       throw new Error('unknown identifier: ' + e.name);
     }
@@ -197,64 +332,47 @@ export function evalExpr(e: RtExpr, ctx: EvalCtx): number {
       return wide ? readWideBits(wide, base, w) : base >= 32 ? 0 : (v >>> base) & maskOf(w);
     }
     case 'memread': {
-      const m = ctx.M[e.name];
-      const i = evalExpr(e.idx, ctx) - m.base;
-      const raw = (m.data[i] ?? 0) >>> 0;
-      // a signed memory element is a signed operand: extend from its
-      // declared width (idempotent if the stored word is already extended)
-      return m.signed && m.width < 32 ? signExtend(raw, m.width) >>> 0 : raw;
+      const mm = ctx.M[e.name];
+      const i = evalExpr(e.idx, ctx) - mm.base;
+      const raw = ((mm.data[i] ?? 0) & maskOf(mm.width)) >>> 0;
+      return ext(raw, mm.width, W, sx);
     }
     case 'un': {
-      const v = evalExpr(e.e, ctx);
       switch (e.op) {
         case '~':
-          return ~v >>> 0;
-        case '!':
-          return v === 0 ? 1 : 0;
+          return (~evalExpr(e.e, ctx, W, S) & m) >>> 0;
         case '-':
-          return -v >>> 0;
-        case '&': {
-          const w = exprWidth(e.e, ctx);
-          return v === maskOf(w) ? 1 : 0;
-        }
+          return (-evalExpr(e.e, ctx, W, S) & m) >>> 0;
+        case '!':
+          return evalExpr(e.e, ctx) === 0 ? 1 : 0;
+        case '&':
+          return evalExpr(e.e, ctx) === maskOf(selfWidth(e.e, ctx)) ? 1 : 0;
         case '|':
-          return v !== 0 ? 1 : 0;
+          return evalExpr(e.e, ctx) !== 0 ? 1 : 0;
         case '^':
-          return parity(v);
+          return parity(evalExpr(e.e, ctx));
       }
       break;
     }
     case 'bin': {
-      const l = evalExpr(e.l, ctx) >>> 0,
-        r = evalExpr(e.r, ctx) >>> 0;
       switch (e.op) {
         case '||':
-          return l !== 0 || r !== 0 ? 1 : 0;
+          return evalExpr(e.l, ctx) !== 0 || evalExpr(e.r, ctx) !== 0 ? 1 : 0;
         case '&&':
-          return l !== 0 && r !== 0 ? 1 : 0;
-        case '|':
-          return (l | r) >>> 0;
-        case '^':
-          return (l ^ r) >>> 0;
-        case '^~':
-        case '~^':
-          return ~(l ^ r) >>> 0;
-        case '&':
-          return (l & r) >>> 0;
+          return evalExpr(e.l, ctx) !== 0 && evalExpr(e.r, ctx) !== 0 ? 1 : 0;
         case '==':
-          return l === r ? 1 : 0;
         case '!=':
-          return l !== r ? 1 : 0;
         case '<':
         case '>':
         case '<=':
         case '>=': {
-          let a = l,
-            b = r;
-          if (exprSigned(e.l, ctx) && exprSigned(e.r, ctx)) {
-            a = signExtend(l, exprWidth(e.l, ctx));
-            b = signExtend(r, exprWidth(e.r, ctx));
-          }
+          const [cw, cs] = cmpCtx(e, ctx);
+          const l = evalExpr(e.l, ctx, cw, cs),
+            r = evalExpr(e.r, ctx, cw, cs);
+          if (e.op === '==') return l === r ? 1 : 0;
+          if (e.op === '!=') return l !== r ? 1 : 0;
+          const a = cs ? signExtend(l, cw) : l,
+            b = cs ? signExtend(r, cw) : r;
           if (e.op === '<') return a < b ? 1 : 0;
           if (e.op === '>') return a > b ? 1 : 0;
           if (e.op === '<=') return a <= b ? 1 : 0;
@@ -262,40 +380,72 @@ export function evalExpr(e: RtExpr, ctx: EvalCtx): number {
         }
         case '===':
         case '!==': {
+          const l = evalExpr(e.l, ctx),
+            r = evalExpr(e.r, ctx);
           const zl = zmaskOf(e.l, ctx),
             zr = zmaskOf(e.r, ctx);
           const same = zl === zr && (l & ~zl) >>> 0 === (r & ~zr) >>> 0;
           return (e.op === '===') === same ? 1 : 0;
         }
         case '<<':
-        case '<<<':
-          return r >= 32 ? 0 : (l << r) >>> 0;
-        case '>>':
-          return r >= 32 ? 0 : l >>> r;
-        case '>>>': {
-          if (!exprSigned(e.l, ctx)) return r >= 32 ? 0 : l >>> r;
-          const sx = signExtend(l, exprWidth(e.l, ctx));
-          return (sx >> Math.min(31, r)) >>> 0;
+        case '<<<': {
+          const l = evalExpr(e.l, ctx, W, S),
+            r = evalExpr(e.r, ctx);
+          return r >= 32 ? 0 : ((l << r) & m) >>> 0;
         }
-        case '+':
-          return (l + r) >>> 0;
-        case '-':
-          return (l - r) >>> 0;
-        case '*':
-          return Math.imul(l, r) >>> 0;
-        case '/':
-          return r === 0 ? 0 : Math.floor(l / r) >>> 0;
-        case '%':
-          return r === 0 ? 0 : (l % r) >>> 0;
+        case '>>': {
+          const l = evalExpr(e.l, ctx, W, S),
+            r = evalExpr(e.r, ctx);
+          return r >= 32 ? 0 : l >>> r;
+        }
+        case '>>>': {
+          const l = evalExpr(e.l, ctx, W, S),
+            r = evalExpr(e.r, ctx);
+          if (!sx) return r >= 32 ? 0 : l >>> r;
+          return ((signExtend(l, W) >> Math.min(31, r)) & m) >>> 0;
+        }
+        default: {
+          const l = evalExpr(e.l, ctx, W, S),
+            r = evalExpr(e.r, ctx, W, S);
+          switch (e.op) {
+            case '|':
+              return (l | r) >>> 0;
+            case '^':
+              return (l ^ r) >>> 0;
+            case '^~':
+            case '~^':
+              return (~(l ^ r) & m) >>> 0;
+            case '&':
+              return (l & r) >>> 0;
+            case '+':
+              return ((l + r) & m) >>> 0;
+            case '-':
+              return ((l - r) & m) >>> 0;
+            case '*':
+              return (Math.imul(l, r) & m) >>> 0;
+            case '/': {
+              if (r === 0) return 0;
+              const a = sx ? signExtend(l, W) : l,
+                b = sx ? signExtend(r, W) : r;
+              return (Math.trunc(a / b) & m) >>> 0;
+            }
+            case '%': {
+              if (r === 0) return 0;
+              const a = sx ? signExtend(l, W) : l,
+                b = sx ? signExtend(r, W) : r;
+              return ((a % b) & m) >>> 0;
+            }
+          }
+        }
       }
       break;
     }
     case 'cond':
-      return evalExpr(e.c, ctx) !== 0 ? evalExpr(e.t, ctx) : evalExpr(e.f, ctx);
+      return evalExpr(e.c, ctx) !== 0 ? evalExpr(e.t, ctx, W, S) : evalExpr(e.f, ctx, W, S);
     case 'concat': {
       let v = 0;
       for (const p of e.parts) {
-        const w = exprWidth(p, ctx);
+        const w = selfWidth(p, ctx);
         v = (((v << w) >>> 0) | (evalExpr(p, ctx) & maskOf(w))) >>> 0;
       }
       return v;
@@ -303,7 +453,13 @@ export function evalExpr(e: RtExpr, ctx: EvalCtx): number {
     case 'call': {
       const f = ctx.K.fn[e.name];
       if (!f) throw new Error('unknown function: ' + e.name);
-      return f(...e.args.map((a) => evalExpr(a, ctx)));
+      const fd = ctx.design.functions.get(e.name);
+      return f(
+        ...e.args.map((a, i) => {
+          const fw = fd?.inputs[i]?.width ?? 32;
+          return evalExpr(a, ctx, Math.max(fw, selfWidth(a, ctx)), selfSigned(a, ctx));
+        }),
+      );
     }
     case 'sys':
       if (e.name === 'time') return ctx.K.time >>> 0;
@@ -354,8 +510,10 @@ export function caseMatches(
   subject: number,
   item: RtExpr,
   ctx: EvalCtx,
+  cw?: number,
+  cs?: boolean,
 ): boolean {
-  const v = evalExpr(item, ctx);
+  const v = evalExpr(item, ctx, cw, cs);
   if (kind === 'case' || item.type !== 'num') return subject === v;
   const n = item as Num;
   let dc = (n.zmask ?? 0) >>> 0;
@@ -393,14 +551,15 @@ function execFnStmt(s: RtStmt, ctx: EvalCtx): void {
       else if (s.else) execFnStmt(s.else, ctx);
       break;
     case 'case': {
-      const subj = evalExpr(s.subject, ctx);
+      const [cw, cs] = caseCtx(s, ctx);
+      const subj = evalExpr(s.subject, ctx, cw, cs);
       let dflt: RtStmt | null = null;
       for (const item of s.items) {
         if (item.exprs === null) {
           dflt = item.body;
           continue;
         }
-        if (item.exprs.some((e) => caseMatches(s.kind, subj, e, ctx))) {
+        if (item.exprs.some((e) => caseMatches(s.kind, subj, e, ctx, cw, cs))) {
           execFnStmt(item.body, ctx);
           return;
         }
@@ -438,7 +597,8 @@ function execFnAssign(lv: { name: string; sel: unknown }, expr: RtExpr, ctx: Eva
   const name = lv.name;
   if (!(name in L)) throw new Error(`function assigns to non-local: ${name}`);
   const w = LW[name];
-  const v = evalExpr(expr, ctx) >>> 0;
+  const [aw, as_] = assignCtx(lv as { name: string; sel: unknown }, expr, ctx);
+  const v = evalExpr(expr, ctx, aw, as_) >>> 0;
   const sel = lv.sel as {
     type: string;
     idx?: RtExpr;
@@ -481,19 +641,26 @@ const ALLX: VX = { v: 0, x: 0xffffffff };
  * plane). Where no x is present this must agree exactly with evalExpr — the
  * tests enforce it.
  */
-export function eval4(e: RtExpr, ctx: EvalCtx): VX {
+export function eval4(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): VX {
+  if (W === undefined) {
+    W = selfWidth(e, ctx);
+    S = selfSigned(e, ctx);
+  }
+  const sx = S === true;
+  const m = maskOf(W);
   switch (e.type) {
     case 'num': {
-      const m = maskOf(e.width);
-      const x = (((e.xmask ?? 0) | (e.zmask ?? 0)) & m) >>> 0;
-      return { v: (e.value & m & ~x) >>> 0, x };
+      const mw = maskOf(e.width);
+      const x = (((e.xmask ?? 0) | (e.zmask ?? 0)) & mw) >>> 0;
+      return ext4({ v: (e.value & mw & ~x) >>> 0, x }, e.width, W, sx);
     }
     case 'id': {
-      if (ctx.L && e.name in ctx.L) return { v: ctx.L[e.name], x: 0 };
+      if (ctx.L && e.name in ctx.L)
+        return ext4({ v: ctx.L[e.name], x: 0 }, ctx.LW?.[e.name] ?? 32, W, sx);
       const s = ctx.S[e.name];
       if (!s) throw new Error('unknown identifier: ' + e.name);
       if (s.wide) return { v: evalExpr(e, ctx), x: 0 };
-      return { v: s.value, x: ((s.xmask | s.zmask) & maskOf(s.width)) >>> 0 };
+      return ext4({ v: s.value, x: ((s.xmask | s.zmask) & maskOf(s.width)) >>> 0 }, s.width, W, sx);
     }
     case 'sel': {
       const sig = !(ctx.L && e.name in ctx.L) ? ctx.S[e.name] : undefined;
@@ -518,52 +685,126 @@ export function eval4(e: RtExpr, ctx: EvalCtx): VX {
     }
     case 'memread': {
       const idx = eval4(e.idx, ctx);
-      const m = ctx.M[e.name];
-      if (idx.x) return { v: 0, x: maskOf(m.width) };
-      const raw = (m.data[idx.v - m.base] ?? 0) >>> 0; // memories 2-state
-      // signed memory element: extend from its declared width (idempotent)
-      return {
-        v: m.signed && m.width < 32 ? signExtend(raw, m.width) >>> 0 : raw,
-        x: 0,
-      };
+      const mm = ctx.M[e.name];
+      if (idx.x) return ext4({ v: 0, x: maskOf(mm.width) }, mm.width, W, sx);
+      const raw = ((mm.data[idx.v - mm.base] ?? 0) & maskOf(mm.width)) >>> 0; // memories 2-state
+      return ext4({ v: raw, x: 0 }, mm.width, W, sx);
     }
     case 'un': {
-      const a = eval4(e.e, ctx);
       switch (e.op) {
-        case '~':
-          return { v: (~a.v & ~a.x) >>> 0, x: a.x };
-        case '-':
-          return a.x ? ALLX : { v: -a.v >>> 0, x: 0 };
-        case '!':
+        case '~': {
+          const a = eval4(e.e, ctx, W, S);
+          return { v: (~a.v & ~a.x & m) >>> 0, x: a.x };
+        }
+        case '-': {
+          const a = eval4(e.e, ctx, W, S);
+          return a.x ? { v: 0, x: m } : { v: (-a.v & m) >>> 0, x: 0 };
+        }
+        case '!': {
+          const a = eval4(e.e, ctx);
           if (a.v !== 0) return { v: 0, x: 0 };
           return a.x !== 0 ? { v: 0, x: 1 } : { v: 1, x: 0 };
+        }
         case '&': {
-          const w = maskOf(exprWidth(e.e, ctx));
+          const a = eval4(e.e, ctx);
+          const w = maskOf(selfWidth(e.e, ctx));
           if ((~a.v & ~a.x & w) >>> 0) return { v: 0, x: 0 }; // a definite 0 bit
           return a.x !== 0 ? { v: 0, x: 1 } : { v: 1, x: 0 };
         }
-        case '|':
+        case '|': {
+          const a = eval4(e.e, ctx);
           if (a.v !== 0) return { v: 1, x: 0 };
           return a.x !== 0 ? { v: 0, x: 1 } : { v: 0, x: 0 };
-        case '^':
+        }
+        case '^': {
+          const a = eval4(e.e, ctx);
           return a.x !== 0 ? { v: 0, x: 1 } : { v: parity(a.v), x: 0 };
+        }
       }
       break;
     }
     case 'bin': {
-      const l = eval4(e.l, ctx);
-      // && / || short-circuit on a definite dominant left operand
-      if (e.op === '&&' && l.v === 0 && l.x === 0) return { v: 0, x: 0 };
-      if (e.op === '||' && l.v !== 0) return { v: 1, x: 0 };
-      const r = eval4(e.r, ctx);
-      switch (e.op) {
-        case '&&':
+      // logical ops: self-determined operands, short-circuit on dominant left
+      if (e.op === '&&' || e.op === '||') {
+        const l = eval4(e.l, ctx);
+        if (e.op === '&&' && l.v === 0 && l.x === 0) return { v: 0, x: 0 };
+        if (e.op === '||' && l.v !== 0) return { v: 1, x: 0 };
+        const r = eval4(e.r, ctx);
+        if (e.op === '&&') {
           if (r.v === 0 && r.x === 0) return { v: 0, x: 0 };
           if (l.v !== 0 && r.v !== 0) return { v: 1, x: 0 };
           return { v: 0, x: 1 };
-        case '||':
-          if (r.v !== 0) return { v: 1, x: 0 };
-          return l.x === 0 && r.x === 0 ? { v: 0, x: 0 } : { v: 0, x: 1 };
+        }
+        if (r.v !== 0) return { v: 1, x: 0 };
+        return l.x === 0 && r.x === 0 ? { v: 0, x: 0 } : { v: 0, x: 1 };
+      }
+      switch (e.op) {
+        case '==':
+        case '!=':
+        case '<':
+        case '>':
+        case '<=':
+        case '>=': {
+          const [cw, cs] = cmpCtx(e, ctx);
+          const l = eval4(e.l, ctx, cw, cs),
+            r = eval4(e.r, ctx, cw, cs);
+          if (e.op === '==' || e.op === '!=') {
+            // LRM 5.1.8: x only when AMBIGUOUS — a bit pair that is definite on
+            // both sides and differs proves inequality regardless of x bits
+            const neq = ((l.v ^ r.v) & ~l.x & ~r.x) >>> 0;
+            const eq = e.op === '==';
+            if (neq) return { v: eq ? 0 : 1, x: 0 };
+            if (l.x | r.x) return { v: 0, x: 1 };
+            return { v: (l.v === r.v) === eq ? 1 : 0, x: 0 };
+          }
+          if (l.x | r.x) return { v: 0, x: 1 };
+          const a = cs ? signExtend(l.v, cw) : l.v,
+            b = cs ? signExtend(r.v, cw) : r.v;
+          if (e.op === '<') return { v: a < b ? 1 : 0, x: 0 };
+          if (e.op === '>') return { v: a > b ? 1 : 0, x: 0 };
+          if (e.op === '<=') return { v: a <= b ? 1 : 0, x: 0 };
+          return { v: a >= b ? 1 : 0, x: 0 };
+        }
+        case '===': {
+          const l = eval4(e.l, ctx),
+            r = eval4(e.r, ctx);
+          return { v: l.v === r.v && l.x === r.x ? 1 : 0, x: 0 };
+        }
+        case '!==': {
+          const l = eval4(e.l, ctx),
+            r = eval4(e.r, ctx);
+          return { v: l.v !== r.v || l.x !== r.x ? 1 : 0, x: 0 };
+        }
+        case '<<':
+        case '<<<': {
+          const l = eval4(e.l, ctx, W, S),
+            r = eval4(e.r, ctx);
+          if (r.x) return { v: 0, x: m };
+          if (r.v >= 32) return { v: 0, x: 0 };
+          return { v: ((l.v << r.v) & m) >>> 0, x: ((l.x << r.v) & m) >>> 0 };
+        }
+        case '>>': {
+          const l = eval4(e.l, ctx, W, S),
+            r = eval4(e.r, ctx);
+          if (r.x) return { v: 0, x: m };
+          if (r.v >= 32) return { v: 0, x: 0 };
+          return { v: l.v >>> r.v, x: l.x >>> r.v };
+        }
+        case '>>>': {
+          const l = eval4(e.l, ctx, W, S),
+            r = eval4(e.r, ctx);
+          if (r.x) return { v: 0, x: m };
+          if (!sx) {
+            if (r.v >= 32) return { v: 0, x: 0 };
+            return { v: l.v >>> r.v, x: l.x >>> r.v };
+          }
+          if (l.x) return { v: 0, x: m }; // unknown sign bit
+          return { v: ((signExtend(l.v, W) >> Math.min(31, r.v)) & m) >>> 0, x: 0 };
+        }
+      }
+      const l = eval4(e.l, ctx, W, S),
+        r = eval4(e.r, ctx, W, S);
+      switch (e.op) {
         case '&': {
           // a bit is definite 0 if either side is definite 0 there
           const def0 = ((~l.v & ~l.x) | (~r.v & ~r.x)) >>> 0;
@@ -582,82 +823,41 @@ export function eval4(e: RtExpr, ctx: EvalCtx): VX {
         case '^~':
         case '~^': {
           const x = (l.x | r.x) >>> 0;
-          return { v: (~(l.v ^ r.v) & ~x) >>> 0, x };
-        }
-        case '==':
-        case '!=': {
-          // LRM 5.1.8: x only when AMBIGUOUS — a bit pair that is definite on
-          // both sides and differs proves inequality regardless of x bits
-          const neq = ((l.v ^ r.v) & ~l.x & ~r.x) >>> 0;
-          const eq = e.op === '==';
-          if (neq) return { v: eq ? 0 : 1, x: 0 };
-          if (l.x | r.x) return { v: 0, x: 1 };
-          return { v: (l.v === r.v) === eq ? 1 : 0, x: 0 };
-        }
-        case '===':
-          return { v: l.v === r.v && l.x === r.x ? 1 : 0, x: 0 };
-        case '!==':
-          return { v: l.v !== r.v || l.x !== r.x ? 1 : 0, x: 0 };
-        case '<':
-        case '>':
-        case '<=':
-        case '>=': {
-          if (l.x | r.x) return { v: 0, x: 1 };
-          let a = l.v,
-            b = r.v;
-          if (exprSigned(e.l, ctx) && exprSigned(e.r, ctx)) {
-            a = signExtend(l.v, exprWidth(e.l, ctx));
-            b = signExtend(r.v, exprWidth(e.r, ctx));
-          }
-          if (e.op === '<') return { v: a < b ? 1 : 0, x: 0 };
-          if (e.op === '>') return { v: a > b ? 1 : 0, x: 0 };
-          if (e.op === '<=') return { v: a <= b ? 1 : 0, x: 0 };
-          return { v: a >= b ? 1 : 0, x: 0 };
-        }
-        case '<<':
-        case '<<<':
-          if (r.x) return ALLX;
-          if (r.v >= 32) return { v: 0, x: 0 };
-          return { v: (l.v << r.v) >>> 0, x: (l.x << r.v) >>> 0 };
-        case '>>':
-          if (r.x) return ALLX;
-          if (r.v >= 32) return { v: 0, x: 0 };
-          return { v: l.v >>> r.v, x: l.x >>> r.v };
-        case '>>>': {
-          if (r.x) return ALLX;
-          if (!exprSigned(e.l, ctx)) {
-            if (r.v >= 32) return { v: 0, x: 0 };
-            return { v: l.v >>> r.v, x: l.x >>> r.v };
-          }
-          if (l.x) return ALLX; // unknown sign bit
-          const sx = signExtend(l.v, exprWidth(e.l, ctx));
-          return { v: (sx >> Math.min(31, r.v)) >>> 0, x: 0 };
+          return { v: (~(l.v ^ r.v) & ~x & m) >>> 0, x };
         }
         case '+':
-          if (l.x | r.x) return ALLX;
-          return { v: (l.v + r.v) >>> 0, x: 0 };
+          if (l.x | r.x) return { v: 0, x: m };
+          return { v: ((l.v + r.v) & m) >>> 0, x: 0 };
         case '-':
-          if (l.x | r.x) return ALLX;
-          return { v: (l.v - r.v) >>> 0, x: 0 };
+          if (l.x | r.x) return { v: 0, x: m };
+          return { v: ((l.v - r.v) & m) >>> 0, x: 0 };
         case '*':
-          if (l.x | r.x) return ALLX;
-          return { v: Math.imul(l.v, r.v) >>> 0, x: 0 };
-        case '/':
-          if (l.x | r.x) return ALLX;
-          return { v: r.v === 0 ? 0 : Math.floor(l.v / r.v) >>> 0, x: 0 };
-        case '%':
-          if (l.x | r.x) return ALLX;
-          return { v: r.v === 0 ? 0 : (l.v % r.v) >>> 0, x: 0 };
+          if (l.x | r.x) return { v: 0, x: m };
+          return { v: (Math.imul(l.v, r.v) & m) >>> 0, x: 0 };
+        case '/': {
+          if (l.x | r.x) return { v: 0, x: m };
+          if (r.v === 0) return { v: 0, x: 0 };
+          const a = sx ? signExtend(l.v, W) : l.v,
+            b = sx ? signExtend(r.v, W) : r.v;
+          return { v: (Math.trunc(a / b) & m) >>> 0, x: 0 };
+        }
+        case '%': {
+          if (l.x | r.x) return { v: 0, x: m };
+          if (r.v === 0) return { v: 0, x: 0 };
+          const a = sx ? signExtend(l.v, W) : l.v,
+            b = sx ? signExtend(r.v, W) : r.v;
+          return { v: ((a % b) & m) >>> 0, x: 0 };
+        }
       }
       break;
     }
     case 'cond': {
       const c = eval4(e.c, ctx);
-      if (c.v !== 0) return eval4(e.t, ctx);
-      if (c.x === 0) return eval4(e.f, ctx);
+      if (c.v !== 0) return eval4(e.t, ctx, W, S);
+      if (c.x === 0) return eval4(e.f, ctx, W, S);
       // unknown condition: LRM bitwise branch merge (equal definite bits survive)
-      const t = eval4(e.t, ctx),
-        f = eval4(e.f, ctx);
+      const t = eval4(e.t, ctx, W, S),
+        f = eval4(e.f, ctx, W, S);
       const x = (t.x | f.x | (t.v ^ f.v)) >>> 0;
       return { v: (t.v & f.v) >>> 0, x };
     }
@@ -665,7 +865,7 @@ export function eval4(e: RtExpr, ctx: EvalCtx): VX {
       let v = 0,
         x = 0;
       for (const p of e.parts) {
-        const w = exprWidth(p, ctx);
+        const w = selfWidth(p, ctx);
         const r = eval4(p, ctx);
         v = (((v << w) >>> 0) | (r.v & maskOf(w))) >>> 0;
         x = (((x << w) >>> 0) | (r.x & maskOf(w))) >>> 0;
@@ -674,7 +874,11 @@ export function eval4(e: RtExpr, ctx: EvalCtx): VX {
     }
     case 'call': {
       // function bodies are 2-state: any x argument pessimistically yields all-x
-      const args = e.args.map((a) => eval4(a, ctx));
+      const fd = ctx.design.functions.get(e.name);
+      const args = e.args.map((a, i) => {
+        const fw = fd?.inputs[i]?.width ?? 32;
+        return eval4(a, ctx, Math.max(fw, selfWidth(a, ctx)), selfSigned(a, ctx));
+      });
       if (args.some((a) => a.x !== 0)) return ALLX;
       const f = ctx.K.fn[e.name];
       if (!f) throw new Error('unknown function: ' + e.name);
@@ -692,30 +896,47 @@ export function eval4(e: RtExpr, ctx: EvalCtx): VX {
  * ternary branches, concat; every other operator folds z bits to 0 (2-state,
  * see SEMANTICS.md).
  */
-export function evalZ(e: RtExpr, ctx: EvalCtx): { v: number; z: number } {
+export function evalZ(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): { v: number; z: number } {
+  if (W === undefined) {
+    W = selfWidth(e, ctx);
+    S = selfSigned(e, ctx);
+  }
+  const sx = S === true;
+  // a z/x sign bit extends as z here (the x plane is not represented)
+  const extz = (r: { v: number; z: number }, fromW: number): { v: number; z: number } => {
+    if (!sx || fromW >= W! || fromW >= 32) return r;
+    const add = (maskOf(W!) & ~maskOf(fromW)) >>> 0;
+    const sb = (1 << (fromW - 1)) >>> 0;
+    if (r.z & sb) return { v: r.v, z: (r.z | add) >>> 0 };
+    if (r.v & sb) return { v: (r.v | add) >>> 0, z: r.z };
+    return r;
+  };
   switch (e.type) {
     case 'num':
-      return {
-        v: (e.value & maskOf(e.width)) >>> 0,
-        z: (((e.zmask ?? 0) | (e.xmask ?? 0)) & maskOf(e.width)) >>> 0,
-      };
+      return extz(
+        {
+          v: (e.value & maskOf(e.width)) >>> 0,
+          z: (((e.zmask ?? 0) | (e.xmask ?? 0)) & maskOf(e.width)) >>> 0,
+        },
+        e.width,
+      );
     case 'id': {
-      if (ctx.L && e.name in ctx.L) return { v: ctx.L[e.name], z: 0 };
+      if (ctx.L && e.name in ctx.L) return extz({ v: ctx.L[e.name], z: 0 }, ctx.LW?.[e.name] ?? 32);
       const s = ctx.S[e.name];
-      if (s && !s.wide) return { v: s.value, z: s.zmask >>> 0 };
+      if (s && !s.wide) return extz({ v: s.value, z: s.zmask >>> 0 }, s.width);
       return { v: evalExpr(e, ctx), z: 0 };
     }
     case 'sel':
       return { v: evalExpr(e, ctx), z: zmaskOf(e, ctx) };
     case 'cond': {
       const c = evalExpr(e.c, ctx);
-      return evalZ(c !== 0 ? e.t : e.f, ctx);
+      return evalZ(c !== 0 ? e.t : e.f, ctx, W, S);
     }
     case 'concat': {
       let v = 0,
         z = 0;
       for (const p of e.parts) {
-        const w = exprWidth(p, ctx);
+        const w = selfWidth(p, ctx);
         const r = evalZ(p, ctx);
         v = (((v << w) >>> 0) | (r.v & maskOf(w))) >>> 0;
         z = (((z << w) >>> 0) | (r.z & maskOf(w))) >>> 0;
@@ -723,6 +944,6 @@ export function evalZ(e: RtExpr, ctx: EvalCtx): { v: number; z: number } {
       return { v, z };
     }
     default:
-      return { v: evalExpr(e, ctx), z: 0 };
+      return { v: evalExpr(e, ctx, W, S), z: 0 };
   }
 }

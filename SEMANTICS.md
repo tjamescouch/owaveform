@@ -39,26 +39,22 @@ documented here. The seed differential corpus lives in
 - **Comb loops that stabilize at x settle silently** (`a = ~b; b = a` stays x
   forever), matching 4-state simulators; the loop guard still catches
   definite-valued oscillation.
-- **32-bit evaluation.** All expressions evaluate in 32-bit unsigned arithmetic and
-  are masked to the LHS width on assignment and at sized literals / selects. Signals
-  wider than 32 bits are select-only (see CPU-milestone additions).
-- **Signed support is partial, by static expression width** (updated 2026-12-16,
-  found while building `packages/synth` stage 1). Relationals with both operands
-  signed, and `>>>` with a signed left operand, reinterpret operand values at the
-  operand's _static_ expression width (`exprSigned`/`exprWidth`); signed memory
-  elements sign-extend on read (Icarus-matched). Everything else still evaluates
-  unsigned, which deviates from the LRM/Icarus in two known ways:
-  1. a signed _signal_ narrower than 32 bits is read zero-extended into `+ - *`
-     etc. (Icarus sign-extends: `a + b` with `reg signed [15:0] a = -200, b = -200`
-     gives 130672 here, -400 in Icarus);
-  2. where the LRM widens a context (narrow product under a 32-bit assignment),
-     the static-width reinterpretation at `>>>`/relationals can wrap values the
-     LRM would have kept (`(a * a) >>> 1` with `a = 16'sd251` gives -1268 here,
-     31500 in Icarus).
-     Division/modulo remain unsigned always. None of this bites designs whose signed
-     nets are all 32 bits wide (the sel2rtl shape). The planned repair is
-     context-determined widths per LRM; until then `packages/synth` refuses narrow
-     signed signals rather than bake either behaviour into a netlist silently.
+- **Context-determined widths, capped at 32 bits** (repaired 2026-12-16,
+  ROADMAP stage 2; the deviation was found while building `packages/synth`
+  stage 1). Expressions follow IEEE 1364-2005 §5.4/5.5: each operand group —
+  an assignment RHS with its LHS width, both sides of a comparison, a case
+  subject with its items — evaluates at the group's width (the max of the
+  self-determined widths involved) and the group's signedness (signed only
+  when _every_ operand is signed). Leaves sign-extend into a signed context
+  and zero-extend otherwise; narrow contexts wrap before width-sensitive
+  operators (`(a + b) >> 1` on 8-bit operands shifts the wrapped 8-bit sum).
+  Division and modulus are signed in signed contexts (truncating, remainder
+  keeps the dividend's sign). Directed differential tests live in
+  `kernel/test/signed-width.test.ts`; the diffuzz signed-mode corpus
+  (s-seeds 2001–2100) fuzzes the calculus against Icarus. Remaining cap:
+  context widths above 32 bits evaluate at 32 (wider signals are select-only,
+  see CPU-milestone additions), and `===`/`!==` compare at self-determined
+  widths.
 - **Division/modulo by zero** yield `0` instead of X. **Shifts ≥ 32** yield `0`.
 - **Out-of-range bit selects** use JavaScript shift semantics (count mod 32) instead
   of returning X. Out-of-range _memory_ reads return 0; out-of-range memory writes
@@ -171,9 +167,9 @@ settle…`) and moves on instead of hanging.
 - **Signedness**: `signed` declarations and `integer` (32-bit signed reg).
   Comparisons are signed only when _both_ operands are signed (LRM); plain decimal
   literals are signed, based literals unsigned. `>>>` is arithmetic when its left
-  operand is signed. A `signed` memory's element reads are signed operands,
-  sign-extended from the declared width (Icarus-matched). Everything else stays
-  unsigned 32-bit arithmetic.
+  operand is signed and the context is signed. A `signed` memory's element reads
+  are signed operands that extend by their context, like every other signed leaf
+  (see the context-determined width entry above, updated 2026-12-16).
 - **Wide signals (>32 bits, up to 1024)**: word-array storage, bit/part/indexed
   selects and whole-signal constant assigns only — using a wide signal as a plain
   operand is an elaboration/runtime error. Traces and the viewer carry the low 32

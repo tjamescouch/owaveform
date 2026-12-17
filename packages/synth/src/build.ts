@@ -1,9 +1,19 @@
 // Elaborated Design -> Netlist (ROADMAP stage 1). The width/signedness
-// calculus is the kernel's own exprWidth/exprSigned (D14: single-sourced).
-// Arithmetic cells are 32-bit; truncation happens at named-signal
-// boundaries, matching how the kernel itself evaluates.
+// calculus is the kernel's own context-determined calculus (D14:
+// single-sourced via selfWidth/selfSigned/assignCtx/caseCtx). Each context
+// group builds cells at the group's width and signedness; leaves extend
+// into their context exactly as the evaluators do, so the emitted netlist
+// means the same thing to our kernel, to Icarus, and to the original.
 import type { Design, ProcDef, RtExpr, RtLValue, RtStmt } from '@owaveform/kernel';
-import { evalConst, exprSigned, exprWidth, maskOf } from '@owaveform/kernel';
+import {
+  assignCtx,
+  caseCtx,
+  evalConst,
+  maskOf,
+  selfSigned,
+  selfWidth,
+  signExtend,
+} from '@owaveform/kernel';
 import type { Cell, Dff, Edge, MemWrite, Net, Netlist } from './ir.js';
 import { SynthError } from './ir.js';
 
@@ -16,9 +26,12 @@ class Builder {
   memWrites: MemWrite[] = [];
   /** named signal -> net carrying its (pre-edge) value */
   private sigNets = new Map<string, number>();
-  private constNets = new Map<number, number>();
+  private constNets = new Map<string, number>();
+  readonly wctx: { design: Design };
 
-  constructor(readonly design: Design) {}
+  constructor(readonly design: Design) {
+    this.wctx = { design };
+  }
 
   net(width: number, signed: boolean): number {
     const id = this.nets.length;
@@ -32,11 +45,6 @@ class Builder {
       const s = this.design.signals.get(name);
       if (!s) throw new SynthError(`unknown signal '${name}'`);
       if (s.width > 32) throw new SynthError(`signal '${name}' is wider than 32 bits`);
-      if (s.signed && s.width < 32)
-        throw new SynthError(
-          `signed signal '${name}' is narrower than 32 bits (the kernel reads it ` +
-            `zero-extended in arithmetic, deviating from Icarus; see SEMANTICS.md)`,
-        );
       n = this.net(s.width, s.signed);
       this.cells.push({ kind: 'sig', name, out: n });
       this.sigNets.set(name, n);
@@ -44,111 +52,179 @@ class Builder {
     return n;
   }
 
-  /** Literals carry their raw masked bits on a 32-bit net, exactly as the
-   * kernel evaluates them; signedness acts only through cast cells. */
-  const32(value: number, width: number): number {
+  /** Constant pattern on a net at exactly (width, signed). */
+  constN(value: number, width: number, signed: boolean): number {
     const v = (value & maskOf(width)) >>> 0;
-    let n = this.constNets.get(v);
+    const key = `${v}:${width}:${signed}`;
+    let n = this.constNets.get(key);
     if (n === undefined) {
-      n = this.net(32, false);
-      this.cells.push({ kind: 'const', out: n, value: v, width: 32, signed: false });
-      this.constNets.set(v, n);
+      n = this.net(width, signed);
+      this.cells.push({ kind: 'const', out: n, value: v, width, signed: false });
+      this.constNets.set(key, n);
     }
     return n;
   }
 
-  /** Reinterpret a value at (width, signed): the kernel's signExtend(v, w). */
-  cast(net: number, width: number): number {
+  /**
+   * Bring a value net into context (W, S). In a signed context every operand
+   * is signed, so widening is a plain copy onto a wider signed wire (both
+   * simulators sign-extend it). In an unsigned context a signed source must
+   * lose its signedness — a concat does that in Verilog — and gains a zero
+   * pad when it also widens; an unsigned source widens by plain copy.
+   */
+  ext(net: number, W: number, S: boolean): number {
     const src = this.nets[net];
-    if (src.width === width && src.signed) return net;
-    const out = this.net(width, true);
-    this.cells.push({ kind: 'cast', a: net, out });
+    if (S) {
+      if (src.width >= W) return net;
+      const out = this.net(W, true);
+      this.cells.push({ kind: 'cast', a: net, out });
+      return out;
+    }
+    if (!src.signed) {
+      if (src.width >= W) return net;
+      const out = this.net(W, false);
+      this.cells.push({ kind: 'cast', a: net, out });
+      return out;
+    }
+    const out = this.net(Math.max(W, src.width), false);
+    const parts =
+      src.width >= W
+        ? [{ net, width: src.width }]
+        : [
+            { net: this.constN(0, W - src.width, false), width: W - src.width },
+            { net, width: src.width },
+          ];
+    this.cells.push({ kind: 'concat', parts, out });
     return out;
   }
 
-  /** Build cells for an expression; returns the net holding its value. */
-  expr(e: RtExpr): number {
-    const ctx = { design: this.design };
+  /** Build cells for an expression in context (W, S); defaults to its own. */
+  expr(e: RtExpr, W?: number, S?: boolean): number {
+    const ctx = this.wctx;
+    if (W === undefined) {
+      W = selfWidth(e, ctx);
+      S = selfSigned(e, ctx);
+    }
+    const sx = S === true;
     switch (e.type) {
-      case 'num':
-        return this.const32(e.value, e.width);
+      case 'num': {
+        let v = (e.value & maskOf(e.width)) >>> 0;
+        if (sx && e.width < W && e.width < 32) v = (signExtend(v, e.width) & maskOf(W)) >>> 0;
+        return this.constN(v, W, sx);
+      }
       case 'id':
-        return this.sig(e.name);
+        return this.ext(this.sig(e.name), W, sx);
       case 'sel': {
         if (e.sel.type === 'bit') {
           const out = this.net(1, false);
           this.cells.push({ kind: 'bitsel', name: e.name, idx: this.expr(e.sel.idx), out });
-          return out;
+          return this.ext(out, W, sx);
         }
         if (e.sel.type === 'part') {
           const msb = evalConst(e.sel.msb, NO_PARAMS);
           const lsb = evalConst(e.sel.lsb, NO_PARAMS);
           const out = this.net(msb - lsb + 1, false);
           this.cells.push({ kind: 'slice', name: e.name, msb, lsb, out });
-          return out;
+          return this.ext(out, W, sx);
         }
-        throw new SynthError(`indexed part-select on '${e.name}' (stage 2)`);
+        throw new SynthError(`indexed part-select on '${e.name}' (stage 3)`);
       }
       case 'memread': {
         const m = this.design.memories.get(e.name);
         if (!m) throw new SynthError(`unknown memory '${e.name}'`);
         const out = this.net(m.width, m.signed);
         this.cells.push({ kind: 'memrd', mem: e.name, addr: this.expr(e.idx), out });
-        return out;
+        return this.ext(out, W, sx);
       }
       case 'un': {
-        if ('&|^'.includes(e.op)) throw new SynthError(`reduction '${e.op}' (stage 2)`);
-        const out = this.net(e.op === '!' ? 1 : 32, false);
-        this.cells.push({ kind: 'un', op: e.op, a: this.expr(e.e), out });
+        if ('&|^'.includes(e.op)) throw new SynthError(`reduction '${e.op}' (stage 3)`);
+        if (e.op === '!') {
+          const out = this.net(1, false);
+          this.cells.push({ kind: 'un', op: e.op, a: this.expr(e.e), out });
+          return this.ext(out, W, sx);
+        }
+        const out = this.net(W, sx);
+        this.cells.push({ kind: 'un', op: e.op, a: this.expr(e.e, W, S), out });
         return out;
       }
       case 'bin': {
         if (e.op === '===' || e.op === '!==')
           throw new SynthError(`4-state comparison '${e.op}' is not synthesizable`);
-        const one = ['||', '&&', '==', '!=', '<', '>', '<=', '>='].includes(e.op);
-        let a = this.expr(e.l);
-        let b = this.expr(e.r);
-        // the kernel's two signed reinterpretation points (see SEMANTICS.md)
-        if (['<', '>', '<=', '>='].includes(e.op) && exprSigned(e.l, ctx) && exprSigned(e.r, ctx)) {
-          a = this.cast(a, exprWidth(e.l, ctx));
-          b = this.cast(b, exprWidth(e.r, ctx));
-        } else if (e.op === '>>>' && exprSigned(e.l, ctx)) {
-          a = this.cast(a, exprWidth(e.l, ctx));
+        if (e.op === '||' || e.op === '&&') {
+          const out = this.net(1, false);
+          this.cells.push({ kind: 'bin', op: e.op, a: this.expr(e.l), b: this.expr(e.r), out });
+          return this.ext(out, W, sx);
         }
-        const out = this.net(one ? 1 : 32, false);
-        this.cells.push({ kind: 'bin', op: e.op, a, b, out });
+        if (['==', '!=', '<', '>', '<=', '>='].includes(e.op)) {
+          // comparison operands form their own context
+          const cw = Math.max(selfWidth(e.l, ctx), selfWidth(e.r, ctx));
+          const cs = selfSigned(e.l, ctx) && selfSigned(e.r, ctx);
+          const out = this.net(1, false);
+          this.cells.push({
+            kind: 'bin',
+            op: e.op,
+            a: this.expr(e.l, cw, cs),
+            b: this.expr(e.r, cw, cs),
+            out,
+          });
+          return this.ext(out, W, sx);
+        }
+        if (['<<', '<<<', '>>', '>>>'].includes(e.op)) {
+          // the count is self-determined; the value operand carries the context
+          const out = this.net(W, sx);
+          this.cells.push({
+            kind: 'bin',
+            op: e.op,
+            a: this.expr(e.l, W, S),
+            b: this.expr(e.r),
+            out,
+          });
+          return out;
+        }
+        const out = this.net(W, sx);
+        this.cells.push({
+          kind: 'bin',
+          op: e.op,
+          a: this.expr(e.l, W, S),
+          b: this.expr(e.r, W, S),
+          out,
+        });
         return out;
       }
       case 'cond':
-        return this.mux(this.expr(e.c), this.expr(e.t), this.expr(e.f));
+        return this.mux(this.expr(e.c), this.expr(e.t, W, S), this.expr(e.f, W, S), W, sx);
       case 'concat': {
-        const parts = e.parts.map((p) => ({ net: this.expr(p), width: exprWidth(p, ctx) }));
+        const parts = e.parts.map((p) => ({ net: this.expr(p), width: selfWidth(p, ctx) }));
         const out = this.net(
           parts.reduce((a, p) => a + p.width, 0),
           false,
         );
         this.cells.push({ kind: 'concat', parts, out });
-        return out;
+        return this.ext(out, W, sx);
       }
       case 'repl': {
         const count = evalConst(e.count, NO_PARAMS);
         const part: RtExpr = e.parts.length === 1 ? e.parts[0] : { type: 'concat', parts: e.parts };
-        const pw = exprWidth(part, ctx);
+        const pw = selfWidth(part, ctx);
         const out = this.net(count * pw, false);
         this.cells.push({ kind: 'repl', count, part: this.expr(part), partWidth: pw, out });
-        return out;
+        return this.ext(out, W, sx);
       }
       case 'call':
-        throw new SynthError(`function call '${e.name}' (stage 2)`);
+        throw new SynthError(`function call '${e.name}' (stage 3)`);
       case 'sys':
         throw new SynthError(`system function '$${e.name}' is not synthesizable`);
     }
     throw new SynthError(`unsupported expression '${(e as { type: string }).type}'`);
   }
 
-  mux(sel: number, t: number, f: number): number {
+  /** Mux between two context-width nets. Branch widths may differ where a
+   * held register value merges with a wider RHS; the store truncates, and
+   * both simulators extend the narrow branch identically (LRM). */
+  mux(sel: number, t: number, f: number, W?: number, signed?: boolean): number {
     if (t === f) return t;
-    const out = this.net(32, false);
+    const w = W ?? Math.max(this.nets[t].width, this.nets[f].width);
+    const out = this.net(w, signed ?? (this.nets[t].signed && this.nets[f].signed));
     this.cells.push({ kind: 'mux', sel, t, f, out });
     return out;
   }
@@ -201,8 +277,9 @@ function execEdge(b: Builder, proc: ProcDef): void {
         return;
       }
       case 'case': {
-        if (s.kind !== 'case') throw new SynthError(`${s.kind} (stage 2)`);
-        const subj = b.expr(s.subject);
+        if (s.kind !== 'case') throw new SynthError(`${s.kind} (stage 3)`);
+        const [cw, cs] = caseCtx(s, b.wctx);
+        const subj = b.expr(s.subject, cw, cs);
         const items = s.items.filter((i) => i.exprs !== null);
         const dflt = s.items.find((i) => i.exprs === null);
         // first match wins; default only when nothing matched
@@ -214,7 +291,7 @@ function execEdge(b: Builder, proc: ProcDef): void {
           let c: number | null = null;
           for (const label of items[i].exprs!) {
             const eq = b.net(1, false);
-            b.cells.push({ kind: 'bin', op: '==', a: subj, b: b.expr(label), out: eq });
+            b.cells.push({ kind: 'bin', op: '==', a: subj, b: b.expr(label, cw, cs), out: eq });
             c = c === null ? eq : orNet(b, c, eq);
           }
           const envT = new Map(env);
@@ -231,8 +308,8 @@ function execEdge(b: Builder, proc: ProcDef): void {
         return;
       }
       case 'nba': {
-        const rhs = b.expr(s.expr);
         const lv = s.lv as RtLValue;
+        const rhs = b.expr(s.expr, ...assignCtx(lv, s.expr, b.wctx));
         if (lv.mem) {
           if (!s.lv.sel || s.lv.sel.type !== 'bit')
             throw new SynthError(`memory write to '${s.lv.name}' without a word index`);
@@ -247,14 +324,14 @@ function execEdge(b: Builder, proc: ProcDef): void {
           return;
         }
         if (s.lv.sel)
-          throw new SynthError(`part/bit-select assignment to '${s.lv.name}' (stage 2)`);
+          throw new SynthError(`part/bit-select assignment to '${s.lv.name}' (stage 3)`);
         env.set(s.lv.name, rhs);
         return;
       }
       case 'ba':
-        throw new SynthError(`blocking assignment to '${s.lv.name}' in an edge process (stage 2)`);
+        throw new SynthError(`blocking assignment to '${s.lv.name}' in an edge process (stage 3)`);
       case 'for':
-        throw new SynthError('for loop in an edge process (stage 2)');
+        throw new SynthError('for loop in an edge process (stage 3)');
       case 'delay':
         throw new SynthError('delay in an edge process (testbench construct)');
       case 'syscall':
@@ -278,12 +355,12 @@ function orNet(b: Builder, a: number, c: number): number {
 
 /** A comb process is synthesizable at stage 1 only as a single full-signal
  * blocking assign (the `always @(*) y = expr;` shape sel2rtl emits). */
-function combTarget(proc: ProcDef): { name: string; expr: RtExpr } {
+function combTarget(proc: ProcDef): { lv: RtLValue; expr: RtExpr } {
   let s: RtStmt = proc.body;
   while (s.type === 'block' && s.stmts.length === 1) s = s.stmts[0];
   if (s.type === 'ba' && !s.lv.sel && !(s.lv as RtLValue).mem)
-    return { name: s.lv.name, expr: s.expr };
-  throw new SynthError('comb process with control flow (stage 2)');
+    return { lv: s.lv as RtLValue, expr: s.expr };
+  throw new SynthError('comb process with control flow (stage 3)');
 }
 
 /** An initial block is synthesizable only as a constant memory init (ROM). */
@@ -326,14 +403,14 @@ export function synthesize(design: Design): Netlist {
 
   for (const a of design.assigns) {
     if (a.lv.mem || a.lv.sel)
-      throw new SynthError(`continuous assign to a select of '${a.lv.name}' (stage 2)`);
-    drive(a.lv.name, b.expr(a.expr));
+      throw new SynthError(`continuous assign to a select of '${a.lv.name}' (stage 3)`);
+    drive(a.lv.name, b.expr(a.expr, ...assignCtx(a.lv, a.expr, b.wctx)));
   }
   for (const p of design.processes) {
     if (p.kind === 'edge') execEdge(b, p);
     else if (p.kind === 'comb') {
-      const { name, expr } = combTarget(p);
-      drive(name, b.expr(expr));
+      const { lv, expr } = combTarget(p);
+      drive(lv.name, b.expr(expr, ...assignCtx(lv, expr, b.wctx)));
     } else if (p.kind === 'initial') romInit(design, p.body, roms);
     else throw new SynthError('free-running process (testbench construct)');
   }
@@ -344,7 +421,7 @@ export function synthesize(design: Design): Netlist {
   const ports = [];
   for (const name of design.order) {
     const s = design.signals.get(name)!;
-    if (s.dir === 'inout') throw new SynthError(`inout port '${name}' (tristate, stage 2+)`);
+    if (s.dir === 'inout') throw new SynthError(`inout port '${name}' (tristate, stage 3+)`);
     if (s.dir) ports.push({ name, dir: s.dir, width: s.width, signed: s.signed });
   }
 

@@ -1,6 +1,6 @@
 # owaveform — roadmap: from simulation to synthesis
 
-**Status (2026-12-16):** direction set; stage 1 in progress. The product plan
+**Status (2026-12-16):** stages 1 and 2 shipped; stage 3 is next. The product plan
 (`plan.md`) is the historical record of v0.1 ("not a synthesis tool" was the
 honest v1 scope line); this file is the forward arc that supersedes it.
 Decisions land in `DECISIONS.md` as they are made; LRM deviations stay in
@@ -34,20 +34,25 @@ silently wrong netlists are the one unforgivable output.
 
 Each stage is useful on its own; none requires the next.
 
-1. **Netlist IR + verified round-trip** _(in progress)_. Elaborated design →
-   word-level netlist of single-operation cells (ops, muxes, DFFs, memory
-   ports) → re-emitted Verilog. No optimization. The check: every fixture
-   simulates bit-identically before and after the trip, original testbench
-   unchanged. The width/signedness calculus is the kernel's own
-   (`exprWidth`/`exprSigned`) — single-sourced, so the two can't drift.
-2. **Kernel signed-width repair.** Stage 1's differential digging found the
-   kernel's signed support deviates from Icarus outside the all-32-bit shape
-   (narrow signed signals read zero-extended into arithmetic; static-width
-   reinterpretation where the LRM widens the context — see SEMANTICS.md,
-   2026-12-16 entry). The oracle is right: implement context-determined
-   widths in both evaluators, matched by diffuzz with signed narrow operands
-   added to the generator. Until then synth refuses narrow signed signals
-   loudly.
+1. **Netlist IR + verified round-trip** _(done, 2026-12-16)_. Elaborated
+   design → word-level netlist of single-operation cells (ops, muxes, DFFs,
+   memory ports) → re-emitted Verilog. No optimization. The check: every
+   fixture simulates bit-identically before and after the trip, original
+   testbench unchanged; with Icarus installed, the emitted netlist is also
+   checked to mean the same thing to both simulators. All seven sel2rtl
+   artifacts round-trip. The width/signedness calculus is the kernel's own —
+   single-sourced, so the two can't drift.
+2. **Kernel signed-width repair** _(done, 2026-12-16)_. Stage 1's
+   differential digging found the kernel's signed support deviated from
+   Icarus outside the all-32-bit shape (narrow signed signals read
+   zero-extended into arithmetic; static-width reinterpretation where the
+   LRM widens the context). The oracle was right: both evaluators now
+   implement context-determined widths per IEEE 1364-2005 §5.4/5.5 (see
+   SEMANTICS.md), pinned by directed differential tests
+   (`kernel/test/signed-width.test.ts`) and a new frozen diffuzz signed-mode
+   corpus (s-seeds 2001–2100: mixed widths/signedness, unpadded comparisons,
+   `>>>`, signed division). synth builds each context group's cells at the
+   group's width and signedness, and the narrow-signed refusal is lifted.
 3. **Passes.** Constant folding, dead-cell sweep, common-subexpression
    sharing. One pass per PR, each differentially fuzzed (diffuzz generates
    the RTL; the pass must preserve its behaviour seed-for-seed). Payoff

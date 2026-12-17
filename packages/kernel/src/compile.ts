@@ -1,7 +1,9 @@
 /*
  * Compiled evaluators (D5): expressions and function bodies are compiled to
  * JS source and instantiated with new Function. The interpreted evaluator in
- * eval.ts is the reference; tests assert both produce identical traces.
+ * eval.ts is the reference; tests assert both produce identical traces. The
+ * context-determined width calculus (see eval.ts) is resolved statically
+ * here: W/S thread through exprSrc at compile time.
  */
 import type { Case, Num } from '@owaveform/grammar';
 import type { CompiledExpr, Design, RtExpr, RtFunction, RtStmt } from './types.js';
@@ -17,14 +19,53 @@ function lit(n: number): string {
   return String(n >>> 0);
 }
 
-function exprSrc(e: RtExpr, sc: CompileScope): string {
+function widthOf(e: RtExpr, sc: CompileScope): number {
+  return exprWidth(e, { design: sc.design, LW: sc.locals });
+}
+
+function signedOf(e: RtExpr, sc: CompileScope): boolean {
+  return exprSigned(e, { design: sc.design, LW: sc.locals });
+}
+
+/** source that extends a masked leaf value from its width into context (W, S) */
+function extSrc(src: string, fromW: number, W: number, S: boolean): string {
+  if (!S || fromW >= W || fromW >= 32) return src;
+  const sh = 32 - fromW;
+  return `((((${src}) << ${sh}) >> ${sh}) & ${lit(maskOf(W))}) >>> 0`;
+}
+
+/** source for the numeric (sign-interpreted) value of a W-bit pattern */
+function numSrc(src: string, W: number, S: boolean): string {
+  if (!S) return src;
+  if (W >= 32) return `((${src}) | 0)`;
+  const sh = 32 - W;
+  return `(((${src}) << ${sh}) >> ${sh})`;
+}
+
+function exprSrc(e: RtExpr, sc: CompileScope, W?: number, S?: boolean): string {
+  if (W === undefined) {
+    W = widthOf(e, sc);
+    S = signedOf(e, sc);
+  }
+  const sx = S === true;
+  const m = lit(maskOf(W));
   switch (e.type) {
-    case 'num':
-      return lit(e.value & maskOf(e.width));
-    case 'id':
-      if (sc.locals && e.name in sc.locals) return `L[${JSON.stringify(e.name)}]`;
-      if (sc.design.signals.get(e.name)?.wide) throw new Error('not compilable: wide signal read');
-      return `S[${JSON.stringify(e.name)}].value`;
+    case 'num': {
+      // literals extend statically
+      let v = (e.value & maskOf(e.width)) >>> 0;
+      if (sx && e.width < W && e.width < 32) {
+        const sh = 32 - e.width;
+        v = (((v << sh) >> sh) & maskOf(W)) >>> 0;
+      }
+      return lit(v);
+    }
+    case 'id': {
+      if (sc.locals && e.name in sc.locals)
+        return `(${extSrc(`L[${JSON.stringify(e.name)}]`, sc.locals[e.name], W, sx)})`;
+      const sig = sc.design.signals.get(e.name);
+      if (sig?.wide) throw new Error('not compilable: wide signal read');
+      return `(${extSrc(`S[${JSON.stringify(e.name)}].value`, sig?.width ?? 32, W, sx)})`;
+    }
     case 'sel': {
       if (!sc.locals?.[e.name] && sc.design.signals.get(e.name)?.wide)
         throw new Error('not compilable: wide signal select');
@@ -43,100 +84,100 @@ function exprSrc(e: RtExpr, sc: CompileScope): string {
     }
     case 'memread': {
       const mm = sc.design.memories.get(e.name);
-      const m = `M[${JSON.stringify(e.name)}]`;
-      const raw = `(((${m}.data[(${exprSrc(e.idx, sc)}) - ${m}.base]) ?? 0) >>> 0)`;
-      if (mm?.signed && mm.width < 32) {
-        const sh = 32 - mm.width;
-        return `((((${raw}) << ${sh}) >> ${sh}) >>> 0)`;
-      }
-      return raw;
+      const mw = mm?.width ?? 32;
+      const msrc = `M[${JSON.stringify(e.name)}]`;
+      const raw = `(((${msrc}.data[(${exprSrc(e.idx, sc)}) - ${msrc}.base]) ?? 0) & ${lit(maskOf(mw))}) >>> 0`;
+      return `(${extSrc(raw, mw, W, sx)})`;
     }
     case 'un': {
-      const v = exprSrc(e.e, sc);
       switch (e.op) {
         case '~':
-          return `((~(${v})) >>> 0)`;
-        case '!':
-          return `((${v}) === 0 ? 1 : 0)`;
+          return `((~(${exprSrc(e.e, sc, W, S)}) & ${m}) >>> 0)`;
         case '-':
-          return `((-(${v})) >>> 0)`;
+          return `(((-(${exprSrc(e.e, sc, W, S)})) & ${m}) >>> 0)`;
+        case '!':
+          return `((${exprSrc(e.e, sc)}) === 0 ? 1 : 0)`;
         case '&':
-          return `((${v}) === ${lit(maskOf(widthOf(e.e, sc)))} ? 1 : 0)`;
+          return `((${exprSrc(e.e, sc)}) === ${lit(maskOf(widthOf(e.e, sc)))} ? 1 : 0)`;
         case '|':
-          return `((${v}) !== 0 ? 1 : 0)`;
+          return `((${exprSrc(e.e, sc)}) !== 0 ? 1 : 0)`;
         case '^':
-          return `K.par(${v})`;
+          return `K.par(${exprSrc(e.e, sc)})`;
       }
       break;
     }
     case 'bin': {
-      const l = `(${exprSrc(e.l, sc)})`,
-        r = `(${exprSrc(e.r, sc)})`;
       switch (e.op) {
         case '||':
-          return `((${l} !== 0 || ${r} !== 0) ? 1 : 0)`;
+          return `(((${exprSrc(e.l, sc)}) !== 0 || (${exprSrc(e.r, sc)}) !== 0) ? 1 : 0)`;
         case '&&':
-          return `((${l} !== 0 && ${r} !== 0) ? 1 : 0)`;
-        case '|':
-          return `((${l} | ${r}) >>> 0)`;
-        case '^':
-          return `((${l} ^ ${r}) >>> 0)`;
-        case '^~':
-        case '~^':
-          return `((~(${l} ^ ${r})) >>> 0)`;
-        case '&':
-          return `((${l} & ${r}) >>> 0)`;
+          return `(((${exprSrc(e.l, sc)}) !== 0 && (${exprSrc(e.r, sc)}) !== 0) ? 1 : 0)`;
         case '==':
-          return `(${l} === ${r} ? 1 : 0)`;
         case '!=':
-          return `(${l} !== ${r} ? 1 : 0)`;
         case '<':
         case '>':
         case '<=':
         case '>=': {
-          const jsOp = e.op;
-          if (
-            exprSigned(e.l, { design: sc.design, LW: sc.locals }) &&
-            exprSigned(e.r, { design: sc.design, LW: sc.locals })
-          ) {
-            const wl = widthOf(e.l, sc),
-              wr = widthOf(e.r, sc);
-            const sxl = wl >= 32 ? `(${l} | 0)` : `((${l} << ${32 - wl}) >> ${32 - wl})`;
-            const sxr = wr >= 32 ? `(${r} | 0)` : `((${r} << ${32 - wr}) >> ${32 - wr})`;
-            return `(${sxl} ${jsOp} ${sxr} ? 1 : 0)`;
-          }
-          return `(${l} ${jsOp} ${r} ? 1 : 0)`;
+          // comparison operands form their own context
+          const cw = Math.max(widthOf(e.l, sc), widthOf(e.r, sc));
+          const cs = signedOf(e.l, sc) && signedOf(e.r, sc);
+          const l = `(${exprSrc(e.l, sc, cw, cs)})`,
+            r = `(${exprSrc(e.r, sc, cw, cs)})`;
+          if (e.op === '==') return `(${l} === ${r} ? 1 : 0)`;
+          if (e.op === '!=') return `(${l} !== ${r} ? 1 : 0)`;
+          return `(${numSrc(l, cw, cs)} ${e.op} ${numSrc(r, cw, cs)} ? 1 : 0)`;
         }
         case '===':
         case '!==':
           throw new Error('not compilable: case equality needs z masks');
         case '<<':
-        case '<<<':
-          return `((${r}) >= 32 ? 0 : ((${l} << ${r}) >>> 0))`;
-        case '>>':
-          return `((${r}) >= 32 ? 0 : (${l} >>> ${r}))`;
-        case '>>>': {
-          if (!exprSigned(e.l, { design: sc.design, LW: sc.locals }))
-            return `((${r}) >= 32 ? 0 : (${l} >>> ${r}))`;
-          const wl = widthOf(e.l, sc);
-          const sxl = wl >= 32 ? `(${l} | 0)` : `((${l} << ${32 - wl}) >> ${32 - wl})`;
-          return `((${sxl} >> Math.min(31, ${r})) >>> 0)`;
+        case '<<<': {
+          const l = `(${exprSrc(e.l, sc, W, S)})`,
+            r = `(${exprSrc(e.r, sc)})`;
+          return `((${r}) >= 32 ? 0 : (((${l} << ${r}) & ${m}) >>> 0))`;
         }
-        case '+':
-          return `((${l} + ${r}) >>> 0)`;
-        case '-':
-          return `((${l} - ${r}) >>> 0)`;
-        case '*':
-          return `(Math.imul(${l}, ${r}) >>> 0)`;
-        case '/':
-          return `((${r}) === 0 ? 0 : (Math.floor(${l} / ${r}) >>> 0))`;
-        case '%':
-          return `((${r}) === 0 ? 0 : ((${l} % ${r}) >>> 0))`;
+        case '>>': {
+          const l = `(${exprSrc(e.l, sc, W, S)})`,
+            r = `(${exprSrc(e.r, sc)})`;
+          return `((${r}) >= 32 ? 0 : (${l} >>> ${r}))`;
+        }
+        case '>>>': {
+          const l = `(${exprSrc(e.l, sc, W, S)})`,
+            r = `(${exprSrc(e.r, sc)})`;
+          if (!sx) return `((${r}) >= 32 ? 0 : (${l} >>> ${r}))`;
+          return `(((${numSrc(l, W, true)} >> Math.min(31, ${r})) & ${m}) >>> 0)`;
+        }
+        default: {
+          const l = `(${exprSrc(e.l, sc, W, S)})`,
+            r = `(${exprSrc(e.r, sc, W, S)})`;
+          switch (e.op) {
+            case '|':
+              return `((${l} | ${r}) >>> 0)`;
+            case '^':
+              return `((${l} ^ ${r}) >>> 0)`;
+            case '^~':
+            case '~^':
+              return `((~(${l} ^ ${r}) & ${m}) >>> 0)`;
+            case '&':
+              return `((${l} & ${r}) >>> 0)`;
+            case '+':
+              return `(((${l} + ${r}) & ${m}) >>> 0)`;
+            case '-':
+              return `(((${l} - ${r}) & ${m}) >>> 0)`;
+            case '*':
+              return `((Math.imul(${l}, ${r}) & ${m}) >>> 0)`;
+            case '/':
+              return `((${r}) === 0 ? 0 : ((Math.trunc(${numSrc(l, W, sx)} / ${numSrc(r, W, sx)}) & ${m}) >>> 0))`;
+            case '%':
+              return `((${r}) === 0 ? 0 : (((${numSrc(l, W, sx)} % ${numSrc(r, W, sx)}) & ${m}) >>> 0))`;
+          }
+          throw new Error('cannot compile operator: ' + e.op);
+        }
       }
-      throw new Error('cannot compile operator: ' + e.op);
+      break;
     }
     case 'cond':
-      return `((${exprSrc(e.c, sc)}) !== 0 ? (${exprSrc(e.t, sc)}) : (${exprSrc(e.f, sc)}))`;
+      return `((${exprSrc(e.c, sc)}) !== 0 ? (${exprSrc(e.t, sc, W, S)}) : (${exprSrc(e.f, sc, W, S)}))`;
     case 'concat': {
       let src = '0';
       for (const p of e.parts) {
@@ -145,8 +186,14 @@ function exprSrc(e: RtExpr, sc: CompileScope): string {
       }
       return src;
     }
-    case 'call':
-      return `K.fn[${JSON.stringify(e.name)}](${e.args.map((a) => exprSrc(a, sc)).join(', ')})`;
+    case 'call': {
+      const fd = sc.design.functions.get(e.name);
+      const args = e.args.map((a, i) => {
+        const fw = fd?.inputs[i]?.width ?? 32;
+        return exprSrc(a, sc, Math.max(fw, widthOf(a, sc)), signedOf(a, sc));
+      });
+      return `K.fn[${JSON.stringify(e.name)}](${args.join(', ')})`;
+    }
     case 'sys':
       if (e.name === 'time') return `(K.time >>> 0)`;
       throw new Error('unsupported system function: $' + e.name);
@@ -154,18 +201,37 @@ function exprSrc(e: RtExpr, sc: CompileScope): string {
   throw new Error('cannot compile: ' + (e as { type?: string })?.type);
 }
 
-function widthOf(e: RtExpr, sc: CompileScope): number {
-  return exprWidth(e, { design: sc.design, LW: sc.locals });
-}
-
-export function compileExpr(e: RtExpr, design: Design): CompiledExpr {
-  const src = exprSrc(e, { design });
+export function compileExpr(e: RtExpr, design: Design, W?: number, S?: boolean): CompiledExpr {
+  const src = exprSrc(e, { design }, W, S);
   // eslint-disable-next-line no-new-func
   return new Function('S', 'M', 'K', `"use strict"; return (${src});`) as CompiledExpr;
 }
 
-function caseCondSrc(kind: Case['kind'], subjVar: string, item: RtExpr, sc: CompileScope): string {
-  const v = exprSrc(item, sc);
+/** static context of a case statement: subject and items share width and sign */
+function caseCtxOf(
+  s: { subject: RtExpr; items: { exprs: RtExpr[] | null }[] },
+  sc: CompileScope,
+): [number, boolean] {
+  let w = widthOf(s.subject, sc);
+  let sg = signedOf(s.subject, sc);
+  for (const item of s.items) {
+    for (const it of item.exprs ?? []) {
+      w = Math.max(w, widthOf(it, sc));
+      sg = sg && signedOf(it, sc);
+    }
+  }
+  return [w, sg];
+}
+
+function caseCondSrc(
+  kind: Case['kind'],
+  subjVar: string,
+  item: RtExpr,
+  sc: CompileScope,
+  cw: number,
+  cs: boolean,
+): string {
+  const v = exprSrc(item, sc, cw, cs);
   if (kind === 'case' || item.type !== 'num') return `${subjVar} === (${v})`;
   const n = item as Num;
   let dc = (n.zmask ?? 0) >>> 0;
@@ -188,7 +254,8 @@ function fnStmtSrc(s: RtStmt, sc: CompileScope, fname: string): string {
     }
     case 'case': {
       const subj = `_s${genSym++}`;
-      let src = `{ const ${subj} = (${exprSrc(s.subject, sc)});\n`;
+      const [cw, cs] = caseCtxOf(s, sc);
+      let src = `{ const ${subj} = (${exprSrc(s.subject, sc, cw, cs)});\n`;
       let first = true;
       let dflt = '';
       for (const item of s.items) {
@@ -196,7 +263,9 @@ function fnStmtSrc(s: RtStmt, sc: CompileScope, fname: string): string {
           dflt = fnStmtSrc(item.body, sc, fname);
           continue;
         }
-        const cond = item.exprs.map((e) => `(${caseCondSrc(s.kind, subj, e, sc)})`).join(' || ');
+        const cond = item.exprs
+          .map((e) => `(${caseCondSrc(s.kind, subj, e, sc, cw, cs)})`)
+          .join(' || ');
         src += `${first ? 'if' : 'else if'} (${cond}) {\n${fnStmtSrc(item.body, sc, fname)}\n}\n`;
         first = false;
       }
@@ -209,7 +278,21 @@ function fnStmtSrc(s: RtStmt, sc: CompileScope, fname: string): string {
         throw new Error(`function assigns to non-local: ${name}`);
       const w = sc.locals[name];
       const tgt = `L[${JSON.stringify(name)}]`;
-      const v = `(${exprSrc(s.expr, sc)})`;
+      // assignment context: max(RHS self width, target width), sign from the RHS
+      let tw = w;
+      if (s.lv.sel) {
+        try {
+          if (s.lv.sel.type === 'bit') tw = 1;
+          else if (s.lv.sel.type === 'part') {
+            const c = new Map<string, number>();
+            tw = evalConst(s.lv.sel.msb, c) - evalConst(s.lv.sel.lsb, c) + 1;
+          } else if (s.lv.sel.type === 'plus') tw = evalConst(s.lv.sel.width, new Map());
+        } catch {
+          tw = w;
+        }
+      }
+      const aw = Math.max(widthOf(s.expr, sc), tw);
+      const v = `(${exprSrc(s.expr, sc, aw, signedOf(s.expr, sc))})`;
       if (!s.lv.sel) return `${tgt} = ((${v}) & ${lit(maskOf(w))}) >>> 0;`;
       if (s.lv.sel.type === 'bit') {
         const i = `(${exprSrc(s.lv.sel.idx, sc)})`;

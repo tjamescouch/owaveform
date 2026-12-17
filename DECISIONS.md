@@ -221,3 +221,32 @@ aren't relitigated:
   truncation at named-signal boundaries — because that is what the kernel does
   and what the emitted Verilog reproduces in both simulators. Nets wider than
   32 are out of scope until the kernel's wide-value story extends to synth.
+
+## D15 — Context-determined width calculus, everywhere at once (2026-12-16)
+
+Stage 1's differential digging (D14) proved the kernel's "evaluate wide,
+reinterpret at static width" signed model wrong outside the all-32-bit shape,
+and Icarus is the oracle. Rather than patch the two known repros, all three
+evaluators (interpreted `evalExpr`, four-state `eval4`, compiled `exprSrc`)
+now thread one context through every expression per IEEE 1364-2005 §5.4/5.5:
+
+- A **context group** — assignment RHS with its LHS width, both comparison
+  operands, a case subject with its items, a function argument with its
+  formal — evaluates at the group's width `W` (max of self-determined widths,
+  capped at 32) and signedness `S` (signed only when every operand is).
+  Self-determined boundaries (shift counts, concat parts, reductions,
+  logical operands, indices, conditions) start fresh groups.
+- **Leaves extend into the group**: sign-extend when `S`, zero-extend
+  otherwise; an x sign bit extends as x in `eval4`. Narrow contexts wrap
+  before `>>`, `/`, `%` and friends. Division becomes signed (truncating) in
+  signed contexts.
+- The group calculus lives once in `eval.ts` (`selfWidth`/`selfSigned`/
+  `assignCtx`/`caseCtx`, cached per node in WeakMaps) and is exported;
+  `packages/synth` uses the same functions and builds each group's cells on
+  nets declared at `(W, S)`, so one assign per cell makes both simulators
+  read the netlist identically. The narrow-signed `SynthError` from stage 1
+  is lifted; the stage-1 `cast` cell becomes a plain extension copy.
+- Checks: directed Icarus differentials (`kernel/test/signed-width.test.ts`),
+  the new frozen diffuzz signed-mode corpus (s-seeds 2001–2100; the default
+  and x-mode random streams are draw-for-draw unchanged, verified
+  byte-identical), and new narrow-signed round-trip fixtures in synth.

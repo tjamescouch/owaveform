@@ -1,8 +1,8 @@
 // Netlist -> Verilog. Every cell becomes one continuous assign to an
 // exactly-declared wire, so Icarus and our kernel apply identical width
 // and signedness rules to each operation (the declared operand widths and
-// signedness ARE the IR's); named signals truncate on assignment, matching
-// the kernel's evaluate-wide/store-masked semantics.
+// signedness ARE the IR's); named signals truncate on assignment, as the
+// LRM assignment rules make both simulators do.
 import type { Cell, Netlist } from './ir.js';
 
 function range(width: number): string {

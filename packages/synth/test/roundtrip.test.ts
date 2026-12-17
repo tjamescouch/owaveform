@@ -179,6 +179,60 @@ const fixtures: Fixture[] = [
       endmodule`,
     opts: { cycles: 200 },
   },
+  {
+    name: 'narrow signed datapath (stage 2: context-determined widths)',
+    dut: `
+      module nsig(a, b, u, y, p, z, c);
+        input signed [15:0] a, b;
+        input [15:0] u;
+        output signed [31:0] y, p, z;
+        output c;
+        assign y = a + b;
+        assign p = (a * b) >>> 1;
+        assign z = a + u;
+        assign c = a < b;
+      endmodule`,
+    tb: `
+      module tb;
+        reg signed [15:0] a, b;
+        reg [15:0] u;
+        wire signed [31:0] y, p, z;
+        wire c;
+        nsig dut(.a(a), .b(b), .u(u), .y(y), .p(p), .z(z), .c(c));
+        initial begin
+          a = -200; b = -200; u = 3;
+          #1 $display("SAMPLE 0: y=%0d p=%0d z=%0d c=%0d", y, p, z, c);
+          a = -200; b = 100;
+          #1 $display("SAMPLE 1: y=%0d p=%0d z=%0d c=%0d", y, p, z, c);
+          a = 251; b = 251; u = 65535;
+          #1 $display("SAMPLE 2: y=%0d p=%0d z=%0d c=%0d", y, p, z, c);
+          #1 $finish;
+        end
+      endmodule`,
+  },
+  {
+    name: 'narrow unsigned context wraps before a right shift',
+    dut: `
+      module wrap8(a, b, y);
+        input [7:0] a, b;
+        output [7:0] y;
+        reg [7:0] y;
+        always @(*) y = (a + b) >> 1;
+      endmodule`,
+    tb: `
+      module tb;
+        reg [7:0] a, b;
+        wire [7:0] y;
+        wrap8 dut(.a(a), .b(b), .y(y));
+        initial begin
+          a = 200; b = 200;
+          #1 $display("SAMPLE 0: y=%0d", y);
+          a = 3; b = 4;
+          #1 $display("SAMPLE 1: y=%0d", y);
+          #1 $finish;
+        end
+      endmodule`,
+  },
 ];
 
 function emitted(f: Fixture): string {
@@ -245,11 +299,11 @@ describe('outside the subset fails loudly, never silently', () => {
     ).toThrowError(/casez/);
   });
 
-  it('rejects narrow signed signals (kernel reads them zero-extended)', () => {
+  it('rejects signals wider than 32 bits', () => {
     expect(
-      synth(`module t(a, y); input signed [15:0] a; output signed [31:0] y;
-        assign y = a + a; endmodule`),
-    ).toThrowError(/narrower than 32 bits/);
+      synth(`module t(a, y); input [39:0] a; output [39:0] y;
+        assign y = a; endmodule`),
+    ).toThrowError(/wider than 32 bits/);
   });
 
   it('rejects double drivers', () => {

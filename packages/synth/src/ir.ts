@@ -1,9 +1,9 @@
 // The stage-1 netlist IR (ROADMAP stage 1, D14): a word-level netlist of
 // single-operation cells, produced from the kernel's elaborated Design and
-// re-emittable as Verilog. Semantics follow the kernel: arithmetic is
-// evaluated in 32-bit two's complement and truncated only at named-signal
-// boundaries, which is also what the emitted Verilog makes both our kernel
-// and Icarus do.
+// re-emittable as Verilog. Semantics follow the kernel's context-determined
+// width calculus (IEEE 1364-2005 §5.4/5.5): each context group's cells live
+// on nets declared at the group's width and signedness, so one assign per
+// cell makes both our kernel and Icarus evaluate the netlist identically.
 
 /** A single-bit-exact value carrier. Generated nets are named n<id> on emit. */
 export interface Net {
@@ -31,10 +31,10 @@ export type Cell =
   | { kind: 'repl'; count: number; part: number; partWidth: number; out: number }
   /** asynchronous memory read port */
   | { kind: 'memrd'; mem: string; addr: number; out: number }
-  /** width/signedness reinterpretation: emitted as an assign to a wire
-   * declared at the out net's width and signedness. Placed exactly where
-   * the kernel reinterprets values at static expression width: relational
-   * operands when both sides are signed, and the left operand of >>>. */
+  /** width extension by plain copy: an assign onto a wire declared at the
+   * out net's width and signedness. Sign-extends when the source is signed
+   * (signed contexts), zero-extends when it is unsigned; a signed source
+   * entering an unsigned context goes through a concat cell instead. */
   | { kind: 'cast'; a: number; out: number };
 
 export interface Dff {
