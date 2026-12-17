@@ -239,6 +239,68 @@ export const fixtures: Fixture[] = [
       endmodule`,
   },
   {
+    name: 'reset and ROM constants obey the assignment context (F8)',
+    dut: `
+      module cctx(clk, rst, y, u, m0);
+        input clk, rst;
+        output signed [7:0] y;
+        output [7:0] u;
+        output signed [15:0] m0;
+        reg signed [7:0] y;
+        reg [7:0] u;
+        reg signed [15:0] m [0:1];
+        initial m[0] = -8'sd3;
+        assign m0 = m[0];
+        always @(posedge clk or posedge rst) begin
+          if (rst) begin
+            y <= -4'sd3;
+            u <= ~4'd0;
+          end else begin
+            y <= y;
+            u <= u;
+          end
+        end
+      endmodule`,
+    tb: `
+      module tb;
+        reg clk, rst;
+        wire signed [7:0] y;
+        wire [7:0] u;
+        wire signed [15:0] m0;
+        cctx dut(.clk(clk), .rst(rst), .y(y), .u(u), .m0(m0));
+        always #1 clk = ~clk;
+        initial begin
+          clk = 0; rst = 1;
+          #3 rst = 0;
+          #2 $display("Y %0d U %0d M0 %0d", y, u, m0);
+          $finish;
+        end
+      endmodule`,
+  },
+  {
+    name: 'user signals named like generated nets (F2) and undriven reads (F5)',
+    dut: `
+      module nn(a, y, w);
+        input [7:0] a;
+        output [7:0] y, w;
+        wire [7:0] n2 = a + 8'd1;
+        wire [7:0] u;
+        assign y = n2 * 8'd2;
+        assign w = u | 8'hf0;
+      endmodule`,
+    tb: `
+      module tb;
+        reg [7:0] a;
+        wire [7:0] y, w;
+        nn dut(.a(a), .y(y), .w(w));
+        initial begin
+          a = 8'd4;
+          #1 $display("Y %0d W %b", y, w);
+          $finish;
+        end
+      endmodule`,
+  },
+  {
     name: 'reduction operators feed a datapath',
     dut: `
       module reduce(a, b, y);

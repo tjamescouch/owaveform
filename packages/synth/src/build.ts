@@ -1,6 +1,9 @@
 // Elaborated Design -> Netlist (ROADMAP stage 1). The width/signedness
 // calculus is the kernel's own context-determined calculus (D14:
-// single-sourced via selfWidth/selfSigned/assignCtx/caseCtx). Each context
+// single-sourced via selfWidth/selfSigned/assignCtx/caseCtx). Equivalence
+// with the source holds for resolved (0/1) control conditions: an x
+// condition behaves differently under if than under the mux it lowers to
+// (D17). Each context
 // group builds cells at the group's width and signedness; leaves extend
 // into their context exactly as the evaluators do, so the emitted netlist
 // means the same thing to our kernel, to Icarus, and to the original.
@@ -282,7 +285,14 @@ function execEdge(b: Builder, proc: ProcDef): void {
       const sig = b.design.signals.get(st.lv.name);
       if (!sig) throw new SynthError(`reset of unknown signal '${st.lv.name}'`);
       try {
-        resetVals.set(st.lv.name, (evalConst(st.expr, NO_PARAMS) & maskOf(sig.width)) >>> 0);
+        // the constant still obeys the assignment context: -4'sd3 into an
+        // 8-bit register sign-extends before masking, ~4'd0 inverts at the
+        // target width (F8)
+        const [rw, rs] = assignCtx(st.lv as RtLValue, st.expr, b.wctx);
+        resetVals.set(
+          st.lv.name,
+          (evalConst(st.expr, NO_PARAMS, undefined, rw, rs) & maskOf(sig.width)) >>> 0,
+        );
       } catch {
         throw new SynthError(`non-constant reset value for '${st.lv.name}'`);
       }
@@ -431,6 +441,8 @@ function hasXZ(e: RtExpr): boolean {
     const sub = (e as unknown as Record<string, RtExpr>)[k];
     if (sub && hasXZ(sub)) return true;
   }
+  const parts = (e as unknown as { parts?: RtExpr[] }).parts;
+  if (parts) for (const p of parts) if (hasXZ(p)) return true;
   return false;
 }
 
@@ -448,7 +460,9 @@ function romInit(
     let idx: number, value: number;
     try {
       idx = evalConst(s.lv.sel.idx, NO_PARAMS);
-      value = evalConst(s.expr, NO_PARAMS);
+      // evaluated in the assignment context, like every other write (F8)
+      const [vw, vs] = assignCtx(s.lv as RtLValue, s.expr, { design });
+      value = evalConst(s.expr, NO_PARAMS, undefined, vw, vs);
     } catch {
       throw new SynthError(`non-constant initial write to '${s.lv.name}'`);
     }
@@ -490,6 +504,21 @@ export function synthesize(design: Design): Netlist {
   for (const f of b.dffs)
     if (wires.has(f.q)) throw new SynthError(`'${f.q}' has both a comb driver and a flop`);
 
+  // signals read by cells but never driven, flopped, or declared as ports
+  // still need declarations in the emitted module (F5)
+  const declared = new Set<string>([...wires.keys(), ...b.dffs.map((f) => f.q)]);
+  for (const sig of design.signals.values()) if (sig.dir) declared.add(sig.name);
+  const externs = [];
+  const seen = new Set<string>();
+  for (const c of b.cells) {
+    const name = c.kind === 'sig' || c.kind === 'slice' || c.kind === 'bitsel' ? c.name : null;
+    if (!name || declared.has(name) || seen.has(name)) continue;
+    seen.add(name);
+    const s = design.signals.get(name);
+    if (!s) throw new SynthError(`unknown signal '${name}'`);
+    externs.push({ name, width: s.width, signed: s.signed, reg: s.kind === 'reg' });
+  }
+
   const ports = [];
   for (const name of design.order) {
     const s = design.signals.get(name)!;
@@ -508,6 +537,7 @@ export function synthesize(design: Design): Netlist {
       const s = design.signals.get(f.q)!;
       return { name: f.q, width: s.width, signed: s.signed };
     }),
+    externs,
     memories: [...design.memories.values()].map((m) => ({
       name: m.name,
       width: m.width,

@@ -118,8 +118,10 @@ export function constFold(nl: Netlist): Netlist {
         const sx = N[c.out].signed;
         const na = N[c.a],
           nb = N[c.b];
-        const an = na.signed && na.width < 32 ? signExtend(l, na.width) : l;
-        const bn = nb.signed && nb.width < 32 ? signExtend(r, nb.width) : r;
+        // signExtend handles width 32 itself (v | 0) -- a `width < 32`
+        // guard here read 32-bit signed negatives as huge unsigned (F7)
+        const an = na.signed ? signExtend(l, na.width) : l;
+        const bn = nb.signed ? signExtend(r, nb.width) : r;
         switch (c.op) {
           case '&&':
             return K(l !== 0 && r !== 0 ? 1 : 0);

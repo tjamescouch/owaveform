@@ -74,6 +74,13 @@ export interface RegDecl {
   signed: boolean;
 }
 
+export interface ExternDecl {
+  name: string;
+  width: number;
+  signed: boolean;
+  reg: boolean;
+}
+
 export interface MemDecl {
   name: string;
   width: number;
@@ -90,6 +97,9 @@ export interface Netlist {
   /** named signals driven combinationally (assign / single-assign @(*)) */
   wires: { name: string; width: number; signed: boolean; drive: number }[];
   regs: RegDecl[];
+  /** signals read by cells but never driven or flopped: declared so the
+   * emitted module is legal, with the original wire/reg kind (F5) */
+  externs: ExternDecl[];
   memories: MemDecl[];
   nets: Net[];
   cells: Cell[];

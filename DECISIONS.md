@@ -272,3 +272,18 @@ differential and cheap:
   (canonical two-edge shape only) and reduction operators joined the
   subset to make the corpus synthesizable, and x/z literals now fail
   loudly instead of folding silently.
+
+## D17 — Synthesis equivalence is stated for resolved control (2026-12-16)
+
+Review finding F1: `if` with an x condition takes the else branch in
+Verilog simulation, while the mux a netlist lowers it to merges the two
+branches bitwise, and a memory-write enable derived from `!cond` is x
+rather than true. This is the classic simulation/synthesis mismatch, not
+a bug the netlist can fix: hardware has no x, and every synthesis flow
+exhibits it. So the round-trip guarantee is scoped, not repaired: the
+emitted netlist is trace-equivalent to the original once control
+conditions evaluate to 0 or 1 (for example, after reset settles —
+diffuzz's x-mode duts are excluded from pass fuzzing for this reason).
+Designs whose visible behaviour depends on x control are outside the
+synthesizable subset's contract, loudly so where we can detect it (x/z
+literals are a SynthError) and documented here where we cannot.

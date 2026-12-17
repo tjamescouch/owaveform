@@ -87,6 +87,16 @@ describe('outside the subset fails loudly, never silently', () => {
     ).toThrowError(/x\/z digits/);
   });
 
+  it('rejects x/z digits hiding inside a reset concatenation (F11)', () => {
+    expect(
+      synth(`module t(clk, rst, y); input clk, rst; output [7:0] y; reg [7:0] y;
+        always @(posedge clk or posedge rst) begin
+          if (rst) y <= {4'bxxxx, 4'd3};
+          else y <= y + 8'd1;
+        end endmodule`),
+    ).toThrowError(/not constant register resets|x\/z/);
+  });
+
   it('rejects a two-edge process that is not the canonical reset shape', () => {
     expect(
       synth(`module t(clk, rst, y); input clk, rst; output [3:0] y; reg [3:0] y;

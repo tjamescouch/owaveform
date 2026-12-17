@@ -19,7 +19,17 @@ function literal(value: number, width: number, signed: boolean): string {
 }
 
 export function emitVerilog(nl: Netlist): string {
-  const n = (id: number): string => `n${id}`;
+  // generated net names must not collide with the design's own (F2)
+  const named = [
+    ...nl.ports.map((p) => p.name),
+    ...nl.regs.map((r) => r.name),
+    ...nl.wires.map((w) => w.name),
+    ...nl.externs.map((x) => x.name),
+    ...nl.memories.map((m) => m.name),
+  ];
+  let prefix = 'n';
+  while (named.some((t) => new RegExp(`^${prefix}\\d+$`).test(t))) prefix += '_';
+  const n = (id: number): string => `${prefix}${id}`;
   const lines: string[] = [];
   lines.push(`module ${nl.name}(${nl.ports.map((p) => p.name).join(', ')});`);
 
@@ -28,6 +38,8 @@ export function emitVerilog(nl: Netlist): string {
   for (const r of nl.regs) lines.push(decl('reg', r.width, r.signed, r.name));
   for (const w of nl.wires)
     if (!portNames.has(w.name)) lines.push(decl('wire', w.width, w.signed, w.name));
+  // signals that are read but never driven keep their declarations (F5)
+  for (const x of nl.externs) lines.push(decl(x.reg ? 'reg' : 'wire', x.width, x.signed, x.name));
   for (const m of nl.memories)
     lines.push(
       `  reg ${m.signed ? 'signed ' : ''}${range(m.width)}${m.name} [${m.base}:${m.base + m.size - 1}];`,

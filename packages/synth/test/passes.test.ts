@@ -45,6 +45,23 @@ describe('passes preserve fixture behaviour bit for bit', () => {
   }
 });
 
+describe('constFold handles 32-bit signed operands (F7)', () => {
+  it('-1 < 0 folds to 1', () => {
+    const src = `module d(y, z, ge); output y, z, ge;
+      assign y = -1 < 0;
+      assign z = -32'sd7 / 32'sd2 == -32'sd3;
+      assign ge = 32'sd0 >= -1;
+    endmodule`;
+    const nl = constFold(synthesize(elaborate(parse(src))));
+    const tb = `module tb; wire y, z, ge; d dut(.y(y), .z(z), .ge(ge));
+      initial begin #1 $display("Y %0d Z %0d GE %0d", y, z, ge); $finish; end endmodule`;
+    const r = simulate(elaborate(parse(emitVerilog(nl) + tb)));
+    expect(r.output).toEqual(['Y 1 Z 1 GE 1']);
+    // and they really folded: no compare cells survive
+    expect(nl.cells.filter((c) => c.kind === 'bin').length).toBe(0);
+  });
+});
+
 describe('passes actually shrink the netlists', () => {
   it('cse shares the repeated acc + prod in the FSM', () => {
     const fsm = fixtures.find((f) => f.name.includes('FSM'))!;
