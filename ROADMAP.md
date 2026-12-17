@@ -63,10 +63,21 @@ Each stage is useful on its own; none requires the next.
    them, 60/60 synthesizable) agree trace-for-trace among original RTL,
    raw netlist, and optimized netlist. On the seven sel2rtl artifacts
    optimize removes 6–18% of cells (block4: 1823 → 1499).
-4. **Technology mapping.** Cells → gates → k-input LUTs (FlowMap is
-   polynomial and well-trodden). Emit Yosys-compatible JSON here and
-   nextpnr — which runs as WASM — can place-and-route for a real iCE40
-   without us writing a placer. This is the escape hatch to hardware.
+4. **Technology mapping** _(LUT networks done, 2026-12-17)_. The word
+   netlist lowers to 4-input LUTs and per-bit flops
+   (`packages/synth/src/techmap.ts`), re-implementing the kernel's width
+   calculus at the bit level; two backends from one mapped network
+   (`mapped.ts`): structural Verilog over simulation primitives, and
+   Yosys-format JSON over the ECP5 cells (`LUT4`, `TRELLIS_FF`) that
+   nextpnr-ecp5 places. The check is the house rule: every in-subset
+   fixture simulates bit-identically against the original in our kernel
+   and in Icarus, and the diffuzz corpora hold as refinement (mapped
+   flops power up at REGSET like a configured ECP5, so defined RTL bits
+   must match exactly and x bits constrain nothing -- D18). Memories
+   (DP16KD) and DSP multipliers (MULT18X18D) are stage 4.5: until they
+   land, designs with memories reach hardware through the yosys
+   `synth_ecp5` flow, which the board Makefile in sel2rtl drives; the
+   multiplier maps today as a shift-add array.
 5. **Timing and resources in the viewer.** Static timing on the mapped
    netlist is graph traversal with cell delays. The browser feature nothing
    else offers: paste RTL, see LUT/FF/DSP counts and the critical path,
@@ -79,7 +90,11 @@ Each stage is useful on its own; none requires the next.
 ## The demo this is for
 
 A network trained in sel, compiled to fixed point by sel2rtl, synthesized by
-owaveform, running on an $8 iCE40 board. The sequential MAC engine
+owaveform, running on FPGA hardware. The first board is the iCESugar-Pro
+(ECP5 LFE5U-25F, landing ~mid-January): sel2rtl's `boards/icesugar-pro`
+already holds the UART-wrapped transformer block, verified bit-for-bit
+against the Python reference in both simulators before any bitstream
+exists, plus the LPF and the yosys/nextpnr flow for the burn itself. The sequential MAC engine
 (memories + FSM, one MAC per cycle) is already the right architecture for an
 UP5K's 8 DSPs and SPRAM — the unrolled combinational style never was. Every
 layer of that stack differentially verified, every layer ours.

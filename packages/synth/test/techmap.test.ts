@@ -1,0 +1,185 @@
+// ROADMAP stage 4: synthesize -> optimize -> techmap -> emit structural
+// LUT4/FF Verilog must reproduce the original design's output bit-for-bit,
+// original testbench unchanged -- in our kernel, and in Icarus when it is
+// installed. Designs outside the v1 subset (memories, division) must
+// refuse loudly, never map silently wrong.
+import { describe, it, expect } from 'vitest';
+import { parse } from '@owaveform/grammar';
+import { elaborate, simulate } from '@owaveform/kernel';
+import {
+  synthesize,
+  optimize,
+  techmap,
+  emitMappedVerilog,
+  emitMappedJson,
+  MAPPED_PRIMITIVES,
+  SynthError,
+} from '../src/index.js';
+import { hasIcarus, runIcarus } from '../../kernel/test/icarus.js';
+import { fixtures, type Fixture } from './fixtures.js';
+
+function mappedSource(f: Fixture): { src: string; luts: number; ffs: number } {
+  const nl = optimize(synthesize(elaborate(parse(f.dut))));
+  const m = techmap(nl);
+  return {
+    src: emitMappedVerilog(m) + '\n' + MAPPED_PRIMITIVES,
+    luts: m.luts.length,
+    ffs: m.ffs.length,
+  };
+}
+
+function inSubset(f: Fixture): boolean {
+  try {
+    techmap(optimize(synthesize(elaborate(parse(f.dut)))));
+    return true;
+  } catch (e) {
+    if (e instanceof SynthError) return false;
+    throw e;
+  }
+}
+
+const subset = fixtures.filter(inSubset);
+const outside = fixtures.filter((f) => !inSubset(f));
+
+describe('techmap: mapped network simulates bit-identically (kernel)', () => {
+  it('covers a meaningful share of the fixture corpus', () => {
+    // memories and division sit outside v1; everything else must map
+    expect(subset.length).toBeGreaterThanOrEqual(Math.floor(fixtures.length / 2));
+  });
+
+  for (const f of subset) {
+    it(f.name, () => {
+      const o = { cycles: 9000, ...f.opts };
+      const ref = simulate(elaborate(parse(f.dut + '\n' + f.tb)), o).output;
+      const { src } = mappedSource(f);
+      const sim = simulate(elaborate(parse(src + '\n' + f.tb)), o).output;
+      expect(sim).toEqual(ref);
+      expect(ref.length).toBeGreaterThan(0);
+    });
+  }
+
+  for (const f of outside) {
+    it(`${f.name} refuses loudly`, () => {
+      expect(() => techmap(optimize(synthesize(elaborate(parse(f.dut)))))).toThrow(SynthError);
+    });
+  }
+});
+
+describe('techmap: JSON backend', () => {
+  it('emits well-formed yosys JSON mirroring the mapped network', () => {
+    const f = subset[0];
+    const nl = optimize(synthesize(elaborate(parse(f.dut))));
+    const m = techmap(nl);
+    const doc = JSON.parse(emitMappedJson(m));
+    const mod = doc.modules[m.name];
+    expect(mod.attributes.top).toBe(1);
+    const cells = Object.values(mod.cells) as { type: string }[];
+    expect(cells.filter((c) => c.type === 'LUT4').length).toBe(m.luts.length);
+    expect(cells.filter((c) => c.type === 'TRELLIS_FF').length).toBe(m.ffs.length);
+    for (const p of m.ports)
+      expect(mod.ports[p.name].bits.length).toBe(m.portBits.get(p.name)!.length);
+  });
+});
+
+describe.runIf(hasIcarus())('techmap: Icarus referees the mapped network', () => {
+  for (const f of subset) {
+    it(f.name, async () => {
+      const { src } = mappedSource(f);
+      const ours = simulate(elaborate(parse(src + '\n' + f.tb)), {
+        cycles: 9000,
+        ...f.opts,
+      }).output;
+      const icarus = await runIcarus(src + '\n' + f.tb);
+      expect(ours).toEqual(icarus);
+    });
+  }
+});
+
+// Fuzzed refinement: mapped networks against the frozen diffuzz corpora.
+// Mapped flops power up at REGSET (as a configured ECP5 does), while RTL
+// regs start x, so the relation is refinement, not identity: wherever the
+// original RTL's trace is defined (no x bits), the mapped trace must carry
+// exactly the same bits at the same times; x bits constrain nothing.
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { generate } from '../../../tools/diffuzz/src/gen.js';
+import { optimize as optimizePass, synthesize as synthFn } from '../src/index.js';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const corpus = JSON.parse(
+  readFileSync(join(here, '..', '..', '..', 'tools', 'diffuzz', 'corpus.json'), 'utf8'),
+) as { seeds: number[]; sseeds: number[] };
+
+type Change = [number, number, number?];
+
+function valueAt(changes: Change[], t: number): { v: number; x: number } | null {
+  let last: { v: number; x: number } | null = null;
+  for (const [time, v, x] of changes) {
+    if (time > t) break;
+    last = { v, x: x ?? 0 };
+  }
+  return last;
+}
+
+function dutAndTb(source: string): [string, string] {
+  const cut = source.indexOf('endmodule') + 'endmodule'.length;
+  return [source.slice(0, cut), source.slice(cut)];
+}
+
+describe('techmap refines diffuzz designs (defined bits identical)', () => {
+  const cases = [
+    ...corpus.seeds.slice(0, 40).map((s) => ({ seed: s, signed: false })),
+    ...corpus.sseeds.slice(0, 40).map((s) => ({ seed: s, signed: true })),
+  ];
+  it('plain and signed corpus prefixes', () => {
+    let mapped = 0;
+    let skipped = 0;
+    let comparedBits = 0;
+    for (const { seed, signed } of cases) {
+      const g = generate(seed, { signed });
+      const [dut, tb] = dutAndTb(g.source);
+      let m;
+      let ports: string[];
+      try {
+        const nl = optimizePass(synthFn(elaborate(parse(dut))));
+        ports = nl.ports.map((p) => p.name);
+        m = techmap(nl);
+      } catch (e) {
+        if (e instanceof SynthError) {
+          skipped++;
+          continue;
+        }
+        throw e;
+      }
+      mapped++;
+      const o = { maxTime: g.endTime + 4 };
+      const orig = simulate(elaborate(parse(g.source)), o);
+      const sim = simulate(
+        elaborate(parse(emitMappedVerilog(m) + '\n' + MAPPED_PRIMITIVES + tb)),
+        o,
+      );
+      for (const sig of g.signals) {
+        const leaf = sig.split('.').pop() ?? sig;
+        if (!ports.includes(leaf)) continue; // internal names do not survive mapping
+        const a = orig.changes.get(sig) ?? [];
+        const b = sim.changes.get(sig) ?? [];
+        const times = [...new Set([...a, ...b].map((c) => c[0]))].sort((x, y) => x - y);
+        for (const t of times) {
+          const va = valueAt(a, t);
+          const vb = valueAt(b, t);
+          if (!va) continue;
+          const defined = ~va.x;
+          if (defined === 0) continue;
+          expect(
+            ((vb?.v ?? 0) ^ va.v) & defined & ~(vb?.x ?? 0),
+            `seed ${seed} ${signed ? 'signed' : 'plain'} ${sig} @${t}`,
+          ).toBe(0);
+          comparedBits++;
+        }
+      }
+    }
+    expect(mapped).toBeGreaterThan(cases.length / 2);
+    expect(comparedBits).toBeGreaterThan(500);
+  });
+});

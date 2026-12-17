@@ -287,3 +287,18 @@ diffuzz's x-mode duts are excluded from pass fuzzing for this reason).
 Designs whose visible behaviour depends on x control are outside the
 synthesizable subset's contract, loudly so where we can detect it (x/z
 literals are a SynthError) and documented here where we cannot.
+
+## D18: mapped primitives and power-up state (stage 4)
+
+The techmap backends share one mapped network but spell primitives
+differently: the simulation backend emits `OWF_LUT4`/`OWF_FF` models
+(numeric parameters, which both our kernel and Icarus elaborate), the
+JSON backend emits `LUT4`/`TRELLIS_FF` with nextpnr-ecp5's parameter
+spellings; INIT tables and connectivity are generated from the same
+structure, so what simulates is what gets placed. Mapped flops power up
+at their REGSET value, as ECP5's GSR leaves them after configuration --
+a deliberate 2-state deviation from RTL's pre-reset x, so the fuzz
+check is refinement: wherever the RTL trace is defined the mapped trace
+must match bit-for-bit; x bits constrain nothing. Without this, x from
+an uninitialized flop cycles through LUT truth-table lookups forever,
+which no configured FPGA exhibits.
