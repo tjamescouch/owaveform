@@ -1,6 +1,6 @@
 # owaveform — roadmap: from simulation to synthesis
 
-**Status (2026-12-16):** stages 1 and 2 shipped; stage 3 is next. The product plan
+**Status (2026-12-16):** stages 1–3 shipped; stage 4 (techmap) is next. The product plan
 (`plan.md`) is the historical record of v0.1 ("not a synthesis tool" was the
 honest v1 scope line); this file is the forward arc that supersedes it.
 Decisions land in `DECISIONS.md` as they are made; LRM deviations stay in
@@ -53,10 +53,16 @@ Each stage is useful on its own; none requires the next.
    corpus (s-seeds 2001–2100: mixed widths/signedness, unpadded comparisons,
    `>>>`, signed division). synth builds each context group's cells at the
    group's width and signedness, and the narrow-signed refusal is lifted.
-3. **Passes.** Constant folding, dead-cell sweep, common-subexpression
-   sharing. One pass per PR, each differentially fuzzed (diffuzz generates
-   the RTL; the pass must preserve its behaviour seed-for-seed). Payoff
-   beyond synthesis: the kernel can simulate the simplified netlist faster.
+3. **Passes** _(done, 2026-12-16)_. Constant folding, common-subexpression
+   sharing, dead-cell sweep (`packages/synth/src/passes.ts`), landed as one
+   verified unit rather than one per PR — the harness came first and all
+   three run under it. Each pass, and the composed `optimize`, must
+   preserve behaviour seed-for-seed: the round-trip fixtures simulate
+   bit-identically before and after, and diffuzz designs (plain and signed
+   corpora; async-reset flops and reductions joined the subset to admit
+   them, 60/60 synthesizable) agree trace-for-trace among original RTL,
+   raw netlist, and optimized netlist. On the seven sel2rtl artifacts
+   optimize removes 6–18% of cells (block4: 1823 → 1499).
 4. **Technology mapping.** Cells → gates → k-input LUTs (FlowMap is
    polynomial and well-trodden). Emit Yosys-compatible JSON here and
    nextpnr — which runs as WASM — can place-and-route for a real iCE40

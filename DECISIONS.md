@@ -250,3 +250,25 @@ now thread one context through every expression per IEEE 1364-2005 §5.4/5.5:
   the new frozen diffuzz signed-mode corpus (s-seeds 2001–2100; the default
   and x-mode random streams are draw-for-draw unchanged, verified
   byte-identical), and new narrow-signed round-trip fixtures in synth.
+
+## D16 — Pass discipline: same-net rewrites, trace-equality verification (2026-12-16)
+
+Stage 3's passes keep three invariants, chosen so verification stays
+differential and cheap:
+
+- **Passes never touch named signals** — ports, wires, regs, memories keep
+  their names and declarations; only generated cells and nets change. So
+  behaviour equivalence is checkable as per-signal change-trace equality
+  on any testbench, with no name mapping.
+- **constFold replaces a cell on its own out net** (a folded cell becomes a
+  `const` on the same net), so no rewiring, and downstream cells are
+  untouched; `cse` aliases nets forward and leaves orphans; `dce` is the
+  only pass that renumbers. `optimize = dce(cse(constFold(nl)))`.
+- **Verification is the stage-1 harness extended to fuzz**: fixtures must
+  $display identically before/after each pass, and diffuzz duts (plain +
+  signed corpora) must agree trace-for-trace among original RTL, raw
+  netlist and optimized netlist — which also extends the round-trip
+  guarantee itself from fixtures to fuzzed designs. Async-reset flops
+  (canonical two-edge shape only) and reduction operators joined the
+  subset to make the corpus synthesizable, and x/z literals now fail
+  loudly instead of folding silently.
