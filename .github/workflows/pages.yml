@@ -1,0 +1,57 @@
+name: pages
+
+# Deploy the single-file build to GitHub Pages so #src= share links work
+# anywhere: https://tjamescouch.github.io/owaveform/waveform.html
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Build single-file app
+        run: pnpm build:single
+
+      - name: Stage site
+        # Serve the simulator at both / and /waveform.html (the share links
+        # printed by sel2rtl's verify scripts use the latter).
+        run: |
+          mkdir -p site
+          cp dist/waveform.html site/waveform.html
+          cp dist/waveform.html site/index.html
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - id: deployment
+        uses: actions/deploy-pages@v4
