@@ -3,6 +3,7 @@
   "references": [
     { "path": "packages/grammar" },
     { "path": "packages/kernel" },
+    { "path": "packages/synth" },
     { "path": "packages/wave-view" },
     { "path": "packages/app" }
   ]

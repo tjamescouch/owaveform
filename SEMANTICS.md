@@ -42,7 +42,23 @@ documented here. The seed differential corpus lives in
 - **32-bit evaluation.** All expressions evaluate in 32-bit unsigned arithmetic and
   are masked to the LHS width on assignment and at sized literals / selects. Signals
   wider than 32 bits are select-only (see CPU-milestone additions).
-- **Unsigned only.** No `signed` arithmetic; relationals and division are unsigned.
+- **Signed support is partial, by static expression width** (updated 2026-12-16,
+  found while building `packages/synth` stage 1). Relationals with both operands
+  signed, and `>>>` with a signed left operand, reinterpret operand values at the
+  operand's _static_ expression width (`exprSigned`/`exprWidth`); signed memory
+  elements sign-extend on read (Icarus-matched). Everything else still evaluates
+  unsigned, which deviates from the LRM/Icarus in two known ways:
+  1. a signed _signal_ narrower than 32 bits is read zero-extended into `+ - *`
+     etc. (Icarus sign-extends: `a + b` with `reg signed [15:0] a = -200, b = -200`
+     gives 130672 here, -400 in Icarus);
+  2. where the LRM widens a context (narrow product under a 32-bit assignment),
+     the static-width reinterpretation at `>>>`/relationals can wrap values the
+     LRM would have kept (`(a * a) >>> 1` with `a = 16'sd251` gives -1268 here,
+     31500 in Icarus).
+     Division/modulo remain unsigned always. None of this bites designs whose signed
+     nets are all 32 bits wide (the sel2rtl shape). The planned repair is
+     context-determined widths per LRM; until then `packages/synth` refuses narrow
+     signed signals rather than bake either behaviour into a netlist silently.
 - **Division/modulo by zero** yield `0` instead of X. **Shifts ≥ 32** yield `0`.
 - **Out-of-range bit selects** use JavaScript shift semantics (count mod 32) instead
   of returning X. Out-of-range _memory_ reads return 0; out-of-range memory writes

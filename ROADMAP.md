@@ -40,21 +40,29 @@ Each stage is useful on its own; none requires the next.
    simulates bit-identically before and after the trip, original testbench
    unchanged. The width/signedness calculus is the kernel's own
    (`exprWidth`/`exprSigned`) — single-sourced, so the two can't drift.
-2. **Passes.** Constant folding, dead-cell sweep, common-subexpression
+2. **Kernel signed-width repair.** Stage 1's differential digging found the
+   kernel's signed support deviates from Icarus outside the all-32-bit shape
+   (narrow signed signals read zero-extended into arithmetic; static-width
+   reinterpretation where the LRM widens the context — see SEMANTICS.md,
+   2026-12-16 entry). The oracle is right: implement context-determined
+   widths in both evaluators, matched by diffuzz with signed narrow operands
+   added to the generator. Until then synth refuses narrow signed signals
+   loudly.
+3. **Passes.** Constant folding, dead-cell sweep, common-subexpression
    sharing. One pass per PR, each differentially fuzzed (diffuzz generates
    the RTL; the pass must preserve its behaviour seed-for-seed). Payoff
    beyond synthesis: the kernel can simulate the simplified netlist faster.
-3. **Technology mapping.** Cells → gates → k-input LUTs (FlowMap is
+4. **Technology mapping.** Cells → gates → k-input LUTs (FlowMap is
    polynomial and well-trodden). Emit Yosys-compatible JSON here and
    nextpnr — which runs as WASM — can place-and-route for a real iCE40
    without us writing a placer. This is the escape hatch to hardware.
-4. **Timing and resources in the viewer.** Static timing on the mapped
+5. **Timing and resources in the viewer.** Static timing on the mapped
    netlist is graph traversal with cell delays. The browser feature nothing
    else offers: paste RTL, see LUT/FF/DSP counts and the critical path,
    zero install, next to the waveforms.
-5. **The summit.** Browser-native place-and-route and an iCE40 bitstream
+6. **The summit.** Browser-native place-and-route and an iCE40 bitstream
    (the format is fully documented, thanks to IceStorm). Year-scale, not
-   week-scale; stages 1–4 do not wait for it, and WASM-nextpnr covers the
+   week-scale; stages 1–5 do not wait for it, and WASM-nextpnr covers the
    gap meanwhile.
 
 ## The demo this is for

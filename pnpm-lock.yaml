@@ -101,6 +101,22 @@ importers:
         specifier: ^2.1.9
         version: 2.1.9(jsdom@25.0.1)
 
+  packages/synth:
+    dependencies:
+      '@owaveform/grammar':
+        specifier: workspace:*
+        version: link:../grammar
+      '@owaveform/kernel':
+        specifier: workspace:*
+        version: link:../kernel
+    devDependencies:
+      typescript:
+        specifier: ^5.6.3
+        version: 5.9.3
+      vitest:
+        specifier: ^2.1.9
+        version: 2.1.9(jsdom@25.0.1)
+
   packages/vcd:
     devDependencies:
       typescript:

@@ -1,6 +1,15 @@
 export * from './types.js';
 export { elaborate, collectReads, collectWrites } from './elaborate.js';
-export { evalExpr, evalConst, exprWidth, maskOf, parity, caseMatches } from './eval.js';
+export {
+  evalExpr,
+  evalConst,
+  exprWidth,
+  exprSigned,
+  signExtend,
+  maskOf,
+  parity,
+  caseMatches,
+} from './eval.js';
 export { compileExpr, compileFunction } from './compile.js';
 export { Kernel } from './kernel.js';
 export { simulate } from './simulate.js';
