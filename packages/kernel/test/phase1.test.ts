@@ -246,7 +246,11 @@ describe('initial blocks, delays, system tasks', () => {
         end
       endmodule
     `);
-    expect(sim.output).toEqual(['x=5 t=0', 'x=7 t=10']);
+    expect(sim.output).toEqual([
+      // bare %d space-pads to the operand's decimal width (Icarus-matched)
+      'x=  5 t=0',
+      'x=  7 t=10',
+    ]);
     expect(sim.finished).toBe(true);
     expect(sim.endTime).toBe(15);
     const x = sim.trace.get('x')!;
@@ -349,7 +353,7 @@ describe('acceptance: N-stage pipelined multiplier + FSM (plan Phase 1 done-when
     const sim = run(SRC);
     expect(sim.finished).toBe(true);
     // posedges after reset release: t=5,7,...,23 — ten edges, state = 10 % 3 = 1
-    expect(sim.output).toEqual(['p=132 state=1']);
+    expect(sim.output).toEqual(['p=  132 state=1']);
     expect(sim.trace.get('dut.s0.acc_out')).toBeDefined();
     expect(sim.trace.get('p')![sim.endTime]).toBe(132);
   });

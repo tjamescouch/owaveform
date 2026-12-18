@@ -10,7 +10,9 @@ Verilog, press run, read waveforms.
 The honest pitch: **the fastest path from RTL idea to waveform on a screen** — for
 education, interview prep, quick experiments, and embedding in docs and blog posts.
 Not SystemVerilog-complete, not a Verilator replacement. And it no longer stops at
-simulation: **the same engine synthesizes** — the elaborated design lowers through
+simulation: **the same engine synthesizes** (the sel2rtl-shaped subset:
+registered datapaths; combinational processes with control flow are
+stage 3) — the elaborated design lowers through
 a word-level netlist to 4-input LUTs and flops, emitted both as structural Verilog
 and as the Yosys-format JSON that nextpnr places on a real FPGA, with every stage
 held to the simulator bit-for-bit ([the synthesis story](#synthesis-the-netlist-you-can-check)).
@@ -23,7 +25,8 @@ pasted straight into the editor — output matches Icarus Verilog exactly._
 
 ## Highlights
 
-- **Event-driven 4-state kernel** (~400k cycles/s) with X propagation —
+- **Event-driven 4-state kernel** (~400k cycles/s on an M3; slower
+  machines scale down) with X propagation —
   uninitialized regs read x, render red in the viewer, and answer "why is my
   output x?" honestly — plus parameters, hierarchy, memories, functions,
   `initial`/`#n` testbenches, tristate `inout` buses, `signed` arithmetic, and

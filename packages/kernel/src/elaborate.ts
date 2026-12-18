@@ -306,14 +306,22 @@ function instantiate(
     if (!scope.names.has(name)) scope.names.set(name, { kind: 'sig', flat });
   };
 
+  // Verilog-2001: in an ANSI port list, a bare identifier after a
+  // directed port inherits that port's direction, kind, range and sign
+  // (`input [7:0] a, b` makes b an 8-bit input). A bare name with no
+  // preceding directed port is an old-style port, resolved by the
+  // body's decl items as before.
+  let prevAnsi: (typeof mod.ports)[number] | null = null;
   for (const p of mod.ports) {
-    if (p.type === 'ansi')
+    const eff = p.type === 'ansi' ? p : prevAnsi;
+    if (p.type === 'ansi') prevAnsi = p;
+    if (eff && eff.type === 'ansi')
       declare(
         p.name,
-        p.dir,
-        p.kind,
-        rangeWidth(p.range, scope.params, scope.psigned, scope.pwidth),
-        !!p.signed,
+        eff.dir,
+        eff.kind,
+        rangeWidth(eff.range, scope.params, scope.psigned, scope.pwidth),
+        !!eff.signed,
       );
     else declare(p.name, null, null, 1);
   }

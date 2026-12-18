@@ -336,6 +336,27 @@ CASES['tristate bus handshake with case equality'] = `
     endmodule
   `;
 
+CASES['ANSI port list: bare names inherit the preceding direction and range'] = `
+  module adder(
+    input [7:0] a, b,
+    input cin,
+    output [8:0] sum, chk
+  );
+    assign sum = a + b + cin;
+    assign chk = sum ^ 9'h1ff;
+  endmodule
+  module tb;
+    reg [7:0] x, y;
+    wire [8:0] s, c;
+    adder u(.a(x), .b(y), .cin(1'b1), .sum(s), .chk(c));
+    initial begin
+      x = 8'd200; y = 8'd100;
+      #1 $display("s=%0d c=%0d", s, c);
+      $finish;
+    end
+  endmodule
+`;
+
 describe.skipIf(!hasIcarus())('differential: our kernel vs Icarus Verilog', () => {
   for (const [name, src] of Object.entries(CASES)) {
     it(name, () => {

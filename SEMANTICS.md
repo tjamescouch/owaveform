@@ -99,24 +99,40 @@ settle…`) and moves on instead of hanging.
 
 ## System tasks
 
-- `$display`/`$write` support `%d %0d %h %x %b %t` and `\n`/`\t`. **`%d` is not
-  width-padded** (Icarus pads to the operand's decimal width) — use `%0d` in
-  differential tests. `%d`/`%0d` of a signed operand prints signed decimal
-  (Icarus-matched); `%t`, `%h`, `%b` and unsigned operands print the bit
-  pattern. `$write` currently emits a full line, like `$display`.
+- `$display`/`$write` support `%d %h %x %b %o %c %s %t`, optional field
+  widths (`%3d`), `%0` for minimal width, and `\n`/`\t`. Padding is
+  Icarus-matched: bare `%d` space-pads to the operand's maximal decimal
+  width, `%h`/`%b`/`%o` zero-pad to the operand width, `%0…` strips to
+  minimal. `%d`/`%0d` of a signed operand prints signed decimal
+  (Icarus-matched). **`%t` stays minimal** (raw ticks, no `$timeformat`
+  padding — deviation). String literals as `$display` arguments are still
+  rejected by the grammar (`display-format.test.ts` holds all of this to
+  Icarus byte-for-byte). `$write` currently emits a full line, like
+  `$display`.
 - `$monitor` prints at the end of any time step in which a monitored argument value
   changed; `$time` in the argument list formats but does not trigger (LRM §17.1.4).
   One active monitor set per `$monitor` call; `$monitoron/off` are not implemented.
 - `$dumpfile`/`$dumpvars`/`$timeformat` are accepted and ignored. Unknown `$tasks`
   warn once and are ignored. `$display` inside functions is ignored.
 
-## Language subset boundary (grammar rejects these; deferred)
+## Language subset boundary (rejected today; deferred)
 
-- Replication `{N{…}}`, `generate`, `signed`, `real`, gates/UDPs, `specify`,
-  `task`, `for`/`while`/`repeat`/`forever` loops, `wait`, event control inside
-  statements (`@(posedge clk)` mid-block), intra-assignment delays (`a = #5 b`),
-  `defparam`, `integer`/`time` variable declarations, variable part-selects
-  (`a[i +: 8]`).
+An outside behavioural review (2026-12-18) re-measured this boundary;
+the list below is what actually rejects at HEAD. Replication,
+`generate`, `signed`, `for` loops, `integer` declarations, indexed
+part-selects and 2-D arrays, once listed here, are supported now.
+
+- `real`, gates/UDPs, `specify`, `task`, named blocks,
+  `while`/`repeat`/`forever` loops, `wait`, event control inside
+  statements (`repeat (n) @(posedge clk)` and friends), intra-assignment
+  delays (`a = #5 b`), `defparam`.
+- `$signed`/`$unsigned`, the power operator `**`, `<<<` as an operator,
+  concatenation on the left-hand side, string literals as expression
+  arguments.
+- Arithmetic is 32-bit: wider operands simulate but wide arithmetic
+  results are not LRM-complete (no 64-bit counters).
+- Rejections surface as raw parser errors today; friendlier
+  "`task` is not supported yet" messages are on the roadmap.
 - `inout` ports parse but are rejected at elaboration.
 - Part-selects on memories are rejected (read a word, then select).
 - Part-select bounds must be constant after parameter folding.

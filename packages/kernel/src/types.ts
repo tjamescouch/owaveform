@@ -144,34 +144,67 @@ export interface DisplayArg {
 }
 
 /**
- * Format a $display value (subset: %d %h %x %b %0d %t, \n \t escapes).
+ * Format a $display value (Icarus-matched subset: %d %h %x %b %o %c %s %t,
+ * optional field width, %0 for minimal width, \n \t escapes).
  * Unknown bits print like Icarus: all-x decimal is `x`, partial is `X`; hex
- * digits are `x` when the whole nibble is unknown, `X` when part of it is.
+ * digits are `x` when the whole group of bits is unknown, `X` when part is.
+ * Default widths match Icarus: %d space-pads to the operand's maximal
+ * decimal width, %h/%b/%o zero-pad to the operand width; %0 strips to
+ * minimal; an explicit count (%3d) right-justifies with spaces. %t stays
+ * minimal -- a documented deviation (raw ticks, no $timeformat).
  */
 export function formatDisplay(fmt: string, args: (DisplayArg | number)[]): string {
   let i = 0;
   return fmt
-    .replace(/%(0?)([dhxbt])/gi, (_m, _zero, conv) => {
+    .replace(/%(\d*)([dhxbocst])/gi, (_m, width: string, conv: string) => {
       const raw = args[i++] ?? 0;
       const a: DisplayArg = typeof raw === 'number' ? { v: raw, x: 0, w: 32 } : raw;
-      switch (conv.toLowerCase()) {
-        case 'h':
-        case 'x': {
-          if (!a.x) return a.v.toString(16);
-          let s = '';
-          for (let n = Math.ceil(a.w / 4) - 1; n >= 0; n--) {
-            const nib = Math.min(4, a.w - n * 4);
-            const xm = (a.x >>> (n * 4)) & ((1 << nib) - 1);
-            if (!xm) s += ((a.v >>> (n * 4)) & 0xf).toString(16);
-            else s += xm === (1 << nib) - 1 ? 'x' : 'X';
-          }
-          return s.replace(/^0+(?=.)/, '');
+      const c = conv.toLowerCase();
+      const minimal = width === '0';
+
+      // h/b/o print by bit-group; the group digit is x/X when unknown
+      const grouped = (bits: number): string => {
+        const digits = Math.ceil(a.w / bits);
+        let s = '';
+        for (let g = digits - 1; g >= 0; g--) {
+          const take = Math.min(bits, a.w - g * bits);
+          const mask = (1 << take) - 1;
+          const xm = (a.x >>> (g * bits)) & mask;
+          if (!xm) s += ((a.v >>> (g * bits)) & mask).toString(1 << bits);
+          else s += xm === mask ? 'x' : 'X';
         }
-        case 'b': {
-          if (!a.x) return a.v.toString(2);
-          let s = '';
-          for (let n = a.w - 1; n >= 0; n--) s += (a.x >>> n) & 1 ? 'x' : String((a.v >>> n) & 1);
-          return s.replace(/^0+(?=.)/, '');
+        return minimal ? s.replace(/^0+(?=.)/, '') : s;
+      };
+
+      let s: string;
+      switch (c) {
+        case 'h':
+        case 'x':
+          s = grouped(4);
+          break;
+        case 'b':
+          s = grouped(1);
+          break;
+        case 'o':
+          s = grouped(3);
+          break;
+        case 'c':
+          s = String.fromCharCode(a.v & 0xff);
+          break;
+        case 's': {
+          // one character per byte, high to low; leading NUL bytes print
+          // as spaces (Icarus-matched)
+          s = '';
+          let leading = true;
+          for (let b = Math.ceil(a.w / 8) - 1; b >= 0; b--) {
+            const byte = (a.v >>> (b * 8)) & 0xff;
+            if (byte === 0 && leading && b > 0) s += ' ';
+            else {
+              leading = false;
+              s += String.fromCharCode(byte);
+            }
+          }
+          break;
         }
         case 't':
         case 'd':
@@ -179,16 +212,26 @@ export function formatDisplay(fmt: string, args: (DisplayArg | number)[]): strin
           if (!a.x) {
             // %d of a signed operand prints signed decimal (IEEE 1364,
             // matching Icarus); %t and unsigned operands stay unsigned.
-            if (a.s && conv.toLowerCase() === 'd') {
+            if (a.s && c === 'd') {
               const sh = 32 - Math.min(a.w, 32);
-              return String(((a.v << sh) >> sh) | 0);
-            }
-            return String(a.v);
+              s = String(((a.v << sh) >> sh) | 0);
+            } else s = String(a.v);
+          } else {
+            const full = a.w >= 32 ? 0xffffffff : ((1 << a.w) - 1) >>> 0;
+            s = (a.x & full) >>> 0 === full ? 'x' : 'X';
           }
-          const full = a.w >= 32 ? 0xffffffff : ((1 << a.w) - 1) >>> 0;
-          return (a.x & full) === full ? 'x' : 'X';
+          // bare %d space-pads to the operand's maximal decimal width
+          // (Icarus-matched); %t stays minimal
+          if (c === 'd' && !minimal && !width) {
+            const max = a.s ? -(2 ** (Math.min(a.w, 32) - 1)) : 2 ** a.w - 1;
+            const padTo = String(max).length;
+            if (s.length < padTo) s = ' '.repeat(padTo - s.length) + s;
+          }
         }
       }
+      const n = Number(width);
+      if (width && !minimal && n > s.length) s = ' '.repeat(n - s.length) + s;
+      return s;
     })
     .replace(/\\n/g, '\n')
     .replace(/\\t/g, '\t');

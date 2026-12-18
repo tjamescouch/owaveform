@@ -3,8 +3,10 @@
 // both $display/$monitor output streams for comparison.
 //
 // Ground rules for diff testbenches:
-// - initialize every reg at t=0 (our 2-state kernel starts at 0, Icarus at x)
-// - use %0d / %0h, never bare %d (Icarus pads %d to the operand width)
+// - initialize every reg at t=0, or test x-propagation deliberately
+//   (the kernel is 4-state; wide signals and memories remain 2-state)
+// - display padding is Icarus-matched since display-format.test.ts;
+//   bare %d is fine now, %0d keeps transcripts compact
 // - end with $finish
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
