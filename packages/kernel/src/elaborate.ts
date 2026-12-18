@@ -154,6 +154,7 @@ function declareSignal(
   kind: 'wire' | 'reg' | null,
   width: number,
   signed = false,
+  twoState = false,
 ): void {
   const prev = out.signals.get(flat);
   if (prev) {
@@ -177,8 +178,9 @@ function declareSignal(
     signed,
     value: 0,
     zmask: 0,
-    // honest x-init (D13); wide signals stay 2-state and start defined-0
-    xmask: width > 32 ? 0 : maskOf(width),
+    // honest x-init (D13); wide signals stay 2-state and start defined-0,
+    // and so do SystemVerilog's 2-state types (bit, int)
+    xmask: width > 32 || twoState ? 0 : maskOf(width),
     wide: width > 32 ? new Uint32Array(Math.ceil(width / 32)) : null,
     listeners: [],
   });
@@ -297,12 +299,17 @@ function instantiate(
   const declare = (
     name: string,
     dir: 'input' | 'output' | 'inout' | null,
-    kind: 'wire' | 'reg' | null,
+    kind: 'wire' | 'reg' | 'logic' | 'bit' | null,
     width: number,
     signed = false,
+    twoState = false,
   ) => {
     const flat = flatName(path, name);
-    declareSignal(out, flat, dir, kind, width, signed);
+    // SystemVerilog logic/bit are procedurally and continuously
+    // assignable alike; the kernel's reg already is, so they lower to
+    // it (bit is 2-state: it reads 0, never x, before any write)
+    const k = kind === 'logic' || kind === 'bit' ? 'reg' : kind;
+    declareSignal(out, flat, dir, k, width, signed, twoState || kind === 'bit');
     if (!scope.names.has(name)) scope.names.set(name, { kind: 'sig', flat });
   };
 
@@ -327,9 +334,10 @@ function instantiate(
   }
   for (const item of items) {
     if (item.type !== 'decl') continue;
-    const isInteger = item.kind === 'integer';
+    const isInteger = item.kind === 'integer' || item.kind === 'int';
     const w = isInteger ? 32 : rangeWidth(item.range, scope.params, scope.psigned, scope.pwidth);
-    const kind = isInteger ? 'reg' : (item.kind as 'wire' | 'reg' | null);
+    const kind = isInteger ? 'reg' : (item.kind as 'wire' | 'reg' | 'logic' | 'bit' | null);
+    const twoState = item.kind === 'int';
     item.names.forEach((n, i) => {
       const mdim = item.mdims?.[i] ?? null;
       const dim = item.dims?.[i] ?? null;
@@ -421,7 +429,7 @@ function instantiate(
         });
         scope.names.set(n, { kind: 'mem', flat });
       } else {
-        declare(n, item.dir, kind, w, !!item.signed || isInteger);
+        declare(n, item.dir, kind, w, !!item.signed || isInteger, twoState);
       }
     });
   }
@@ -505,6 +513,7 @@ function instantiate(
             ? { wideWords: (e as { wideWords?: number[] }).wideWords }
             : {}),
           ...((e as { unsized?: boolean }).unsized ? { unsized: true } : {}),
+          ...((e as { fill?: string }).fill ? { fill: (e as { fill?: string }).fill } : {}),
           ...((e as { uwidth?: number }).uwidth
             ? { uwidth: (e as { uwidth?: number }).uwidth }
             : {}),
@@ -725,12 +734,16 @@ function instantiate(
             throw new Error('free-running always must start with a nonzero # delay');
           out.processes.push({ kind: 'freerun', sens: [], body });
         } else if (item.sens === '*') {
+          if ((item as { sv?: string }).sv === 'ff')
+            throw new Error('always_ff needs an edge (posedge/negedge) in its sensitivity list');
           out.processes.push({ kind: 'comb', sens: [], body });
         } else {
           const hasEdge = item.sens.some((s: SensItem) => s.edge !== null);
           const allEdge = item.sens.every((s: SensItem) => s.edge !== null);
           if (hasEdge && !allEdge)
             throw new Error('mixed edge and level sensitivity is not supported');
+          if ((item as { sv?: string }).sv === 'ff' && !hasEdge)
+            throw new Error('always_ff needs an edge (posedge/negedge) in its sensitivity list');
           const sens = item.sens.map((s: SensItem) => ({
             edge: s.edge,
             sig: resolveSig(s.sig),

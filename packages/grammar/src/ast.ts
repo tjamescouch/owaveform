@@ -43,7 +43,7 @@ export interface PlainPort {
 }
 
 export type Direction = 'input' | 'output' | 'inout';
-export type NetKind = 'wire' | 'reg';
+export type NetKind = 'wire' | 'reg' | 'logic' | 'bit';
 
 export type Item =
   ParamDecl | Decl | Assign | Always | Initial | FunctionDecl | GenvarDecl | GenerateBlock | Inst;
@@ -90,7 +90,7 @@ export interface ParamDecl {
 export interface Decl {
   type: 'decl';
   dir: Direction | null;
-  kind: NetKind | 'integer' | null;
+  kind: NetKind | 'integer' | 'int' | null;
   signed?: boolean;
   range: Range | null;
   names: string[];
@@ -114,6 +114,8 @@ export interface Always {
    * testbench process; otherwise the sensitivity list.
    */
   sens: SensItem[] | '*' | null;
+  /** SystemVerilog flavour: always_ff / always_comb / always_latch */
+  sv?: 'ff' | 'comb' | 'latch';
   body: Stmt;
   loc: Loc;
 }

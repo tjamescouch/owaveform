@@ -48,13 +48,17 @@ function pairAt(list: [number, number, number?][] | undefined, t: number): [numb
   return [v, x];
 }
 
-export function runIcarusVcd(source: string): ReturnType<typeof parseVcd> {
+export function runIcarusVcd(source: string, sv = false): ReturnType<typeof parseVcd> {
   const dir = mkdtempSync(join(tmpdir(), 'owaveform-diffuzz-'));
   try {
     writeFileSync(join(dir, 'tb.v'), source);
-    execFileSync('iverilog', ['-g2001', '-o', join(dir, 'tb.vvp'), join(dir, 'tb.v')], {
-      stdio: 'pipe',
-    });
+    execFileSync(
+      'iverilog',
+      [sv ? '-g2005-sv' : '-g2001', '-o', join(dir, 'tb.vvp'), join(dir, 'tb.v')],
+      {
+        stdio: 'pipe',
+      },
+    );
     execFileSync('vvp', [join(dir, 'tb.vvp')], { stdio: 'pipe', cwd: dir });
     return parseVcd(readFileSync(join(dir, 'dump.vcd'), 'utf8'));
   } finally {
@@ -65,7 +69,7 @@ export function runIcarusVcd(source: string): ReturnType<typeof parseVcd> {
 /** Run one seed; returns mismatches (empty = agreement). */
 export function runCase(seedOrCase: number | GenCase): Mismatch[] {
   const c = typeof seedOrCase === 'number' ? generate(seedOrCase) : seedOrCase;
-  const doc = runIcarusVcd(c.source);
+  const doc = runIcarusVcd(c.source, !!c.sv);
   const out: Mismatch[] = [];
   for (const mode of ['compiled', 'interpreted'] as const) {
     const sim = simulate(elaborate(parse(c.source)), {

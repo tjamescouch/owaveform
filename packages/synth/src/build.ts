@@ -111,6 +111,8 @@ class Builder {
     const sx = S === true;
     switch (e.type) {
       case 'num': {
+        const f = (e as { fill?: string }).fill;
+        if (f === '0' || f === '1') return this.constN(f === '1' ? maskOf(W) : 0, W, sx);
         if (e.xmask || e.zmask)
           throw new SynthError(`literal with x/z digits is not synthesizable`);
         let v = (e.value & maskOf(e.width)) >>> 0;

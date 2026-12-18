@@ -217,8 +217,11 @@ function ext4(r: VX, fromW: number, W: number, S: boolean): VX {
 /** limited z/x-mask of an expression: only z-transparent shapes carry masks */
 export function zmaskOf(e: RtExpr, ctx: EvalCtx): number {
   switch (e.type) {
-    case 'num':
+    case 'num': {
+      const f = (e as { fill?: string }).fill;
+      if (f === 'x' || f === 'z') return 0xffffffff;
       return (((e.zmask ?? 0) | (e.xmask ?? 0)) & maskOf(e.width)) >>> 0;
+    }
     case 'id': {
       if (ctx.L && e.name in ctx.L) return 0;
       return ctx.S[e.name]?.zmask ?? 0;
@@ -381,8 +384,13 @@ export function evalExpr(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): numb
   const sx = S === true;
   const m = maskOf(W);
   switch (e.type) {
-    case 'num':
+    case 'num': {
+      // a fill literal ('0 '1 'x 'z) replicates across its context
+      // (LRM 5.7.1); x and z read as 0 in the 2-state value path
+      const f = (e as { fill?: string }).fill;
+      if (f) return f === '1' ? m : 0;
       return ext((e.value & maskOf(e.width)) >>> 0, e.width, W, sx);
+    }
     case 'id': {
       if (ctx.L && e.name in ctx.L) return ext(ctx.L[e.name], ctx.LW?.[e.name] ?? 32, W, sx);
       const s = ctx.S[e.name];
@@ -741,6 +749,8 @@ export function eval4(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): VX {
   switch (e.type) {
     case 'num': {
       const mw = maskOf(e.width);
+      const f = (e as { fill?: string }).fill;
+      if (f) return f === '1' ? { v: m, x: 0 } : f === '0' ? { v: 0, x: 0 } : { v: 0, x: m };
       const x = (((e.xmask ?? 0) | (e.zmask ?? 0)) & mw) >>> 0;
       return ext4({ v: (e.value & mw & ~x) >>> 0, x }, e.width, W, sx);
     }
@@ -1018,7 +1028,12 @@ export function evalZ(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): { v: nu
     return r;
   };
   switch (e.type) {
-    case 'num':
+    case 'num': {
+      const f = (e as { fill?: string }).fill;
+      if (f) {
+        const m = maskOf(W);
+        return f === '1' ? { v: m, z: 0 } : f === '0' ? { v: 0, z: 0 } : { v: 0, z: m };
+      }
       return extz(
         {
           v: (e.value & maskOf(e.width)) >>> 0,
@@ -1026,6 +1041,7 @@ export function evalZ(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): { v: nu
         },
         e.width,
       );
+    }
     case 'id': {
       if (ctx.L && e.name in ctx.L) return extz({ v: ctx.L[e.name], z: 0 }, ctx.LW?.[e.name] ?? 32);
       const s = ctx.S[e.name];
@@ -1214,6 +1230,9 @@ function wideVal(e: RtExpr, W: bigint, sgn: boolean, lookup?: WideLookup): bigin
   const node = e as WideNode;
   switch (node.type) {
     case 'num': {
+      const f = (node as { fill?: string }).fill;
+      if (f === '0') return 0n;
+      if (f === '1') return (1n << W) - 1n;
       if (node.xmask || node.zmask) return null;
       const ow = BigInt(wideSelfWidth(e, lookup) ?? 32);
       let raw: bigint;

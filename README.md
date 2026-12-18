@@ -9,7 +9,9 @@ Verilog, press run, read waveforms.
 
 The honest pitch: **the fastest path from RTL idea to waveform on a screen** — for
 education, interview prep, quick experiments, and embedding in docs and blog posts.
-Not SystemVerilog-complete, not a Verilator replacement. And it no longer stops at
+Not SystemVerilog-complete (a first SV slice — `logic`, `always_ff`/`always_comb`/`always_latch`,
+`bit`/`int`, `'0`/`'1` fill literals — is in, Icarus-checked), not a Verilator
+replacement. And it no longer stops at
 simulation: **the same engine synthesizes** (the sel2rtl-shaped subset:
 registered datapaths; combinational processes with control flow are
 stage 3) — the elaborated design lowers through
@@ -29,11 +31,14 @@ pasted straight into the editor — output matches Icarus Verilog exactly._
   machines scale down) with X propagation —
   uninitialized regs read x, render red in the viewer, and answer "why is my
   output x?" honestly — plus parameters, hierarchy, memories, functions,
-  `initial`/`#n` testbenches, tristate `inout` buses, `signed` arithmetic, and
-  `` `define``/`` `include`` preprocessing — every deviation from IEEE 1364
+  `initial`/`#n` testbenches, tristate `inout` buses, `signed` arithmetic,
+  `` `define``/`` `include`` preprocessing, and the SystemVerilog core —
+  `logic`, `always_ff`/`always_comb`/`always_latch`, `bit`/`int`, fill
+  literals (`s == '1` at `s`'s own width) — every deviation from IEEE 1364
   documented in [SEMANTICS.md](docs/SEMANTICS.md)
-- **Icarus Verilog as the oracle**: a 200-seed differential fuzz corpus and
-  per-feature diff tests run in CI; 500 random cases fuzz nightly
+- **Icarus Verilog as the oracle**: a 500-seed differential fuzz corpus
+  (plain, x, signed and SystemVerilog modes) and per-feature diff tests run
+  in CI; 500 random cases fuzz nightly
 - **Viewer built for scale**: windowed LOD rendering (1M transitions / 500
   signals under a 16ms frame budget), hierarchy tree with search, five radices,
   named markers with a Δ table, keyboard navigation, PAN/ZOOM drag modes

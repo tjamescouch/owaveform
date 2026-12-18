@@ -24,13 +24,13 @@ export function hasIcarus(): boolean {
   }
 }
 
-export function runIcarus(src: string): string[] {
+export function runIcarus(src: string, gen = '-g2001'): string[] {
   const dir = mkdtempSync(join(tmpdir(), 'owaveform-diff-'));
   try {
     const vPath = join(dir, 'tb.v');
     const outPath = join(dir, 'tb.vvp');
     writeFileSync(vPath, src);
-    execFileSync('iverilog', ['-g2001', '-o', outPath, vPath], { stdio: 'pipe' });
+    execFileSync('iverilog', [gen, '-o', outPath, vPath], { stdio: 'pipe' });
     const stdout = execFileSync('vvp', [outPath], { stdio: 'pipe' }).toString();
     return stdout
       .split('\n')

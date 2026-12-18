@@ -115,6 +115,33 @@ settle…`) and moves on instead of hanging.
 - `$dumpfile`/`$dumpvars`/`$timeformat` are accepted and ignored. Unknown `$tasks`
   warn once and are ignored. `$display` inside functions is ignored.
 
+## SystemVerilog (stage 1, 2026-12-18)
+
+A first slice of SystemVerilog, held to Icarus (`-g2005-sv`) by unit
+tests and a frozen diffuzz corpus (sv-seeds 3001-3100):
+
+- **`logic` declarations** (including `input logic` / `output logic`
+  ANSI ports): procedurally and continuously assignable alike; they
+  lower to the kernel's `reg`, which already permits both. A
+  consequence: the synthesis extern report flags an assign-driven
+  `logic` as a reg.
+- **`bit` and `int`**: 2-state — they read 0, never x, before any
+  write. `int` is 32-bit signed like `integer`, minus the x-init.
+- **`always_ff @(edge ...)`**: an edge process; refused by name when
+  the sensitivity list has no `posedge`/`negedge`. **`always_comb`**
+  and **`always_latch`**: combinational processes with inferred
+  sensitivity, evaluated once at t = 0 — the kernel's `@(*)` already
+  did both, which matches the SystemVerilog rule (and differs from a
+  strict Verilog `@(*)`, which would wait for a first change).
+- **Fill literals `'0 '1 'x 'z`**: self-width 1, replicated across
+  their context (LRM 5.7.1) — so `s == '1` compares against `s`'s own
+  width, not 32 ones, and `w = '1` paints a 40-bit target end to end.
+  `'x`/`'z` follow the value system above: full-width x/z in 4-state
+  contexts, 0 in the 2-state paths (wide targets, synthesis refuses).
+- Everything else SystemVerilog (typedef/enum/struct, interfaces,
+  packages, `unique`/`priority`, `case inside`, `++`, ...) still
+  rejects; see the boundary below.
+
 ## Language subset boundary (rejected today; deferred)
 
 An outside behavioural review (2026-12-18) re-measured this boundary;

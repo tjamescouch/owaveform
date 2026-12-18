@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **SystemVerilog stage 1** (Icarus `-g2005-sv` as the oracle): `logic`
+  declarations and ANSI ports, 2-state `bit`/`int` (read 0 before any
+  write), `always_ff` (refused without an edge), `always_comb`/
+  `always_latch`, and the fill literals `'0 '1 'x 'z` with LRM 5.7.1
+  context sizing (`s == '1` compares at `s`'s width; `'1` paints wide
+  targets end to end). New sv diffuzz mode with a frozen 100-seed
+  corpus; semantics in docs/SEMANTICS.md.
+
 ## v0.1.0 — 2026-07-08
 
 First tagged release: a browser-native Verilog simulator and waveform viewer.

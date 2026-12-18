@@ -25,6 +25,8 @@ export interface GenCase {
   /** dut-scope signal names (flat, without the tb. prefix) */
   signals: string[];
   endTime: number;
+  /** generated with SystemVerilog constructs: Icarus needs -g2005-sv */
+  sv?: boolean;
 }
 
 function mulberry32(seed: number): () => number {
@@ -43,11 +45,16 @@ export interface GenOpts {
   x?: boolean;
   /** drop the 32-bit-unsigned-wire discipline (ROADMAP stage 2) */
   signed?: boolean;
+  /** SystemVerilog surface (SV stage 1): logic declarations, always_ff /
+   * always_comb, and '0 / '1 fill literals. Guarded draws, like x and
+   * signed, so the other modes' random streams and corpora stay frozen. */
+  sv?: boolean;
 }
 
 export function generate(seed: number, opts: GenOpts = {}): GenCase {
   const X = !!opts.x;
   const SGN = !!opts.signed;
+  const SV = !!opts.sv;
   const rnd = mulberry32(seed || 1);
   const pick = <T>(arr: T[]): T => arr[Math.floor(rnd() * arr.length)];
   const int = (n: number): number => Math.floor(rnd() * n);
@@ -96,6 +103,10 @@ export function generate(seed: number, opts: GenOpts = {}): GenCase {
 
   const expr32 = (depth: number, wiresAvail: number): string => {
     if (depth <= 0) {
+      if (SV && rnd() < 0.1) {
+        // fill literals take the surrounding context's width in both sims
+        return pick(["'0", "'1"]);
+      }
       if (X && rnd() < 0.08) {
         // sized binary literal with x digits (leading digit definite so the
         // 32-bit context zero-extends identically under Icarus)
@@ -161,12 +172,20 @@ export function generate(seed: number, opts: GenOpts = {}): GenCase {
   lines.push(inputs.map((n) => `  input [7:0] ${n}`).join(',\n'));
   lines.push(`);`);
   for (const r of regs)
-    lines.push(`  reg ${r.signed ? 'signed ' : ''}[${r.width - 1}:0] ${r.name};`);
+    lines.push(
+      `  ${SV && rnd() < 0.7 ? 'logic' : 'reg'} ${r.signed ? 'signed ' : ''}[${r.width - 1}:0] ${r.name};`,
+    );
   for (let i = 0; i < NUM_WIRES; i++) {
     const w = wires[i];
-    lines.push(
-      `  wire ${w.signed ? 'signed ' : ''}[${w.width - 1}:0] ${w.name} = ${expr32(2 + int(2), i)};`,
-    );
+    if (SV && rnd() < 0.5) {
+      // the SV spelling of the same net: a logic driven by always_comb
+      lines.push(`  logic ${w.signed ? 'signed ' : ''}[${w.width - 1}:0] ${w.name};`);
+      lines.push(`  always_comb ${w.name} = ${expr32(2 + int(2), i)};`);
+    } else {
+      lines.push(
+        `  wire ${w.signed ? 'signed ' : ''}[${w.width - 1}:0] ${w.name} = ${expr32(2 + int(2), i)};`,
+      );
+    }
   }
 
   for (const r of regs) {
@@ -209,13 +228,14 @@ export function generate(seed: number, opts: GenOpts = {}): GenCase {
     } else {
       updates.push(`      ${upd()}`);
     }
+    const alw = SV && rnd() < 0.6 ? 'always_ff' : 'always';
     if (X && rnd() < 0.35) {
       // reset-less reg: starts x, cleared only by whatever the update assigns
-      lines.push(`  always @(posedge clk) begin`);
+      lines.push(`  ${alw} @(posedge clk) begin`);
       lines.push(updates.join('\n'));
       lines.push(`  end`);
     } else {
-      lines.push(`  always @(posedge clk or posedge rst) begin`);
+      lines.push(`  ${alw} @(posedge clk or posedge rst) begin`);
       lines.push(`    if (rst) ${r.name} <= ${r.width}'d${resetVal};`);
       lines.push(`    else begin`);
       lines.push(updates.join('\n'));
@@ -273,5 +293,5 @@ export function generate(seed: number, opts: GenOpts = {}): GenCase {
     ...wires.map((w) => `d0.${w.name}`),
     ...inputs.map((n) => `d0.${n}`),
   ];
-  return { seed, source: lines.join('\n'), signals, endTime };
+  return { seed, source: lines.join('\n'), signals, endTime, ...(SV ? { sv: true } : {}) };
 }

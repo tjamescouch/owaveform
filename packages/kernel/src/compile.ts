@@ -51,6 +51,9 @@ function exprSrc(e: RtExpr, sc: CompileScope, W?: number, S?: boolean): string {
   const m = lit(maskOf(W));
   switch (e.type) {
     case 'num': {
+      const f = (e as { fill?: string }).fill;
+      if (f === 'x' || f === 'z') throw new Error('not compilable: x/z fill literal');
+      if (f) return lit(f === '1' ? maskOf(W) : 0);
       // literals extend statically
       let v = (e.value & maskOf(e.width)) >>> 0;
       if (sx && e.width < W && e.width < 32) {

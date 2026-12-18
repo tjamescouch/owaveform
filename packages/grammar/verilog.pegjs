@@ -104,7 +104,11 @@ PortItem
   / name:Ident { return { type: "plain", name }; }
 
 Direction = INPUT { return "input"; } / OUTPUT { return "output"; } / INOUT { return "inout"; }
-NetKind = WIRE { return "wire"; } / REG { return "reg"; }
+NetKind
+  = WIRE { return "wire"; }
+  / REG { return "reg"; }
+  / LOGIC { return "logic"; }
+  / BIT { return "bit"; }
 
 Item = ParamItem / Decl / AssignStmt / AlwaysBlock / InitialBlock / FunctionDecl / GenvarDecl / GenerateBlock / Instantiation
 
@@ -150,6 +154,9 @@ Decl
                mdims: names.map(n => n.dims || null) }; }
   / INTEGER __ names:IdentList _ ";"
     { return { type: "decl", dir: null, kind: "integer", signed: true, range: null, names }; }
+  / INT __ names:IdentList _ ";"
+    { // SystemVerilog int: 32-bit signed, 2-state (reads 0 before any write)
+      return { type: "decl", dir: null, kind: "int", signed: true, range: null, names }; }
 
 IdentList = head:Ident tail:(_ "," _ Ident)* { return [head, ...tail.map(t => t[3])]; }
 
@@ -170,7 +177,13 @@ AssignStmt
     { return { type: "assign", lv, expr: e, loc: location() }; }
 
 AlwaysBlock
-  = ALWAYS _ "@" _ sens:SensSpec _ body:Stmt
+  = ALWAYS_FF _ "@" _ sens:SensSpec _ body:Stmt
+    { return { type: "always", sens, sv: "ff", body, loc: location() }; }
+  / ALWAYS_COMB _ body:Stmt
+    { return { type: "always", sens: "*", sv: "comb", body, loc: location() }; }
+  / ALWAYS_LATCH _ body:Stmt
+    { return { type: "always", sens: "*", sv: "latch", body, loc: location() }; }
+  / ALWAYS _ "@" _ sens:SensSpec _ body:Stmt
     { return { type: "always", sens, body, loc: location() }; }
   / ALWAYS _ body:DelayStmt
     { return { type: "always", sens: null, body, loc: location() }; }
@@ -328,6 +341,14 @@ Number
     { return basedNum(width, base, digits, !!s); }
   / "'" s:[sS]? base:[bBhHdDoO] _ digits:$[0-9a-fA-F_]+
     { return basedNum(null, base, digits, !!s); }
+  / "'" b:[01xXzZ] !IdChar
+    { // SystemVerilog fill literal: self-width 1, replicated across its
+      // context at evaluation (LRM 5.7.1)
+      const f = b.toLowerCase();
+      const node = { type: "num", width: 1, value: f === "1" ? 1 : 0, fill: f };
+      if (f === "x") node.xmask = 1;
+      if (f === "z") node.zmask = 1;
+      return node; }
   / digits:$([0-9][0-9_]*) {
       const clean = digits.replace(/_/g, "");
       const full = parseInt(clean, 10);
@@ -362,10 +383,12 @@ Ident
 Keyword
   = ("endmodule" / "endfunction" / "endcase" / "end"
     / "module" / "input" / "output" / "inout" / "wire" / "reg"
-    / "assign" / "always" / "initial" / "begin"
+    / "logic" / "bit"
+    / "assign" / "always_ff" / "always_comb" / "always_latch" / "always"
+    / "initial" / "begin"
     / "if" / "else" / "posedge" / "negedge" / "or"
     / "parameter" / "localparam" / "casez" / "casex" / "case" / "default"
-    / "function" / "signed" / "integer" / "for" / "genvar" / "generate" / "endgenerate") !IdChar
+    / "function" / "signed" / "integer" / "int" / "for" / "genvar" / "generate" / "endgenerate") !IdChar
 
 IdChar = [a-zA-Z0-9_$]
 
@@ -376,6 +399,12 @@ OUTPUT = "output" !IdChar
 INOUT = "inout" !IdChar
 WIRE = "wire" !IdChar
 REG = "reg" !IdChar
+LOGIC = "logic" !IdChar
+BIT = "bit" !IdChar
+INT = "int" !IdChar
+ALWAYS_FF = "always_ff" !IdChar
+ALWAYS_COMB = "always_comb" !IdChar
+ALWAYS_LATCH = "always_latch" !IdChar
 ASSIGN = "assign" !IdChar
 ALWAYS = "always" !IdChar
 INITIAL = "initial" !IdChar
