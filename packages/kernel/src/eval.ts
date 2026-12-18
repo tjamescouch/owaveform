@@ -1095,6 +1095,7 @@ type WideNode = {
   width?: number;
   signed?: boolean;
   unsized?: boolean;
+  uwidth?: number;
   wideWords?: number[];
   name?: string;
   op?: string;
@@ -1153,7 +1154,9 @@ function wideSelfWidth(e: RtExpr, lookup?: WideLookup): number | null {
   switch (node.type) {
     case 'num':
       // the declared width wins: 40'h0 is 40 bits, not two words (F52);
-      // an UNSIZED wide decimal (width stored as 32) takes its words' width
+      // an unsized decimal past 2^31 is a signed literal just wide
+      // enough for its value plus a zero sign bit (F66, F75)
+      if (node.uwidth) return node.uwidth;
       if (node.wideWords)
         return node.width != null && node.width > 32 ? node.width : node.wideWords.length * 32;
       return node.width ?? null;
@@ -1222,12 +1225,10 @@ function wideVal(e: RtExpr, W: bigint, sgn: boolean, lookup?: WideLookup): bigin
         raw = BigInt(node.value! >>> 0);
       }
       raw = maskW(raw, ow < W ? ow : W);
-      // an unsized decimal is signed in Verilog, but one written as
-      // 2147483648..4294967295 is a positive VALUE that merely sets bit
-      // 31: Icarus keeps the value, so no sign extension (F52)
-      const bigDec = !!node.unsized && !node.wideWords && node.value! >>> 0 >= 0x80000000;
-      if (node.signed && sgn && ow < W && !bigDec && (raw >> (ow - 1n)) & 1n)
-        raw = maskW(raw - (1n << ow), W);
+      // an unsized decimal past 2^31 needs no special case here: its
+      // self-width includes a zero sign bit, so the extension below
+      // never fires on it and the value stays positive (F52, F66, F75)
+      if (node.signed && sgn && ow < W && (raw >> (ow - 1n)) & 1n) raw = maskW(raw - (1n << ow), W);
       return raw;
     }
     case 'id': {

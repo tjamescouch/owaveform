@@ -331,20 +331,27 @@ Number
   / digits:$([0-9][0-9_]*) {
       const clean = digits.replace(/_/g, "");
       const full = parseInt(clean, 10);
-      // an unsized decimal is signed in Verilog, but one whose value sets
-      // bit 31 or beyond is a positive VALUE: Icarus keeps the value and
-      // never sign-extends it, so mark it unsigned here -- that covers
-      // 32-bit contexts (conditions, shifts, division) and wide words
-      // alike (F52, F66)
+      // an unsized decimal is SIGNED in Verilog, and one whose value
+      // sets bit 31 or beyond is still a positive VALUE: Icarus holds
+      // it as a signed literal just wide enough for the value plus a
+      // zero sign bit (33 bits for 3000000000, 65 for 2^63). Marking
+      // it unsigned instead (the first F66 fix) turned every signed
+      // expression around it unsigned: s > -2147483648 read 5 > 2^31
+      // (F75). uwidth carries the self-width for constant contexts;
+      // 32-bit run-time contexts keep the wrapped 32-bit pattern,
+      // which is also Icarus's behaviour there.
       const node = { type: "num", width: 32, value: full >>> 0,
-                     signed: full < 0x80000000, unsized: true };
-      if (full > 0xffffffff) {
-        // an unsized decimal wider than 32 bits keeps its full value for
-        // wide-constant contexts (F47); 32-bit contexts still truncate
+                     signed: true, unsized: true };
+      if (full >= 0x80000000) {
         let big = BigInt(clean);
-        const words = [];
-        while (big > 0n) { words.push(Number(big & 0xffffffffn)); big >>= 32n; }
-        node.wideWords = words;
+        node.uwidth = big.toString(2).length + 1;
+        if (full > 0xffffffff) {
+          // keeps its full value for wide-constant contexts (F47);
+          // 32-bit contexts still truncate
+          const words = [];
+          while (big > 0n) { words.push(Number(big & 0xffffffffn)); big >>= 32n; }
+          node.wideWords = words;
+        }
       }
       return node;
     }

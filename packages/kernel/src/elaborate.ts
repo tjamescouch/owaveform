@@ -505,6 +505,9 @@ function instantiate(
             ? { wideWords: (e as { wideWords?: number[] }).wideWords }
             : {}),
           ...((e as { unsized?: boolean }).unsized ? { unsized: true } : {}),
+          ...((e as { uwidth?: number }).uwidth
+            ? { uwidth: (e as { uwidth?: number }).uwidth }
+            : {}),
         };
       case 'id': {
         const r = resolve(e.name, locals);

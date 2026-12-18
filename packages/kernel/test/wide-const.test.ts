@@ -263,6 +263,29 @@ endmodule`,
 endmodule`,
     expect: ['B 2 C 2'],
   },
+  {
+    name: 'an unsized decimal past 2^31 stays SIGNED: negatives beside it survive (F75)',
+    src: `module t;
+  parameter MIN = -2147483648;
+  reg signed [31:0] s;
+  reg signed [31:0] d;
+  reg [63:0] c;
+  initial begin
+    s = 5;
+    #1 $display("%0d %0d %0d", s > -2147483648, MIN < 0, -5 % 3000000000);
+    d = -2147483648 / 2;
+    $display("%0d", d);
+    d = MIN >>> 4;
+    $display("%0h", d);
+    c = -8 / 2147483648;
+    $display("%0h %0h", c[63:32], c[31:0]);
+    c = 8'shff | 2147483648;
+    $display("%0h %0h", c[63:32], c[31:0]);
+    $finish;
+  end
+endmodule`,
+    expect: ['1 1 -5', '-1073741824', 'f8000000', '0 0', 'ffffffff ffffffff'],
+  },
 ];
 
 describe('wide constant assigns (F47)', () => {

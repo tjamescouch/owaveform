@@ -225,10 +225,13 @@ part-selects and 2-D arrays, once listed here, are supported now.
   expression is signed (`b = 8'shff` fills every word; `32'shffffffff +
 64'h0` does not), `?:` conditions and shift counts are evaluated at
   their own width (`(4'd15 + 4'd1)` tests and shifts as 0), and an
-  unsized decimal of 2147483648 or more is a positive value -- it
-  parses as unsigned, so it is never sign-extended, in 32-bit contexts
-  (conditions, shifts, division) and in wide words alike: 2^63
-  zero-extends (F66). Covers sized and wide unsized literals, `~`,
+  unsized decimal of 2147483648 or more is a SIGNED literal just wide
+  enough to hold its value with a zero sign bit (33 bits for
+  3000000000, 65 for 2^63): the value stays positive -- 2^63
+  zero-extends, `3000000000 >>> 32` is 0 -- while negative values
+  beside it keep their sign, so `s > -2147483648` is `s > -2^31` and
+  `-5 % 3000000000` is `-5` (F66, F75). In a 32-bit run-time context
+  the literal truncates to its 32-bit pattern, as in Icarus. Covers sized and wide unsized literals, `~`,
   unary `-`, `+ - * / % & | ^ ^~`, constant shifts, `?:`, nested
   concatenation and replication, and ranged parameters wider than 32
   bits. Known deviation: a constant multiply whose unsized-decimal
