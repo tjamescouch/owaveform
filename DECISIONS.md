@@ -313,3 +313,22 @@ is 0 in RTL and x after mapping, because a LUT reads its table by
 index and an x index yields x. The JSON mirror test compares each
 cell's expanded INIT and exact connections against the network, not
 just counts.
+
+## D19 — Memory words are at most 32 bits; wider is refused (2026-12-17)
+
+Found by the first design that wanted one: sel2rtl's sequential
+transformer engine fetched 48-bit micro-ops from a schedule ROM, and
+the kernel's `Memory` stores one `Uint32` per element, so every word
+silently kept its low 32 bits while Icarus kept all 48. The engine read
+zeros for opcodes and the differential gate caught it in minutes.
+
+The kernel's value model is 32-bit numbers with wide SIGNALS as the
+one word-array exception, selects only (see the wide-signals entry in
+SEMANTICS.md). Extending wide values into memory elements would touch
+every element read used as an operand; until a design needs that for a
+reason a split memory cannot serve, declaring a memory with >32-bit
+words is an elaboration error that names the memory and says to split
+it. The engine now fetches from two ROMs, 16 + 32 bits, which is also
+the shape the BRAM mapper wants. Refusal pinned in
+`kernel/test/signed-width.test.ts`; silent truncation was the one
+unforgivable output.

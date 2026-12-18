@@ -179,3 +179,23 @@ describe.skipIf(!hasIcarus())('context-determined widths match Icarus', () => {
     });
   }
 });
+
+describe('wide memory words are refused (D-2026-12-17)', () => {
+  it('a 48-bit memory is an elaboration error, not a silent truncation', () => {
+    const src = `
+module t;
+  reg [47:0] code [0:1];
+  initial begin code[0] = 48'h100200000000; $finish; end
+endmodule`;
+    expect(() => runOurs(src)).toThrow(/wider than 32 bits/);
+  });
+
+  it('32-bit memory words stay supported', () => {
+    const src = `
+module t;
+  reg [31:0] m [0:1];
+  initial begin m[0] = 32'hdeadbeef; #1 $display("%h", m[0]); $finish; end
+endmodule`;
+    expect(runOurs(src)).toEqual(['deadbeef']);
+  });
+});

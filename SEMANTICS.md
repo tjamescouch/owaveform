@@ -190,6 +190,11 @@ settle…`) and moves on instead of hanging.
   operand is signed and the context is signed. A `signed` memory's element reads
   are signed operands that extend by their context, like every other signed leaf
   (see the context-determined width entry above, updated 2026-12-16).
+- **Wide memories**: a memory's WORDS are at most 32 bits; declaring wider
+  words is an elaboration error (found 2026-12-17 by the sequential
+  transformer engine's 48-bit schedule ROM: words silently kept their low
+  32 bits while Icarus kept all 48 -- the differential gate caught it, and
+  refusal replaced the lie; split wide words across parallel memories).
 - **Wide signals (>32 bits, up to 1024)**: word-array storage, bit/part/indexed
   selects and whole-signal constant assigns only — using a wide signal as a plain
   operand is an elaboration/runtime error. A whole-signal constant assign

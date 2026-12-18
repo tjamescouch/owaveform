@@ -366,6 +366,12 @@ function instantiate(
           size1 = Math.abs(a1 - b1) + 1;
         const flat = flatName(path, n);
         if (out.memories.has(flat)) throw new Error('duplicate memory: ' + flat);
+        if (w > 32)
+          throw new Error(
+            `memory ${flat} has ${w}-bit words — elements wider than 32 bits ` +
+              'are silently untruthful in a 32-bit value model, so they are ' +
+              'refused; split the memory into <=32-bit words (SEMANTICS.md)',
+          );
         out.memories.set(flat, {
           name: flat,
           width: w,
@@ -390,6 +396,12 @@ function instantiate(
           size = Math.abs(a - b) + 1;
         const flat = flatName(path, n);
         if (out.memories.has(flat)) throw new Error('duplicate memory: ' + flat);
+        if (w > 32)
+          throw new Error(
+            `memory ${flat} has ${w}-bit words — elements wider than 32 bits ` +
+              'are silently untruthful in a 32-bit value model, so they are ' +
+              'refused; split the memory into <=32-bit words (SEMANTICS.md)',
+          );
         out.memories.set(flat, {
           name: flat,
           width: w,
