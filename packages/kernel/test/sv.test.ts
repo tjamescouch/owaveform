@@ -199,6 +199,155 @@ endmodule`,
   },
 ];
 
+// Review fixes F117–F120: comb read-back, 2-state writes, fill literals in
+// === and casez, enum member width and sign. Expected values verified
+// against Icarus 12 (-g2005-sv).
+const CASES3: { name: string; src: string; expect: string[] }[] = [
+  {
+    name: 'a comb block that reads back its own blocking write settles (F117)',
+    src: `module t;
+  reg [3:0] a, z;
+  always @(*) begin z = 0; z = z | a; end
+  initial begin a = 1; #1 a = 5; #1 $display("%0d", z); $finish; end
+endmodule`,
+    expect: ['5'],
+  },
+  {
+    name: 'a comb bit count over its own result settles (F117)',
+    src: `module t;
+  reg [3:0] a, z;
+  integer i;
+  always @(*) begin z = 0; for (i = 0; i < 4; i = i + 1) z = z + a[i]; end
+  initial begin a = 0; #1 a = 7; #1 $display("%0d", z); $finish; end
+endmodule`,
+    expect: ['3'],
+  },
+  {
+    name: 'always_comb accumulating into its own output tracks every change (F117)',
+    src: `module t;
+  logic [3:0] a, z;
+  always_comb begin z = 0; if (a > 2) z = z + a; end
+  initial begin
+    a = 1; #1 $display("%0d", z);
+    a = 5; #1 $display("%0d", z);
+    a = 7; #1 $display("%0d", z);
+    $finish;
+  end
+endmodule`,
+    expect: ['0', '5', '7'],
+  },
+  {
+    name: 'writing x into int folds to 0, as Icarus does (F118)',
+    src: `module t;
+  int n;
+  integer u;
+  initial begin n = u; n = n + 1; $display("%0d", n); $finish; end
+endmodule`,
+    expect: ['1'],
+  },
+  {
+    name: 'writing x into bit folds to 0, so conditions stay definite (F118)',
+    src: `module t;
+  bit b;
+  logic u;
+  initial begin
+    b = u;
+    if (b == 0) $display("zero %0d", b); else $display("nonzero %0d", b);
+    $finish;
+  end
+endmodule`,
+    expect: ['zero 0'],
+  },
+  {
+    name: "'x and '1 widen to the other operand of === and !== (F119)",
+    src: `module t;
+  logic [7:0] s;
+  initial begin
+    $display("%0d", s === 'x);
+    s = 8'hff;
+    $display("%0d %0d", s === '1, s !== '1);
+    $finish;
+  end
+endmodule`,
+    expect: ['1', '1 0'],
+  },
+  {
+    name: "a bare 'z item in casez matches any subject (F119)",
+    src: `module t;
+  logic [7:0] s;
+  initial begin
+    s = 5;
+    casez (s) 'z: $display("first"); default: $display("default"); endcase
+    $finish;
+  end
+endmodule`,
+    expect: ['first'],
+  },
+  {
+    name: 'enum members keep a signed base: compare, order and print (F120)',
+    src: `module t;
+  typedef enum logic signed [2:0] {N = -2, M} e;
+  logic signed [7:0] a;
+  initial begin
+    a = -2;
+    $display("%0d %0d %0d %0d", a == N, N < 0, N, M);
+    $finish;
+  end
+endmodule`,
+    expect: ['1 1 -2 -1'],
+  },
+  {
+    name: 'a default enum base is int: 32-bit signed members (F120)',
+    src: `module t;
+  enum {N = -2, M} s;
+  initial begin $display("%0d %0d %0d", M < 0, M, N); $finish; end
+endmodule`,
+    expect: ['1 -1 -2'],
+  },
+  {
+    name: 'an unranged logic base makes 1-bit members (F120)',
+    src: `module t;
+  enum logic {A, B} s;
+  reg [7:0] y;
+  initial begin y = {B, B}; $display("%0d", y); $finish; end
+endmodule`,
+    expect: ['3'],
+  },
+  {
+    name: 'a localparam can use an enum member declared above it (F120)',
+    src: `module t;
+  typedef enum logic [1:0] {IDLE, RUN, DONE} st;
+  localparam LAST = DONE;
+  initial begin $display("%0d", LAST); $finish; end
+endmodule`,
+    expect: ['2'],
+  },
+];
+
+// F121: the SystemVerilog words are contextual, so plain Verilog designs
+// that use them as names still parse. Cross-checked against Icarus -g2001.
+const CASES2001: { name: string; src: string; expect: string[] }[] = [
+  {
+    name: 'priority as a register name (F121)',
+    src: `module t;
+  reg [1:0] priority;
+  initial begin priority = 2; $display("%0d", priority); $finish; end
+endmodule`,
+    expect: ['2'],
+  },
+  {
+    name: 'bit, enum and int as signal names (F121)',
+    src: `module t;
+  reg bit;
+  wire enum;
+  reg [3:0] int;
+  assign enum = bit;
+  initial begin bit = 1; int = 9; #1 $display("%0d %0d %0d", bit, enum, int); $finish; end
+endmodule`,
+    expect: ['1 1 9'],
+  },
+];
+
 describe('SystemVerilog stage 1', () => {
   for (const c of CASES) {
     it(c.name, () => {
@@ -215,6 +364,36 @@ describe('SystemVerilog stage 1', () => {
       if (hasIcarus()) expect(runIcarus(c.src, '-g2005-sv')).toEqual(c.expect);
     });
   }
+
+  for (const c of CASES3) {
+    it(c.name, () => {
+      expect(runOurs(c.src)).toEqual(c.expect);
+      expect(runOurs(c.src, true)).toEqual(c.expect); // interpreter too
+      if (hasIcarus()) expect(runIcarus(c.src, '-g2005-sv')).toEqual(c.expect);
+    });
+  }
+
+  for (const c of CASES2001) {
+    it(c.name, () => {
+      expect(runOurs(c.src)).toEqual(c.expect);
+      expect(runOurs(c.src, true)).toEqual(c.expect); // interpreter too
+      if (hasIcarus()) expect(runIcarus(c.src, '-g2001')).toEqual(c.expect);
+    });
+  }
+
+  it('a case qualifier still parses on a subject named unique (F121)', () => {
+    // Icarus itself reserves `unique` in SV mode, so this is ours-only:
+    // the contextual reading accepts a superset of both standards.
+    const src = `module t;
+  reg [1:0] unique;
+  initial begin
+    unique = 1;
+    unique case (unique) 1: $display("one"); default: $display("other"); endcase
+    $finish;
+  end
+endmodule`;
+    expect(runOurs(src)).toEqual(['one']);
+  });
 
   it('an unknown type name is an elaboration error that names it', () => {
     const src = `module t;

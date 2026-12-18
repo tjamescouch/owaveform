@@ -8,6 +8,7 @@ import type {
   Conn,
   Decl,
   Design as AstDesign,
+  EnumTypeSpec,
   Expr,
   GenBody,
   GenItem,
@@ -20,7 +21,15 @@ import type {
   TypeSpec,
 } from '@owaveform/grammar';
 import type { ContAssign, Design, ProcDef, RtExpr, RtFunction, RtLValue, RtStmt } from './types.js';
-import { evalConst, evalConstParamValue, evalWideConst, exprSigned, maskOf } from './eval.js';
+import {
+  containsBigLit,
+  evalBigLitWide,
+  evalConst,
+  evalConstParamValue,
+  evalWideConst,
+  exprSigned,
+  maskOf,
+} from './eval.js';
 
 interface Scope {
   path: string;
@@ -31,6 +40,8 @@ interface Scope {
   pwidth: Map<string, number>;
   /** full-width words of a ranged parameter wider than 32 bits (F47) */
   pwide: Map<string, { words: number[]; width: number }>;
+  /** unsized parameters whose value holds a 2^31+ decimal (F113) */
+  pbig: Set<string>;
   /** local name -> kind + flat name */
   names: Map<
     string,
@@ -163,6 +174,7 @@ function declareSignal(
     if (dir) prev.dir = dir;
     if (kind) prev.kind = kind;
     if (signed) prev.signed = true;
+    if (twoState) prev.twoState = true;
     if (width > 1 || !prev.widthSet) {
       prev.width = width;
       prev.widthSet = width > 1 || prev.widthSet;
@@ -183,6 +195,7 @@ function declareSignal(
     // honest x-init (D13); wide signals stay 2-state and start defined-0,
     // and so do SystemVerilog's 2-state types (bit, int)
     xmask: width > 32 || twoState ? 0 : maskOf(width),
+    twoState,
     wide: width > 32 ? new Uint32Array(Math.ceil(width / 32)) : null,
     listeners: [],
   });
@@ -206,41 +219,44 @@ function instantiate(
     psigned: new Map(),
     pwide: new Map(),
     pwidth: new Map(),
+    pbig: new Set(),
     names: new Map(),
   };
   const orderedParams: string[] = [];
 
   // --- pass A: parameters ---
   // Declaration-ordered defs; overridable = `parameter` (header or item), not localparam.
-  const defs: { name: string; value: Expr; overridable: boolean; range: Range | null }[] = [];
+  // An enum def carries its base type's width and signedness explicitly:
+  // the members are constants OF the base type, not plain parameters (F120).
+  const defs: {
+    name: string;
+    value: Expr;
+    overridable: boolean;
+    range: Range | null;
+    enum?: { width: number | null; signed: boolean };
+  }[] = [];
   for (const p of mod.params)
     defs.push({ name: p.name, value: p.value, overridable: true, range: p.range ?? null });
-  for (const item of mod.items)
-    if (item.type === 'paramdecl')
-      for (const p of item.params)
-        defs.push({
-          name: p.name,
-          value: p.value,
-          overridable: item.kind === 'parameter',
-          range: item.range,
-        });
   // SystemVerilog enums (stage 2): every member is a module constant --
-  // localparam-like, never overridable, declaration-ordered. An unvalued
-  // member counts up from its predecessor (the first from 0); a ranged
-  // enum base makes the members ranged constants (masked, unsigned,
-  // like any ranged parameter, F13).
-  for (const item of mod.items) {
-    const espec =
-      item.type === 'typedef' && item.base.t === 'enum'
-        ? item.base
-        : item.type === 'decl' && item.kind === 'enum' && item.enum
-          ? item.enum
-          : null;
-    if (!espec) continue;
+  // localparam-like, never overridable. Members and parameters share one
+  // declaration-ordered list, so a localparam may use a member declared
+  // above it (F120). An unvalued member counts up from its predecessor
+  // (the first from 0) in the base type's width and signedness.
+  const pushEnum = (espec: EnumTypeSpec) => {
+    const base = espec.base;
+    // default base is int (32-bit signed 2-state); a kwd base without a
+    // range is 1 bit (logic, bit) or 32 (int, integer); a ranged base
+    // takes its range's width. Sign comes from the base (F120).
+    const en =
+      !base || base.kind === 'int'
+        ? { width: 32, signed: true }
+        : base.range
+          ? { width: null, signed: !!base.signed }
+          : { width: 1, signed: !!base.signed };
     let prev: string | null = null;
     for (const m of espec.members) {
-      const one = { type: 'num', width: 32, value: 1 } as unknown as Expr;
-      const zero = { type: 'num', width: 32, value: 0 } as unknown as Expr;
+      const one = { type: 'num', width: 32, value: 1, signed: true } as unknown as Expr;
+      const zero = { type: 'num', width: 32, value: 0, signed: true } as unknown as Expr;
       const value: Expr =
         m.value ??
         (prev === null
@@ -250,9 +266,25 @@ function instantiate(
         name: m.name,
         value,
         overridable: false,
-        range: espec.base?.range ?? null,
+        range: base?.range ?? null,
+        enum: en,
       });
       prev = m.name;
+    }
+  };
+  for (const item of mod.items) {
+    if (item.type === 'paramdecl') {
+      for (const p of item.params)
+        defs.push({
+          name: p.name,
+          value: p.value,
+          overridable: item.kind === 'parameter',
+          range: item.range,
+        });
+    } else if (item.type === 'typedef' && item.base.t === 'enum') {
+      pushEnum(item.base);
+    } else if (item.type === 'decl' && item.kind === 'enum' && item.enum) {
+      pushEnum(item.enum);
     }
   }
 
@@ -273,19 +305,26 @@ function instantiate(
     const ov = resolvedOverrides.get(d.name);
     // a ranged parameter is unsigned and masked to its range (F13); an
     // unranged one takes the signedness of its value -- the override's
-    // own, when overridden (F14), else the declared default's (F9)
-    const ranged = d.range != null;
-    const w = ranged
-      ? Math.min(paramRangeWidth(d.range!, scope.params, scope.psigned, scope.pwidth), 32)
-      : 32;
-    const wFull = ranged
-      ? paramRangeWidth(d.range!, scope.params, scope.psigned, scope.pwidth)
-      : 32;
-    const sgn = ranged
-      ? false
-      : ov != null
-        ? ov.s
-        : exprSigned(d.value as RtExpr, { design: EMPTY_DESIGN, LW: psLW, LS: psLS });
+    // own, when overridden (F14), else the declared default's (F9).
+    // An enum member instead takes the width and sign of its BASE type:
+    // a signed base makes signed members, and a base without a range is
+    // 1 bit (logic) or 32 (int), never 32-bit-by-default (F120)
+    const ranged = d.range != null || (d.enum != null && d.enum.width != null);
+    const w =
+      d.range != null
+        ? Math.min(paramRangeWidth(d.range, scope.params, scope.psigned, scope.pwidth), 32)
+        : (d.enum?.width ?? 32);
+    const wFull =
+      d.range != null
+        ? paramRangeWidth(d.range, scope.params, scope.psigned, scope.pwidth)
+        : (d.enum?.width ?? 32);
+    const sgn = d.enum
+      ? d.enum.signed
+      : ranged
+        ? false
+        : ov != null
+          ? ov.s
+          : exprSigned(d.value as RtExpr, { design: EMPTY_DESIGN, LW: psLW, LS: psLS });
     // the value runs at the larger of its own and the declared width
     // unless an arithmetic op carries to its top (then 32 bits), and
     // extends by its own sign, matching Icarus for ~8'h0F, -8'sd1,
@@ -296,30 +335,55 @@ function instantiate(
         ? (ov.e ? evalConstParamValue(ov.e, new Map(), undefined, undefined, dw) : ov.v) >>> 0
         : evalConstParamValue(d.value, scope.params, scope.psigned, scope.pwidth, dw) >>> 0;
     if (ranged) val = (val & maskOf(w)) >>> 0;
+    const lk = (n: string) => {
+      const wide = scope.pwide.get(n);
+      if (wide) return { words: wide.words, width: wide.width, signed: false };
+      if (scope.params.has(n))
+        return {
+          words: [scope.params.get(n)! >>> 0],
+          width: scope.pwidth.get(n) ?? 32,
+          signed: scope.psigned.get(n) ?? false,
+        };
+      return null;
+    };
+    let pw = w;
+    let psgn = sgn;
+    if (!ranged) {
+      // an unsized parameter whose value holds a 2^31+ decimal keeps the
+      // value's own width and sign, as Icarus does (F113): localparam
+      // P = 3000000000 + 5 is the positive 3000000005, not a negative
+      // 32-bit pattern, and P = 3000000000 * 5 keeps all 34 bits
+      const src = ov != null ? (ov.e ?? null) : d.value;
+      if (src && containsBigLit(src as RtExpr)) {
+        const r = evalBigLitWide(src as RtExpr, lk);
+        if (r) {
+          const words: number[] = [];
+          let b = r.big;
+          for (let i = 0; i < Math.ceil(r.w / 32); i++) {
+            words.push(Number(b & 0xffffffffn) >>> 0);
+            b >>= 32n;
+          }
+          scope.pwide.set(d.name, { words, width: r.w });
+          scope.pbig.add(d.name);
+          val = words[0];
+          pw = r.w;
+          psgn = r.s;
+        }
+      }
+    }
     if (wFull > 32) {
       // a ranged parameter wider than 32 bits keeps its full value for
       // wide-constant contexts (F47); the capped 32-bit value stays for
       // every other use
-      const lk = (n: string) => {
-        const wide = scope.pwide.get(n);
-        if (wide) return { words: wide.words, width: wide.width, signed: false };
-        if (scope.params.has(n))
-          return {
-            words: [scope.params.get(n)! >>> 0],
-            width: scope.pwidth.get(n) ?? 32,
-            signed: scope.psigned.get(n) ?? false,
-          };
-        return null;
-      };
       const src = ov != null && ov.e ? ov.e : ov != null && !ov.e ? null : d.value;
       const words = src ? evalWideConst(src as RtExpr, wFull, lk) : null;
       if (words) scope.pwide.set(d.name, { words: Array.from(words), width: wFull });
     }
     scope.params.set(d.name, val);
-    scope.psigned.set(d.name, sgn);
-    scope.pwidth.set(d.name, w);
-    psLW[d.name] = w;
-    psLS[d.name] = sgn;
+    scope.psigned.set(d.name, psgn);
+    scope.pwidth.set(d.name, pw);
+    psLW[d.name] = pw;
+    psLS[d.name] = psgn;
   }
 
   // --- expand generate blocks ---
@@ -550,6 +614,7 @@ function instantiate(
         signed: scope.psigned.get(name) ?? false,
         width: scope.pwidth.get(name) ?? 32,
         wide: scope.pwide.get(name),
+        big: scope.pbig.has(name),
       };
     const ent = scope.names.get(name);
     if (ent) return ent;
@@ -586,6 +651,9 @@ function instantiate(
             value: r.value,
             ...(r.signed ? { signed: true } : {}),
             ...(r.wide ? { wideWords: r.wide.words, width: r.wide.width } : {}),
+            // the substituted literal behaves like the unsized decimal it
+            // came from: runtime expressions take the wide path (F113)
+            ...(r.big ? { uwidth: r.wide ? r.wide.width : r.width } : {}),
           };
         if (r.kind === 'mem' || r.kind === 'mem2d')
           throw new Error('memory used without an index: ' + e.name);

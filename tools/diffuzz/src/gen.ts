@@ -264,6 +264,18 @@ export function generate(seed: number, opts: GenOpts = {}): GenCase {
     lines.push(`    endcase`);
     lines.push(`  end`);
   }
+  // sometimes a comb block that reads back its own blocking result — the
+  // default-then-update idiom must settle at the updated value (F117)
+  const COMB_RB = rnd() < 0.3;
+  if (COMB_RB) {
+    const src = pick(inputs);
+    lines.push(`  reg [7:0] rb;`);
+    lines.push(`  integer rbi;`);
+    lines.push(`  always @(*) begin`);
+    lines.push(`    rb = 0;`);
+    lines.push(`    for (rbi = 0; rbi < 4; rbi = rbi + 1) rb = rb + ${src}[rbi];`);
+    lines.push(`  end`);
+  }
   lines.push(`endmodule`);
 
   // testbench: drive inputs on even times with seeded values
@@ -311,6 +323,7 @@ export function generate(seed: number, opts: GenOpts = {}): GenCase {
 
   const signals = [
     ...(ENUM_FSM ? ['d0.st'] : []),
+    ...(COMB_RB ? ['d0.rb'] : []),
     ...regs.map((r) => `d0.${r.name}`),
     ...wires.map((w) => `d0.${w.name}`),
     ...inputs.map((n) => `d0.${n}`),

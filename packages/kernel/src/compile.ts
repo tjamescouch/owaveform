@@ -53,6 +53,10 @@ function exprSrc(e: RtExpr, sc: CompileScope, W?: number, S?: boolean): string {
     case 'num': {
       const f = (e as { fill?: string }).fill;
       if (f === 'x' || f === 'z') throw new Error('not compilable: x/z fill literal');
+      if (((e as { uwidth?: number }).uwidth ?? 0) > 32)
+        // an unsized decimal of 2^31+ widens its whole expression past 32
+        // bits (F113); the interpreter's wide path handles that
+        throw new Error('not compilable: unsized decimal of 2^31 or more');
       if (f) return lit(f === '1' ? maskOf(W) : 0);
       // literals extend statically
       let v = (e.value & maskOf(e.width)) >>> 0;

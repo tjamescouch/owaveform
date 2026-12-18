@@ -36,6 +36,8 @@ export interface Signal {
   zmask: number;
   /** bits currently unknown (value bits are 0 there); all non-wide signals x-init */
   xmask: number;
+  /** SystemVerilog 2-state type (bit, int): writes fold x and z to 0 (F118) */
+  twoState: boolean;
   /** word storage for widths > 32 (select-only access, see SEMANTICS.md) */
   wide: Uint32Array | null;
   /** wakeups registered by processes and continuous assigns */
@@ -141,6 +143,8 @@ export interface DisplayArg {
   x: number;
   w: number;
   s?: boolean;
+  /** full value when the self-determined width exceeds 32 bits (F113) */
+  big?: bigint;
 }
 
 /**
@@ -164,6 +168,14 @@ export function formatDisplay(fmt: string, args: (DisplayArg | number)[]): strin
 
       // h/b/o print by bit-group; the group digit is x/X when unknown
       const grouped = (bits: number): string => {
+        if (a.big != null) {
+          // the wide path never carries x (F113)
+          const digits = Math.ceil(a.w / bits);
+          let s = '';
+          for (let g = digits - 1; g >= 0; g--)
+            s += Number((a.big >> BigInt(g * bits)) & BigInt((1 << bits) - 1)).toString(1 << bits);
+          return minimal ? s.replace(/^0+(?=.)/, '') : s;
+        }
         const digits = Math.ceil(a.w / bits);
         let s = '';
         for (let g = digits - 1; g >= 0; g--) {
@@ -209,6 +221,17 @@ export function formatDisplay(fmt: string, args: (DisplayArg | number)[]): strin
         case 't':
         case 'd':
         default: {
+          if (a.big != null) {
+            // full-width value past 32 bits (F113); never x
+            const neg = a.s && c === 'd' && (a.big >> BigInt(a.w - 1)) & 1n;
+            s = String(neg ? a.big - (1n << BigInt(a.w)) : a.big);
+            if (c === 'd' && !minimal && !width) {
+              const max = a.s ? -(1n << BigInt(a.w - 1)) : (1n << BigInt(a.w)) - 1n;
+              const padTo = String(max).length;
+              if (s.length < padTo) s = ' '.repeat(padTo - s.length) + s;
+            }
+            break;
+          }
           if (!a.x) {
             // %d of a signed operand prints signed decimal (IEEE 1364,
             // matching Icarus); %t and unsigned operands stay unsigned.

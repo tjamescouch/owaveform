@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- **Review fixes F117–F121, F113**: a combinational block that reads
+  back its own blocking writes now settles at the updated value and
+  stays wakeable after a loop-guard trip (F117, with a new diffuzz
+  pattern); `bit`/`int` fold x and z to 0 on every write (F118);
+  `===`/`!==` evaluate in the comparison context and a bare `'z` item
+  matches any casez subject (F119); enum members keep the base type's
+  width and signedness, an unranged `logic` base makes 1-bit members,
+  and a `localparam` can use a member declared above it (F120); the
+  SystemVerilog words (`logic`, `bit`, `int`, `typedef`, `enum`,
+  `unique`, `unique0`, `priority`) are contextual, so Verilog-2001
+  designs using them as names parse again (F121); and any expression
+  holding an unsized decimal of 2^31+ takes the wide path at run time,
+  in $display, and in parameters, so comparisons, division, modulo and
+  shifts match Icarus (F113 — a directed 928-expression sweep agrees
+  case for case).
+
 - **npm**: PUBLISHED — the five library packages are live at 0.1.0. They (`@owaveform/grammar`, `kernel`,
   `synth`, `vcd`, `wave-view`) build real ESM JS + declarations into
   `dist/` and carry publish metadata (v0.1.0, `publishConfig` pointing

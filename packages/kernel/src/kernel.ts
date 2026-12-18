@@ -25,6 +25,7 @@ import {
   caseCtx,
   eval4,
   evalConst,
+  evalBigLitSelf,
   evalExpr,
   evalZ,
   exprSigned,
@@ -219,8 +220,16 @@ export class Kernel {
     return assignCtx(lv, expr, this.ctx);
   }
 
+  /**
+   * The combinational block currently executing, if any. A comb block's own
+   * blocking writes must not wake it: the block is not waiting at its @(*)
+   * while it runs, so in Verilog it never sees its own changes (F117).
+   * Everything else — other blocks, continuous assigns — wakes as usual.
+   */
+  runningComb: Wakeable | null = null;
+
   enqueue(w: Wakeable): void {
-    if (w.queued) return;
+    if (w.queued || w === this.runningComb) return;
     w.queued = true;
     this.active.push(w);
   }
@@ -254,8 +263,11 @@ export class Kernel {
       return;
     }
     const m = maskOf(sig.width);
-    const x = (xmask & m) >>> 0;
-    const v = (value & m & ~x) >>> 0;
+    const rawX = (xmask & m) >>> 0;
+    // a 2-state signal (bit, int) folds x to 0 on every write, as Icarus
+    // does, not only at initialization (F118)
+    const x = sig.twoState ? 0 : rawX;
+    const v = (value & m & ~rawX) >>> 0;
     if (sig.value === v && sig.xmask === x) return;
     const oldV = sig.value,
       oldU = sig.xmask | sig.zmask;
@@ -268,9 +280,12 @@ export class Kernel {
   /** tristate resolution result: value (x/z bits already 0) + xmask + zmask */
   writeResolved(sig: Signal, value: number, xmask: number, zmask: number): void {
     const m = maskOf(sig.width);
-    const z = (zmask & m) >>> 0;
-    const x = (xmask & m & ~z) >>> 0;
-    const v = (value & ~z & ~x & m) >>> 0;
+    const rawZ = (zmask & m) >>> 0;
+    const rawX = (xmask & m & ~rawZ) >>> 0;
+    // 2-state signals fold x and z to 0 (F118)
+    const z = sig.twoState ? 0 : rawZ;
+    const x = sig.twoState ? 0 : rawX;
+    const v = (value & ~rawZ & ~rawX & m) >>> 0;
     if (sig.value === v && sig.zmask === z && sig.xmask === x) return;
     const oldV = sig.value,
       oldU = sig.xmask | sig.zmask;
@@ -491,6 +506,19 @@ export class Kernel {
 
   /** evaluate a $display/$monitor argument with x plane and static width */
   private dispArg(e: RtExpr): DisplayArg {
+    // a display argument is self-determined: an expression holding a 2^31+
+    // decimal is wider than 32 bits there, and Icarus prints the full value
+    // (3000000000 + 5 prints 3000000005), so it goes the wide path (F113)
+    const wide = evalBigLitSelf(e, this.ctx);
+    if (wide) {
+      return {
+        v: Number(wide.big & 0xffffffffn) >>> 0,
+        x: 0,
+        w: wide.w,
+        s: wide.s,
+        big: wide.big,
+      };
+    }
     const r = this.eval4(e);
     return { v: r.v, x: r.x, w: exprWidth(e, this.ctx), s: exprSigned(e, this.ctx) };
   }
@@ -516,13 +544,13 @@ export class Kernel {
         w.queued = false;
         w.run();
         if (this.finished) {
-          this.active.length = 0;
+          this.drainActive();
           this.nba.length = 0;
           break;
         }
         if (++ticks > ACTIVE_BUDGET) {
           this.warnCombLoop();
-          this.active.length = 0;
+          this.drainActive();
           break;
         }
       }
@@ -559,6 +587,15 @@ export class Kernel {
         );
       }
     }
+  }
+
+  /**
+   * Empty the active queue, resetting queued flags — a wakeable abandoned
+   * with queued=true could never be enqueued again (F117's freeze).
+   */
+  private drainActive(): void {
+    for (const w of this.active) w.queued = false;
+    this.active.length = 0;
   }
 
   private warnCombLoop(): void {
@@ -673,7 +710,13 @@ export class Kernel {
     // item's literal z (and x) bits into don't-cares
     let dc = 0;
     if (kind !== 'case' && item.type === 'num') {
-      dc = ((item.zmask ?? 0) | (kind === 'casex' ? (item.xmask ?? 0) : 0)) >>> 0;
+      const f = (item as { fill?: string }).fill;
+      if (f === 'z' || (kind === 'casex' && f === 'x')) {
+        // a fill literal replicates across the subject's width (F119)
+        dc = maskOf(cw ?? 32);
+      } else {
+        dc = ((item.zmask ?? 0) | (kind === 'casex' ? (item.xmask ?? 0) : 0)) >>> 0;
+      }
     }
     return (
       (subj.v & ~dc) >>> 0 === (it.v & ~dc) >>> 0 && (subj.x & ~dc) >>> 0 === (it.x & ~dc) >>> 0
@@ -694,7 +737,18 @@ class Process implements Wakeable {
   run(): void {
     if (this.gen) return; // suspended at a # delay: triggers are ignored (LRM)
     this.gen = this.makeGen();
-    this.resume();
+    if (this.def.kind === 'comb') {
+      // a comb block runs to completion synchronously (# is refused in it);
+      // mark it as the running comb so its own writes do not re-wake it (F117)
+      this.kernel.runningComb = this;
+      try {
+        this.resume();
+      } finally {
+        this.kernel.runningComb = null;
+      }
+    } else {
+      this.resume();
+    }
   }
 
   private makeGen(): Generator<number, void> {

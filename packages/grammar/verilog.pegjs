@@ -420,16 +420,20 @@ Number
 Ident
   = !Keyword name:$([a-zA-Z_][a-zA-Z0-9_$]*) { return name; }
 
+// The SystemVerilog words (logic, bit, int, typedef, enum, unique, unique0,
+// priority) are CONTEXTUAL: they lead their own grammar rules but stay legal
+// as identifiers, because they are ordinary names in Verilog-2001/2005 and
+// a design may use them as signals (F121). PEG ordering keeps the keyword
+// reading first wherever both could apply, and backtracking restores the
+// identifier reading (e.g. `priority = 2;` vs `priority case (s)`).
 Keyword
   = ("endmodule" / "endfunction" / "endcase" / "end"
     / "module" / "input" / "output" / "inout" / "wire" / "reg"
-    / "logic" / "bit"
     / "assign" / "always_ff" / "always_comb" / "always_latch" / "always"
     / "initial" / "begin"
     / "if" / "else" / "posedge" / "negedge" / "or"
     / "parameter" / "localparam" / "casez" / "casex" / "case" / "default"
-    / "function" / "signed" / "integer" / "int" / "for" / "genvar" / "generate" / "endgenerate"
-    / "typedef" / "enum" / "unique0" / "unique" / "priority") !IdChar
+    / "function" / "signed" / "integer" / "for" / "genvar" / "generate" / "endgenerate") !IdChar
 
 IdChar = [a-zA-Z0-9_$]
 

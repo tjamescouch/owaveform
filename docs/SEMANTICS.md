@@ -53,8 +53,9 @@ documented here. The seed differential corpus lives in
   `kernel/test/signed-width.test.ts`; the diffuzz signed-mode corpus
   (s-seeds 2001–2100) fuzzes the calculus against Icarus. Remaining cap:
   context widths above 32 bits evaluate at 32 (wider signals are select-only,
-  see CPU-milestone additions), and `===`/`!==` compare at self-determined
-  widths.
+  see CPU-milestone additions). `===`/`!==` evaluate both sides in the
+  comparison context, like `==` — the larger of the two self-widths — so a
+  fill literal replicates to the other operand's width (F119).
 - **Division/modulo by zero** yield `0` instead of X. **Shifts ≥ 32** yield `0`.
 - **Out-of-range bit selects** use JavaScript shift semantics (count mod 32) instead
   of returning X. Out-of-range _memory_ reads return 0; out-of-range memory writes
@@ -126,7 +127,8 @@ tests and a frozen diffuzz corpus (sv-seeds 3001-3100):
   consequence: the synthesis extern report flags an assign-driven
   `logic` as a reg.
 - **`bit` and `int`**: 2-state — they read 0, never x, before any
-  write. `int` is 32-bit signed like `integer`, minus the x-init.
+  write, and every later write folds x and z to 0, as Icarus does
+  (F118). `int` is 32-bit signed like `integer`, minus the x plane.
 - **`always_ff @(edge ...)`**: an edge process; refused by name when
   the sensitivity list has no `posedge`/`negedge`. **`always_comb`**
   and **`always_latch`**: combinational processes with inferred
@@ -153,16 +155,33 @@ FSMs and case qualifiers):
   names it.
 - **`enum`**, typedef'd or inline: every member becomes a module
   constant (localparam-like, never overridable), counting up from 0
-  unless a member states a value; a ranged base (`enum logic [1:0]`)
-  makes the members ranged constants and the variable that width. An
-  enum with no base is SV's default, `int` — 32-bit signed 2-state.
-  Members work anywhere a constant does, including range expressions
-  (`logic [W16-1:0]`). SV's strong enum typing is NOT checked: we
-  accept any assignment Icarus would demand a cast for, so the fuzzer
-  only generates member-typed assignments.
+  unless a member states a value. A member takes the base type's width
+  AND signedness (F120): `enum logic signed [2:0] {N = -2}` makes N a
+  3-bit signed constant that compares and prints as −2, an unranged
+  `logic`/`bit` base makes 1-bit members, and an enum with no base is
+  SV's default, `int` — 32-bit signed 2-state. Members and parameters
+  share one declaration-ordered list, so a `localparam` may use a
+  member declared above it. Members work anywhere a constant does,
+  including range expressions (`logic [W16-1:0]`). SV's strong enum
+  typing is NOT checked: we accept any assignment Icarus would demand
+  a cast for, so the fuzzer only generates member-typed assignments.
 - **`unique` / `unique0` / `priority`** case qualifiers: parsed and
   carried on the AST, simulated as a plain `case` — the runtime
   violation checks are a stated boundary, not an emulated one.
+- **Contextual keywords** (F121): the SystemVerilog words `logic`,
+  `bit`, `int`, `typedef`, `enum`, `unique`, `unique0` and `priority`
+  stay legal as identifiers, because they are ordinary names in
+  Verilog-2001/2005 (`reg [1:0] priority;` parses and runs). The
+  keyword reading wins wherever both could apply, so this accepts a
+  superset of both standards — Icarus in SV mode would reject
+  `reg unique;`, we do not.
+- **Combinational self-triggering** (F117): a comb block's own
+  blocking writes do not re-wake it while it runs — the block is not
+  waiting at its `@(*)` during execution, so in Verilog it never sees
+  its own changes. The default-then-update idiom
+  (`z = 0; z = z | a;`) settles at the updated value; the loop budget
+  still catches genuine comb loops between blocks, and when it trips,
+  the drained blocks stay wakeable (both halves of F117's freeze).
 
 ## Language subset boundary (rejected today; deferred)
 
@@ -279,18 +298,28 @@ part-selects and 2-D arrays, once listed here, are supported now.
   3000000000, 65 for 2^63): the value stays positive -- 2^63
   zero-extends, `3000000000 >>> 32` is 0 -- while negative values
   beside it keep their sign, so `s > -2147483648` is `s > -2^31` and
-  `-5 % 3000000000` is `-5` (F66, F75). In a 32-bit run-time context
-  the literal truncates to its 32-bit pattern, as in Icarus. Covers sized and wide unsized literals, `~`,
-  unary `-`, `+ - * / % & | ^ ^~`, constant shifts, `?:`, nested
-  concatenation and replication, and ranged parameters wider than 32
-  bits. Known deviation: a constant multiply whose unsized-decimal
-  operand makes the product overflow the context width folds
-  context-dependently in Icarus (one subexpression, three contexts,
-  three answers when probed); owaveform cuts it at the context width
-  like every other operator. Sized multiplies agree everywhere tested. A constant form
-  outside this list (a comparison, a reduction, division by zero) and
-  any non-constant right-hand side evaluate at 32 bits and zero-extend.
-  Traces and the viewer carry the low 32 bits.
+  `-5 % 3000000000` is `-5` (F66, F75). Any RUN-TIME expression holding
+  such a literal also takes the wide path (F113): the 33-bit literal
+  widens the whole expression, as Icarus does, so `3000000000 > 5` is
+  true, `3000000000 / 2` is 1500000000 and `s < 3000000000` holds for
+  any signed 32-bit `s` — a 32-bit ASSIGNMENT still truncates the final
+  value, like Icarus. A $display argument is self-determined and prints
+  the full magnitude (`3000000000 * 5` prints 15000000000), and an
+  unsized parameter keeps its value's own width and sign (`localparam
+P = 3000000000 + 5` is the positive 3000000005). When a signal in
+  such an expression carries x or z the wide path declines and the
+  32-bit evaluation stands. Covers sized and wide unsized literals,
+  `~`, unary `-`, `+ - * / % & | ^ ^~`, comparisons, constant shifts,
+  `?:`, nested concatenation and replication, and ranged parameters
+  wider than 32 bits. Known deviation: a constant multiply whose
+  unsized-decimal operand makes the product overflow the context width
+  folds context-dependently in Icarus (one subexpression, three
+  contexts, three answers when probed); owaveform cuts it at the
+  context width like every other operator. Sized multiplies agree
+  everywhere tested. A constant form outside this list (a reduction,
+  division by zero) and any non-constant right-hand side without a
+  2^31+ decimal evaluate at 32 bits and zero-extend. Traces and the
+  viewer carry the low 32 bits.
 - **Indexed part-selects** `[base +: w]` / `[base -: w]`: width constant, base may
   be dynamic (reads, blocking/non-blocking writes, functions).
 - **Tristate (Z-plane lite)**: whole-signal continuous assigns evaluate a (value,
