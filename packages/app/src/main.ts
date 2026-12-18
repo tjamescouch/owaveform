@@ -60,6 +60,19 @@ function initialSource(): string {
 
 const editor = createEditor(document.getElementById('editor')!, initialSource(), () => run());
 
+// A click on a share link that lands in an ALREADY-OPEN tab changes only
+// the fragment, and a fragment-only navigation never reloads the page --
+// without this listener the previous design stays on screen no matter
+// what the new URL carries.
+window.addEventListener('hashchange', () => {
+  const m = location.hash.match(/^#src=(.+)$/);
+  if (!m) return;
+  const src = decompressFromEncodedURIComponent(m[1]);
+  if (!src) return;
+  editor.setValue(src);
+  run();
+});
+
 function setStatus(msg: string, cls?: string): void {
   statusEl.textContent = msg;
   statusEl.className = cls || '';

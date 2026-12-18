@@ -134,4 +134,15 @@ b101 "
     expect(document.getElementById('status')!.textContent).toBe('PARSE ERROR');
     expect(document.getElementById('parseErr')!.textContent).toMatch(/line 2/);
   });
+  // LAST: this one replaces the loaded design, so it runs after
+  // every demo-inspecting test
+  it('follows a share link into the open tab (hashchange reloads #src=)', async () => {
+    const { compressToEncodedURIComponent } = await import('lz-string');
+    const other = 'module other_top; initial begin $display("hi"); $finish; end endmodule';
+    location.hash = '#src=' + compressToEncodedURIComponent(other);
+    window.dispatchEvent(new window.Event('hashchange'));
+    await new Promise((r) => setTimeout(r, 0));
+    const status = document.getElementById('status')!;
+    expect(status.textContent).toMatch(/^other_top/);
+  });
 });
