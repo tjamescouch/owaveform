@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **npm**: the five library packages (`@owaveform/grammar`, `kernel`,
+  `synth`, `vcd`, `wave-view`) build real ESM JS + declarations into
+  `dist/` and carry publish metadata (v0.1.0, `publishConfig` pointing
+  at dist, files whitelists); a packed kernel+grammar pair runs a
+  simulation from plain node.
 - **SystemVerilog stage 1** (Icarus `-g2005-sv` as the oracle): `logic`
   declarations and ANSI ports, 2-state `bit`/`int` (read 0 before any
   write), `always_ff` (refused without an edge), `always_comb`/
