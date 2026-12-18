@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **npm**: the five library packages (`@owaveform/grammar`, `kernel`,
+- **npm**: PUBLISHED — the five library packages are live at 0.1.0. They (`@owaveform/grammar`, `kernel`,
   `synth`, `vcd`, `wave-view`) build real ESM JS + declarations into
   `dist/` and carry publish metadata (v0.1.0, `publishConfig` pointing
   at dist, files whitelists); a packed kernel+grammar pair runs a
