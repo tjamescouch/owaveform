@@ -4,6 +4,9 @@ A browser-native Verilog simulator and waveform viewer. Paste or load RTL,
 simulate it instantly with zero install, inspect waveforms with real
 logic-analyzer ergonomics.
 
+**[Open it in your browser](https://tjamescouch.github.io/owaveform/)** — no install, no account: paste
+Verilog, press run, read waveforms.
+
 The honest pitch: **the fastest path from RTL idea to waveform on a screen** — for
 education, interview prep, quick experiments, and embedding in docs and blog posts.
 Not SystemVerilog-complete, not a Verilator replacement — and, as of stage 4,
