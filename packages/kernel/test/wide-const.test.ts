@@ -236,6 +236,33 @@ endmodule`,
 endmodule`,
     expect: ['HI 1 LO 0'],
   },
+  {
+    name: 'an unsized decimal of 2^63 or more zero-extends (F66)',
+    src: `module t;
+  reg [95:0] b;
+  reg [63:0] c;
+  initial begin
+    b = 9223372036854775808;
+    c = 9223372036854775808 / 2;
+    #1 $display("B %0h %0h %0h C %0h %0h", b[95:64], b[63:32], b[31:0], c[63:32], c[31:0]);
+    $finish;
+  end
+endmodule`,
+    expect: ['B 0 80000000 0 C 40000000 0'],
+  },
+  {
+    name: 'an unsized decimal past 2^31 stays positive in a condition (F66)',
+    src: `module t;
+  reg [63:0] b, c;
+  initial begin
+    b = (3000000000 >>> 32) ? 64'd1 : 64'd2;
+    c = (3000000000 / 4000000000) ? 64'd1 : 64'd2;
+    #1 $display("B %0d C %0d", b[31:0], c[31:0]);
+    $finish;
+  end
+endmodule`,
+    expect: ['B 2 C 2'],
+  },
 ];
 
 describe('wide constant assigns (F47)', () => {

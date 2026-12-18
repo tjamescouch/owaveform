@@ -331,7 +331,13 @@ Number
   / digits:$([0-9][0-9_]*) {
       const clean = digits.replace(/_/g, "");
       const full = parseInt(clean, 10);
-      const node = { type: "num", width: 32, value: full >>> 0, signed: true, unsized: true };
+      // an unsized decimal is signed in Verilog, but one whose value sets
+      // bit 31 or beyond is a positive VALUE: Icarus keeps the value and
+      // never sign-extends it, so mark it unsigned here -- that covers
+      // 32-bit contexts (conditions, shifts, division) and wide words
+      // alike (F52, F66)
+      const node = { type: "num", width: 32, value: full >>> 0,
+                     signed: full < 0x80000000, unsized: true };
       if (full > 0xffffffff) {
         // an unsized decimal wider than 32 bits keeps its full value for
         // wide-constant contexts (F47); 32-bit contexts still truncate

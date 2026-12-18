@@ -209,8 +209,10 @@ settle…`) and moves on instead of hanging.
   expression is signed (`b = 8'shff` fills every word; `32'shffffffff +
 64'h0` does not), `?:` conditions and shift counts are evaluated at
   their own width (`(4'd15 + 4'd1)` tests and shifts as 0), and an
-  unsized decimal written as 2147483648..4294967295 is a positive value,
-  never sign-extended. Covers sized and wide unsized literals, `~`,
+  unsized decimal of 2147483648 or more is a positive value -- it
+  parses as unsigned, so it is never sign-extended, in 32-bit contexts
+  (conditions, shifts, division) and in wide words alike: 2^63
+  zero-extends (F66). Covers sized and wide unsized literals, `~`,
   unary `-`, `+ - * / % & | ^ ^~`, constant shifts, `?:`, nested
   concatenation and replication, and ranged parameters wider than 32
   bits. Known deviation: a constant multiply whose unsized-decimal
