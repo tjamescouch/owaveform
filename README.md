@@ -9,10 +9,11 @@ Verilog, press run, read waveforms.
 
 The honest pitch: **the fastest path from RTL idea to waveform on a screen** — for
 education, interview prep, quick experiments, and embedding in docs and blog posts.
-Not SystemVerilog-complete, not a Verilator replacement — and, as of stage 4,
-quietly also a synthesis tool: the same differential discipline that built the
-simulator now lowers a verified subset to LUT networks for a real FPGA
-([ROADMAP.md](ROADMAP.md)).
+Not SystemVerilog-complete, not a Verilator replacement. And it no longer stops at
+simulation: **the same engine synthesizes** — the elaborated design lowers through
+a word-level netlist to 4-input LUTs and flops, emitted both as structural Verilog
+and as the Yosys-format JSON that nextpnr places on a real FPGA, with every stage
+held to the simulator bit-for-bit ([the synthesis story](#synthesis-the-netlist-you-can-check)).
 
 ![owaveform simulating an unmodified third-party single-cycle CPU — hierarchy tree, control signals, and $display console output](docs/cpu-milestone.png)
 
@@ -35,8 +36,45 @@ pasted straight into the editor — output matches Icarus Verilog exactly._
   named markers with a Δ table, keyboard navigation, PAN/ZOOM drag modes
 - **VCD in and out**: streaming quirk-tolerant reader (drag a Verilator/Icarus
   dump onto the wave pane) and writer
+- **Synthesis with receipts**: RTL → word netlist → optimize → LUT4 + flops,
+  two backends from one mapped network, and every step must simulate
+  bit-identically against the original in our kernel *and* in Icarus —
+  the netlist is checked the same way the simulator was built
 - **Shareable**: session sidecar JSON, `#src=` URLs with the design compressed
   into the fragment, offline-capable PWA, dependency-free single-file build
+
+## Synthesis: the netlist you can check
+
+The reason engineers fear a new synthesis tool is that nobody can check a
+netlist by reading it. owaveform's answer is the discipline that built the
+simulator: **every transform ships with a referee, and the referee is the
+simulator itself.**
+
+- `packages/synth` lowers the elaborated design to a word-level netlist,
+  optimizes it (constant folding, common-subexpression sharing, dead-cell
+  sweep — measured 6–18% of cells gone across the seven sel2rtl
+  artifacts, block4 1823 → 1499), then technology-maps to
+  **4-input LUTs and per-bit flops**, re-implementing the kernel's width
+  calculus at the bit level.
+- **Two backends, one mapped network**: structural Verilog over simulation
+  primitives (so the mapped design runs right back in the simulator and in
+  Icarus), and Yosys-format JSON over ECP5 cells (`LUT4`, `TRELLIS_FF`)
+  that `nextpnr-ecp5` places.
+- **The house rule**: every in-subset fixture must simulate bit-identically
+  against the original RTL — in our kernel and in Icarus — at every stage
+  (raw netlist, optimized, mapped), and the differential fuzz corpora hold
+  as refinement: defined bits must match exactly, x bits constrain nothing.
+  A netlist that cannot pass does not ship.
+- **The stack it exists for**: a network trained in
+  [sel](https://github.com/tjamescouch/sel), compiled to fixed point by
+  [sel2rtl](https://github.com/tjamescouch/sel2rtl), synthesized here,
+  burned to an FPGA. The UART-wrapped transformer block for the first board
+  (iCESugar-Pro, ECP5) is already verified bit-for-bit against its Python
+  reference in both simulators — before any bitstream exists.
+
+Block RAM and DSP inference (`DP16KD`, `MULT18X18D`) are next
+([ROADMAP.md](ROADMAP.md)); until then memories reach hardware through the
+yosys flow and multipliers map as shift-add arrays.
 
 ## Quickstart
 
@@ -55,6 +93,7 @@ pnpm diffuzz -n 100   # differential fuzz vs Icarus (brew/apt install iverilog)
 | ---------------------- | --------------------------------------------------------- |
 | `@owaveform/grammar`   | peggy grammar, preprocessor, and AST types for the subset |
 | `@owaveform/kernel`    | event-driven simulation kernel (no DOM)                   |
+| `@owaveform/synth`     | word netlist, optimize passes, LUT4 techmap, two backends |
 | `@owaveform/vcd`       | streaming VCD reader/writer                               |
 | `@owaveform/wave-view` | three.js waveform viewer component, framework-free        |
 | `@owaveform/app`       | the web app, a thin shell over the packages               |
