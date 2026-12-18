@@ -175,6 +175,13 @@ export function generate(seed: number, opts: GenOpts = {}): GenCase {
     lines.push(
       `  ${SV && rnd() < 0.7 ? 'logic' : 'reg'} ${r.signed ? 'signed ' : ''}[${r.width - 1}:0] ${r.name};`,
     );
+  // SV stage 2: sometimes a typedef'd enum state machine beside the
+  // regs -- members are module constants, the register is enum-typed
+  const ENUM_FSM = SV && !SGN && rnd() < 0.4;
+  if (ENUM_FSM) {
+    lines.push(`  typedef enum logic [1:0] {E_A, E_B, E_C = 3} st_t;`);
+    lines.push(`  st_t st;`);
+  }
   for (let i = 0; i < NUM_WIRES; i++) {
     const w = wires[i];
     if (SV && rnd() < 0.5) {
@@ -211,7 +218,9 @@ export function generate(seed: number, opts: GenOpts = {}): GenCase {
       }
     };
     if (rnd() < 0.35) {
-      // case-based FSM update on a wire slice
+      // case-based FSM update on a wire slice; in SV mode sometimes
+      // qualified unique/priority (stage 2: simulated as plain case)
+      const q = SV && rnd() < 0.3 ? pick(['unique ', 'priority ']) : '';
       const sel = `w${int(NUM_WIRES)}[2:0]`;
       const items: string[] = [];
       const used = new Set<number>();
@@ -222,7 +231,7 @@ export function generate(seed: number, opts: GenOpts = {}): GenCase {
         items.push(`        3'd${v}: ${upd()}`);
       }
       items.push(`        default: ${upd()}`);
-      updates.push(`      case (${sel})\n${items.join('\n')}\n      endcase`);
+      updates.push(`      ${q}case (${sel})\n${items.join('\n')}\n      endcase`);
     } else if (rnd() < 0.4) {
       updates.push(`      if (${expr32(1, NUM_WIRES)} != 0) ${upd()}\n      else ${upd()}`);
     } else {
@@ -242,6 +251,18 @@ export function generate(seed: number, opts: GenOpts = {}): GenCase {
       lines.push(`    end`);
       lines.push(`  end`);
     }
+  }
+  if (ENUM_FSM) {
+    lines.push(`  always_ff @(posedge clk or posedge rst) begin`);
+    lines.push(`    if (rst) st <= E_A;`);
+    lines.push(`    else ${rnd() < 0.5 ? 'unique ' : ''}case (st)`);
+    lines.push(`      E_A: st <= E_B;`);
+    // an if/else, not a ternary: SV enums are strongly typed and a
+    // ternary of members decays to int (Icarus demands a cast)
+    lines.push(`      E_B: if (${pick(inputs)}[0]) st <= E_C; else st <= E_A;`);
+    lines.push(`      default: st <= E_A;`);
+    lines.push(`    endcase`);
+    lines.push(`  end`);
   }
   lines.push(`endmodule`);
 
@@ -289,6 +310,7 @@ export function generate(seed: number, opts: GenOpts = {}): GenCase {
   lines.push(`endmodule`);
 
   const signals = [
+    ...(ENUM_FSM ? ['d0.st'] : []),
     ...regs.map((r) => `d0.${r.name}`),
     ...wires.map((w) => `d0.${w.name}`),
     ...inputs.map((n) => `d0.${n}`),

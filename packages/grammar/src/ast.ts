@@ -46,7 +46,47 @@ export type Direction = 'input' | 'output' | 'inout';
 export type NetKind = 'wire' | 'reg' | 'logic' | 'bit';
 
 export type Item =
-  ParamDecl | Decl | Assign | Always | Initial | FunctionDecl | GenvarDecl | GenerateBlock | Inst;
+  | ParamDecl
+  | Decl
+  | Assign
+  | Always
+  | Initial
+  | FunctionDecl
+  | GenvarDecl
+  | GenerateBlock
+  | Inst
+  | Typedef
+  | TypedDecl;
+
+/** SystemVerilog typedef: names a packed base type or an enum. */
+export interface Typedef {
+  type: 'typedef';
+  name: string;
+  base: TypeSpec;
+}
+
+export type TypeSpec = NetTypeSpec | EnumTypeSpec;
+
+export interface NetTypeSpec {
+  t: 'net';
+  kind: NetKind | 'integer' | 'int';
+  signed: boolean;
+  range: Range | null;
+}
+
+export interface EnumTypeSpec {
+  t: 'enum';
+  /** null = SV default base, int (32-bit signed 2-state). */
+  base: { kind: NetKind | 'int'; signed: boolean; range: Range | null } | null;
+  members: { name: string; value: Expr | null }[];
+}
+
+/** A declaration whose type is a typedef name: `state_t s, t;`. */
+export interface TypedDecl {
+  type: 'typeddecl';
+  tname: string;
+  names: string[];
+}
 
 export type GenItem = GenFor | GenIf | Item;
 
@@ -90,10 +130,12 @@ export interface ParamDecl {
 export interface Decl {
   type: 'decl';
   dir: Direction | null;
-  kind: NetKind | 'integer' | 'int' | null;
+  kind: NetKind | 'integer' | 'int' | 'enum' | null;
   signed?: boolean;
   range: Range | null;
   names: string[];
+  /** Inline enum variable declaration: the spec whose members become constants. */
+  enum?: EnumTypeSpec;
   inits?: { name: string; init: Expr | null; dim?: Range | null }[];
   /** Memory dimension per name (e.g. reg [7:0] mem [0:255]), null for scalars. */
   dims?: (Range | null)[];
@@ -182,6 +224,8 @@ export interface If {
 export interface Case {
   type: 'case';
   kind: 'case' | 'casez' | 'casex';
+  /** unique/unique0/priority qualifier: parsed, simulated as plain case. */
+  check?: 'unique' | 'unique0' | 'priority' | null;
   subject: Expr;
   items: CaseItem[];
   loc: Loc;

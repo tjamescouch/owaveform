@@ -6,6 +6,7 @@
  */
 import type {
   Conn,
+  Decl,
   Design as AstDesign,
   Expr,
   GenBody,
@@ -16,6 +17,7 @@ import type {
   SensItem,
   Stmt,
   Str,
+  TypeSpec,
 } from '@owaveform/grammar';
 import type { ContAssign, Design, ProcDef, RtExpr, RtFunction, RtLValue, RtStmt } from './types.js';
 import { evalConst, evalConstParamValue, evalWideConst, exprSigned, maskOf } from './eval.js';
@@ -222,6 +224,38 @@ function instantiate(
           overridable: item.kind === 'parameter',
           range: item.range,
         });
+  // SystemVerilog enums (stage 2): every member is a module constant --
+  // localparam-like, never overridable, declaration-ordered. An unvalued
+  // member counts up from its predecessor (the first from 0); a ranged
+  // enum base makes the members ranged constants (masked, unsigned,
+  // like any ranged parameter, F13).
+  for (const item of mod.items) {
+    const espec =
+      item.type === 'typedef' && item.base.t === 'enum'
+        ? item.base
+        : item.type === 'decl' && item.kind === 'enum' && item.enum
+          ? item.enum
+          : null;
+    if (!espec) continue;
+    let prev: string | null = null;
+    for (const m of espec.members) {
+      const one = { type: 'num', width: 32, value: 1 } as unknown as Expr;
+      const zero = { type: 'num', width: 32, value: 0 } as unknown as Expr;
+      const value: Expr =
+        m.value ??
+        (prev === null
+          ? zero
+          : ({ type: 'bin', op: '+', l: { type: 'id', name: prev }, r: one } as unknown as Expr));
+      defs.push({
+        name: m.name,
+        value,
+        overridable: false,
+        range: espec.base?.range ?? null,
+      });
+      prev = m.name;
+    }
+  }
+
   const resolvedOverrides = new Map<string, Override>();
   const overridable = defs.filter((d) => d.overridable);
   for (const [k, v] of overrides) {
@@ -293,7 +327,32 @@ function instantiate(
   for (const item of mod.items) {
     if (item.type === 'genvar') for (const n of item.names) genvars.add(n);
   }
-  const items = expandGenerate(mod.items, scope.params, genvars, scope.psigned, scope.pwidth);
+  let items = expandGenerate(mod.items, scope.params, genvars, scope.psigned, scope.pwidth);
+
+  // SystemVerilog typedefs (stage 2): resolve `name_t x, y;` and inline
+  // enum variables into plain declarations before the declaration pass.
+  // An enum with no stated base is SV's default: int (32-bit signed,
+  // 2-state).
+  const typedefs = new Map<string, TypeSpec>();
+  for (const it of items) if (it.type === 'typedef') typedefs.set(it.name, it.base);
+  const typeToDecl = (ts: TypeSpec, names: string[]): Decl => {
+    if (ts.t === 'enum') {
+      const b = ts.base;
+      if (!b) return { type: 'decl', dir: null, kind: 'int', signed: true, range: null, names };
+      return { type: 'decl', dir: null, kind: b.kind, signed: b.signed, range: b.range, names };
+    }
+    return { type: 'decl', dir: null, kind: ts.kind, signed: ts.signed, range: ts.range, names };
+  };
+  items = items.map((it) => {
+    if (it.type === 'typeddecl') {
+      const ts = typedefs.get(it.tname);
+      if (!ts)
+        throw new Error(`unknown type '${it.tname}' in the declaration of ${it.names.join(', ')}`);
+      return typeToDecl(ts, it.names);
+    }
+    if (it.type === 'decl' && it.kind === 'enum') return typeToDecl(it.enum!, it.names);
+    return it;
+  });
 
   // --- pass B: declarations (ports, nets, memories, functions) ---
   const declare = (

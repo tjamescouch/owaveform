@@ -138,9 +138,31 @@ tests and a frozen diffuzz corpus (sv-seeds 3001-3100):
   width, not 32 ones, and `w = '1` paints a 40-bit target end to end.
   `'x`/`'z` follow the value system above: full-width x/z in 4-state
   contexts, 0 in the 2-state paths (wide targets, synthesis refuses).
-- Everything else SystemVerilog (typedef/enum/struct, interfaces,
-  packages, `unique`/`priority`, `case inside`, `++`, ...) still
-  rejects; see the boundary below.
+- Everything else SystemVerilog (struct, interfaces, packages,
+  `case inside`, `++`, ...) still rejects; see the boundary below.
+
+## SystemVerilog (stage 2, 2026-12-18)
+
+Types join the surface, held to Icarus the same way (unit tests plus a
+second frozen corpus, sv2-seeds 4001-4100, whose generator draws enum
+FSMs and case qualifiers):
+
+- **`typedef`** of a packed base (`typedef logic [7:0] byte_t;`) or an
+  enum; a later `byte_t a, b;` resolves against the module's typedefs
+  at elaboration — an unknown type name is an elaboration error that
+  names it.
+- **`enum`**, typedef'd or inline: every member becomes a module
+  constant (localparam-like, never overridable), counting up from 0
+  unless a member states a value; a ranged base (`enum logic [1:0]`)
+  makes the members ranged constants and the variable that width. An
+  enum with no base is SV's default, `int` — 32-bit signed 2-state.
+  Members work anywhere a constant does, including range expressions
+  (`logic [W16-1:0]`). SV's strong enum typing is NOT checked: we
+  accept any assignment Icarus would demand a cast for, so the fuzzer
+  only generates member-typed assignments.
+- **`unique` / `unique0` / `priority`** case qualifiers: parsed and
+  carried on the AST, simulated as a plain `case` — the runtime
+  violation checks are a stated boundary, not an emulated one.
 
 ## Language subset boundary (rejected today; deferred)
 

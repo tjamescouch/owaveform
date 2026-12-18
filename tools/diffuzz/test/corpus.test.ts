@@ -9,13 +9,14 @@ import { generate } from '../src/gen.js';
 import { hasIcarus, runCase } from '../src/run.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const { seeds, xseeds, sseeds, svseeds } = JSON.parse(
+const { seeds, xseeds, sseeds, svseeds, sv2seeds } = JSON.parse(
   readFileSync(join(here, '..', 'corpus.json'), 'utf8'),
 ) as {
   seeds: number[];
   xseeds: number[];
   sseeds: number[];
   svseeds: number[];
+  sv2seeds: number[];
 };
 
 const CHUNK = 25;
@@ -65,6 +66,23 @@ describe.skipIf(!hasIcarus())('diffuzz SystemVerilog-mode corpus vs Icarus (SV s
           mismatches,
           mismatches[0] &&
             `sv-seed ${seed}: ${mismatches[0].signal} @t=${mismatches[0].time} ` +
+              `ours=${mismatches[0].ours} icarus=${mismatches[0].icarus} (${mismatches[0].mode})`,
+        ).toEqual([]);
+      }
+    });
+  }
+});
+
+describe.skipIf(!hasIcarus())('diffuzz SystemVerilog-mode corpus vs Icarus (SV stage 2)', () => {
+  for (let i = 0; i < sv2seeds.length; i += CHUNK) {
+    const chunk = sv2seeds.slice(i, i + CHUNK);
+    it(`sv2-seeds ${chunk[0]}\u2013${chunk[chunk.length - 1]}`, () => {
+      for (const seed of chunk) {
+        const mismatches = runCase(generate(seed, { sv: true }));
+        expect(
+          mismatches,
+          mismatches[0] &&
+            `sv2-seed ${seed}: ${mismatches[0].signal} @t=${mismatches[0].time} ` +
               `ours=${mismatches[0].ours} icarus=${mismatches[0].icarus} (${mismatches[0].mode})`,
         ).toEqual([]);
       }

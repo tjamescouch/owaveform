@@ -110,7 +110,7 @@ NetKind
   / LOGIC { return "logic"; }
   / BIT { return "bit"; }
 
-Item = ParamItem / Decl / AssignStmt / AlwaysBlock / InitialBlock / FunctionDecl / GenvarDecl / GenerateBlock / Instantiation
+Item = ParamItem / TypedefDecl / Decl / AssignStmt / AlwaysBlock / InitialBlock / FunctionDecl / GenvarDecl / GenerateBlock / Instantiation / TypedDecl
 
 GenvarDecl
   = GENVAR __ names:IdentList _ ";"
@@ -157,6 +157,43 @@ Decl
   / INT __ names:IdentList _ ";"
     { // SystemVerilog int: 32-bit signed, 2-state (reads 0 before any write)
       return { type: "decl", dir: null, kind: "int", signed: true, range: null, names }; }
+  / e:EnumType _ names:IdentList _ ";"
+    { // inline enum variable(s): the members are module constants, the
+      // variable takes the enum's base type (int when unstated)
+      return { type: "decl", dir: null, kind: "enum", signed: false, range: null, names, enum: e }; }
+
+// ---- SystemVerilog types (stage 2): typedef, enum, user-typed decls ----
+// A typedef names a packed base type or an enum; enum members become
+// module-level constants (localparam-like, never overridable), counting
+// up from 0 unless a member gives a value. A later `name_t x, y;` is a
+// TypedDecl, resolved against the module's typedefs at elaboration (an
+// unknown name is an elaboration error, not a parse error).
+
+TypedefDecl
+  = TYPEDEF __ base:TypeSpec _ name:Ident _ ";"
+    { return { type: "typedef", name, base }; }
+
+TypeSpec
+  = e:EnumType { return e; }
+  / kind:NetKind _ sgn:(SIGNED __)? range:Range? { return { t: "net", kind, signed: !!sgn, range: range || null }; }
+  / INTEGER { return { t: "net", kind: "integer", signed: true, range: null }; }
+  / INT { return { t: "net", kind: "int", signed: true, range: null }; }
+
+EnumType
+  = ENUM _ base:EnumBase? "{" _ head:EnumMember tail:(_ "," _ EnumMember)* _ "}"
+    { return { t: "enum", base: base || null, members: [head, ...tail.map(t => t[3])] }; }
+
+EnumBase
+  = kind:NetKind _ sgn:(SIGNED __)? range:Range? _
+    { return { kind, signed: !!sgn, range: range || null }; }
+  / INT _ { return { kind: "int", signed: true, range: null }; }
+
+EnumMember
+  = name:Ident v:(_ "=" _ Expr)? { return { name, value: v ? v[3] : null }; }
+
+TypedDecl
+  = tname:Ident __ names:IdentList _ ";"
+    { return { type: "typeddecl", tname, names }; }
 
 IdentList = head:Ident tail:(_ "," _ Ident)* { return [head, ...tail.map(t => t[3])]; }
 
@@ -252,9 +289,12 @@ IfStmt
     { return { type: "if", cond: c, then: t, else: f ? f[3] : null }; }
 
 CaseStmt
-  = kind:(CASEZ { return "casez"; } / CASEX { return "casex"; } / CASE { return "case"; })
+  = q:((UNIQUE0 { return "unique0"; } / UNIQUE { return "unique"; } / PRIORITY { return "priority"; }) __)?
+    kind:(CASEZ { return "casez"; } / CASEX { return "casex"; } / CASE { return "case"; })
     _ "(" _ subject:Expr _ ")" _ items:(CaseItem _)+ ENDCASE
-    { return { type: "case", kind, subject, items: items.map(i => i[0]), loc: location() }; }
+    { // unique/priority are accepted and simulated as a plain case --
+      // the violation checks are a stated boundary (SEMANTICS.md)
+      return { type: "case", kind, check: q ? q[0] : null, subject, items: items.map(i => i[0]), loc: location() }; }
 
 CaseItem
   = DEFAULT _ ":"? _ s:Stmt { return { exprs: null, body: s }; }
@@ -388,7 +428,8 @@ Keyword
     / "initial" / "begin"
     / "if" / "else" / "posedge" / "negedge" / "or"
     / "parameter" / "localparam" / "casez" / "casex" / "case" / "default"
-    / "function" / "signed" / "integer" / "int" / "for" / "genvar" / "generate" / "endgenerate") !IdChar
+    / "function" / "signed" / "integer" / "int" / "for" / "genvar" / "generate" / "endgenerate"
+    / "typedef" / "enum" / "unique0" / "unique" / "priority") !IdChar
 
 IdChar = [a-zA-Z0-9_$]
 
@@ -430,6 +471,11 @@ FOR = "for" !IdChar
 GENVAR = "genvar" !IdChar
 GENERATE = "generate" !IdChar
 ENDGENERATE = "endgenerate" !IdChar
+TYPEDEF = "typedef" !IdChar
+ENUM = "enum" !IdChar
+UNIQUE0 = "unique0" !IdChar
+UNIQUE = "unique" !IdChar
+PRIORITY = "priority" !IdChar
 
 _  = (WS / Comment)*
 __ = (WS / Comment)+

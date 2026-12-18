@@ -7,6 +7,13 @@
   `dist/` and carry publish metadata (v0.1.0, `publishConfig` pointing
   at dist, files whitelists); a packed kernel+grammar pair runs a
   simulation from plain node.
+- **SystemVerilog stage 2**: `typedef` (packed bases and enums),
+  `enum` constants and enum-typed variables (members are module
+  constants, auto-incrementing, usable in range expressions), and
+  `unique`/`unique0`/`priority` case qualifiers (simulated as plain
+  case; the checks are a stated boundary). Unit tests run live against
+  Icarus `-g2005-sv`; the diffuzz sv generator now draws enum FSMs and
+  qualified cases, with a second frozen corpus (sv2-seeds 4001-4100).
 - **SystemVerilog stage 1** (Icarus `-g2005-sv` as the oracle): `logic`
   declarations and ANSI ports, 2-state `bit`/`int` (read 0 before any
   write), `always_ff` (refused without an edge), `always_comb`/
