@@ -31,7 +31,7 @@ pasted straight into the editor — output matches Icarus Verilog exactly._
   output x?" honestly — plus parameters, hierarchy, memories, functions,
   `initial`/`#n` testbenches, tristate `inout` buses, `signed` arithmetic, and
   `` `define``/`` `include`` preprocessing — every deviation from IEEE 1364
-  documented in [SEMANTICS.md](SEMANTICS.md)
+  documented in [SEMANTICS.md](docs/SEMANTICS.md)
 - **Icarus Verilog as the oracle**: a 200-seed differential fuzz corpus and
   per-feature diff tests run in CI; 500 random cases fuzz nightly
 - **Viewer built for scale**: windowed LOD rendering (1M transitions / 500
@@ -76,7 +76,7 @@ simulator itself.**
   reference in both simulators — before any bitstream exists.
 
 Block RAM and DSP inference (`DP16KD`, `MULT18X18D`) are next
-([ROADMAP.md](ROADMAP.md)); until then memories reach hardware through the
+([ROADMAP.md](docs/ROADMAP.md)); until then memories reach hardware through the
 yosys flow and multipliers map as shift-add arrays.
 
 ## Quickstart
@@ -102,12 +102,12 @@ pnpm diffuzz -n 100   # differential fuzz vs Icarus (brew/apt install iverilog)
 | `@owaveform/app`       | the web app, a thin shell over the packages               |
 
 The supported language subset and every deliberate deviation from IEEE 1364 are
-documented in [SEMANTICS.md](SEMANTICS.md). Architecture decisions live in
-[DECISIONS.md](DECISIONS.md); the roadmap in [plan.md](plan.md); how to
+documented in [SEMANTICS.md](docs/SEMANTICS.md). Architecture decisions live in
+[DECISIONS.md](docs/DECISIONS.md); the synthesis roadmap in [ROADMAP.md](docs/ROADMAP.md) (and the v0.1 plan, kept as history, in [plan.md](docs/plan.md)); how to
 contribute in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-`waveform.html` at the repo root is the original single-file prototype, kept frozen as
-a reference. The equivalent artifact is now produced by `pnpm build:single`.
+`docs/waveform.html` is the original single-file prototype, kept frozen as a
+reference. The equivalent artifact is now produced by `pnpm build:single`.
 
 ## License
 

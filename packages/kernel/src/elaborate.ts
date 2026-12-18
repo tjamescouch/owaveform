@@ -378,7 +378,7 @@ function instantiate(
           throw new Error(
             `memory ${flat} has ${w}-bit words — elements wider than 32 bits ` +
               'are silently untruthful in a 32-bit value model, so they are ' +
-              'refused; split the memory into <=32-bit words (SEMANTICS.md)',
+              'refused; split the memory into <=32-bit words (docs/SEMANTICS.md)',
           );
         out.memories.set(flat, {
           name: flat,
@@ -408,7 +408,7 @@ function instantiate(
           throw new Error(
             `memory ${flat} has ${w}-bit words — elements wider than 32 bits ` +
               'are silently untruthful in a 32-bit value model, so they are ' +
-              'refused; split the memory into <=32-bit words (SEMANTICS.md)',
+              'refused; split the memory into <=32-bit words (docs/SEMANTICS.md)',
           );
         out.memories.set(flat, {
           name: flat,

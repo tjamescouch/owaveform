@@ -389,7 +389,7 @@ export function evalExpr(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): numb
       if (s) {
         if (s.wide)
           throw new Error(
-            `signal ${e.name} is wider than 32 bits — only bit/part selects are supported (SEMANTICS.md)`,
+            `signal ${e.name} is wider than 32 bits — only bit/part selects are supported (docs/SEMANTICS.md)`,
           );
         return ext(s.value, s.width, W, sx);
       }

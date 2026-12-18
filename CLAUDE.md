@@ -7,14 +7,14 @@
    differential test against Icarus Verilog (once Phase 2 lands).
 2. **Icarus is the oracle.** When our simulator and `iverilog` disagree on a legal
    program in our supported subset, Icarus is right until proven otherwise (document
-   exceptions in `SEMANTICS.md`).
+   exceptions in `docs/SEMANTICS.md`).
 3. **Small PRs, one concern each.** Grammar changes never mixed with renderer changes.
 4. **Keep the single-file build alive.** `pnpm build:single` must always emit a
    dependency-free `dist/waveform.html` (parser pre-generated, three.js inlined). This
    is the shareable demo and a regression anchor.
 5. **Performance changes require benchmarks** (`pnpm bench`), recorded in the PR
    description.
-6. **Document deviations from the LRM** in `SEMANTICS.md` the moment they are made,
+6. **Document deviations from the LRM** in `docs/SEMANTICS.md` the moment they are made,
    not later.
 
 ## Commands
@@ -39,8 +39,8 @@
 - `packages/vcd` — streaming VCD reader/writer, no DOM.
 - `packages/wave-view` — three.js viewer as a framework-free embeddable component.
 - `packages/app` — thin web shell over the packages.
-- `DECISIONS.md` — append-only decision log. `SEMANTICS.md` — LRM deviations.
-- `waveform.html` at the repo root is the frozen original prototype; don't edit it.
+- `docs/DECISIONS.md` — append-only decision log. `docs/SEMANTICS.md` — LRM deviations.
+- `docs/waveform.html` is the frozen original prototype; don't edit it.
 
 ## Git
 

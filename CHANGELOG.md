@@ -8,7 +8,7 @@ First tagged release: a browser-native Verilog simulator and waveform viewer.
   delays, case/casez/casex, functions, memories, `@(*)`, replication, indexed
   part-selects, `signed`/`>>>`, `integer`/`for`, tristate `inout` buses with
   `===`/`!==`, >32-bit registers (select-only), `` `define``/`` `include``
-  preprocessing. Deviations documented in SEMANTICS.md.
+  preprocessing. Deviations documented in SEMANTICS.md (now docs/SEMANTICS.md).
 - **Kernel**: event-driven (time wheel + delta cycles, active→NBA regions),
   compiled expression evaluators with an interpreted reference, ~500k cycles/s.
 - **Oracle**: 200-seed differential fuzz corpus + feature seed tests vs Icarus
