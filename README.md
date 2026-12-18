@@ -38,7 +38,7 @@ pasted straight into the editor — output matches Icarus Verilog exactly._
   dump onto the wave pane) and writer
 - **Synthesis with receipts**: RTL → word netlist → optimize → LUT4 + flops,
   two backends from one mapped network, and every step must simulate
-  bit-identically against the original in our kernel *and* in Icarus —
+  bit-identically against the original in our kernel _and_ in Icarus —
   the netlist is checked the same way the simulator was built
 - **Shareable**: session sidecar JSON, `#src=` URLs with the design compressed
   into the fragment, offline-capable PWA, dependency-free single-file build
