@@ -136,3 +136,19 @@ initial begin #1 $display("%0d %0d", y, z); $finish; end endmodule`;
     if (oracle) expect(runIcarus(src, '-g2012')).toEqual(['-3 -101']);
   });
 });
+
+describe('case comparison signedness', () => {
+  // LRM 9.5: one unsigned item makes the whole comparison unsigned, so the
+  // selector is zero-extended. Icarus 13 agrees; 12 sign-extends it, so this
+  // is held to the standard and not to whichever Icarus is installed.
+  for (const width of [8, 37])
+    it(`a signed selector against unsigned items ${width} bits wide`, () => {
+      const out =
+        runOurs(`module tb; reg signed [0:0] r; reg signed [3:0] s; initial begin r = 1; s = -1;
+        casez (r) ${width}'b10: $display("ten"); 1'b1: $display("one"); default: $display("none"); endcase
+        case (s) ${width}'d15: $display("fifteen"); default: $display("none"); endcase
+        case (s) -${width}'sd1: $display("minus one"); default: $display("none"); endcase
+        $finish; end endmodule`);
+      expect(out).toEqual(['one', 'fifteen', 'minus one']);
+    });
+});

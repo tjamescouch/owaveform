@@ -127,7 +127,9 @@ export function generateWide(seed: number): string {
     `      ${r0.name} <= ${expr(2, all)};`,
     `      ${r0.name}[i0 +: ${1 + int(r0.width)}] = ${expr(1, all)};`,
     `      if (${expr(1, all)}) ${regs[1].name} <= ${expr(2, all)}; else ${regs[1].name} = ${regs[2].name};`,
-    `      casez (${regs[1].name}) ${item()}: ${regs[2].name} = ${expr(1, all)}; ${z}: ${regs[2].name} = ~${regs[2].name}; default: ${regs[2].name} <= ${expr(2, all)}; endcase`,
+    // {r} and not r: Icarus 12 sign-extends a signed selector against unsigned
+    // items (13 does not); wide-arith.test.ts pins that rule by itself
+    `      casez ({${regs[1].name}}) ${item()}: ${regs[2].name} = ${expr(1, all)}; ${z}: ${regs[2].name} = ~${regs[2].name}; default: ${regs[2].name} <= ${expr(2, all)}; endcase`,
     `      if (^${regs[2].name} !== 1'bx) m[k & 3] = ${regs[2].name};`,
     `      #1 $display("${all.map((s) => `${s.name}=%b`).join(' ')}", ${all.map((s) => s.name).join(', ')});`,
     `      $display("%0d %h %d m=%h", ${wires[0].name}, ${wires[1].name}, ${wires[2].name}, m[k & 3]);`,

@@ -65,6 +65,8 @@ documented here. The seed differential corpus lives in
 - **Unsized decimals in a sum or product**: Icarus evaluates `a - 1278332734` one
   bit (a product: more) wider than the LRM's context, so a `%`, `/` or `>>` of it
   can differ. owaveform follows the LRM. Sized literals agree.
+- **A signed `case` selector against unsigned items** is zero-extended, as the LRM
+  says and Icarus 13 does. Icarus 12 sign-extends it.
 
 ## Scheduling (event-driven kernel, D2)
 
