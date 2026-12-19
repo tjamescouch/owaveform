@@ -628,7 +628,7 @@ export class WaveView {
       const leaf = sig.name.split('.').pop()!;
       el.innerHTML =
         `<span class="dot" title="click: color"></span><span class="nm"></span>` +
-        `<span class="w">${sig.width > 1 ? `[${sig.width - 1}:0]` : ''}</span>` +
+        `<span class="w">${sig.width > 1 ? `[${(sig.lsb ?? 0) + sig.width - 1}:${sig.lsb ?? 0}]` : ''}</span>` +
         `<span class="val" title="click: radix (hex/dec/bin/signed/ascii)">—</span>`;
       el.querySelector('.nm')!.textContent = leaf;
       el.title = sig.name;

@@ -10,8 +10,31 @@
   gets the same layout. On any screen a fitted view stays fitted when resized,
   panning stops at the ends of the run, and markers are named on the ruler.
 
-`@owaveform/grammar`, `kernel` and `synth` move to 0.2.0 with this work; it
-is not on npm yet.
+- **Vectors that do not start at index 0** (D23). `[8:1]`, `[63:32]` and
+  `[5:-2]` select the bits their declaration names, in reads, writes, ports,
+  functions, parameters and synthesis; the lowest index used to be ignored.
+  The viewer and the VCD writer show the declared range. `a[i + j -: 4]`
+  sums its index at the operands' width, as the standard has it.
+
+- **Refused by name, where a select used to be dropped**: a select of a
+  memory word (`m[i][3:0]`), and two selects on one vector.
+
+- **Wide function arguments**: a select of one past bit 31 (`x[39:32]`)
+  reads those bits, not the low word. Writes outside a vector inside a
+  function are dropped and reads give 0, where the index wrapped at 32.
+
+- **Constants of 2^31 and up**: what is derived from one keeps its sign
+  (`1000000000 - FREQ`); `generate if (P)` tests every bit of P; a sized
+  parameter past 32 bits (`[39:0]`) passes its whole value on; and
+  `%h` of `-4294967296` prints 33 bits, as Icarus does.
+
+- `bit` and `logic` also name ports in old-style declarations
+  (`input bit;`).
+
+- **Synthesis: signed products in LUTs** are built from the partial products
+  D20 counts. `a * (-3)` with a 16-bit signed `a` takes 50 LUTs, not 930.
+
+The package changes below are in 0.2.0, which is on npm.
 
 - **Arithmetic past 32 bits** (D22). Signals, memory words, function
   arguments and every operator work at any width, with x-propagation, checked

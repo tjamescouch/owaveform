@@ -58,10 +58,19 @@ documented here. The seed differential corpus lives in
 - **Division/modulo by zero** yield `0` instead of x, at every width.
 - **Selects outside the vector** read x and write nothing, as the LRM and
   Icarus have it; a signed index keeps its sign (`a[i]` with `i = -1` is
-  outside), and a write through an unknown index does nothing. Inside function
-  bodies, which are 2-state, a narrow out-of-range bit select still uses
-  JavaScript shift semantics (count mod 32). Out-of-range _memory_ reads return
+  outside), and a write through an unknown index does nothing. Function
+  bodies are 2-state: there a bit outside the vector reads 0 where Icarus
+  reads x, and a write to it is dropped. Out-of-range _memory_ reads return
   0; out-of-range memory writes are ignored.
+- **A vector may start at any index** (F154): `[8:1]`, `[63:32]` and
+  `[5:-2]` name bits by the declared range in every select, on signals,
+  ports, function arguments and results, and ranged parameters. The index is
+  self-determined and the lowest index is subtracted from it at elaboration,
+  so everything after that sees bit 0 as the lowest bit; netlists emit
+  `[w-1:0]`. The viewer and the VCD writer show the declared range.
+  Ascending ranges (`[0:7]`) are refused on signals; on a parameter they set
+  the width, and selecting from it is refused. A name declared twice with
+  different lowest indices is refused.
 - **Unsized decimals in a sum or product**: Icarus evaluates `a - 1278332734` one
   bit (a product: more) wider than the LRM's context, so a `%`, `/` or `>>` of it
   can differ. owaveform follows the LRM. Sized literals agree.
@@ -187,7 +196,8 @@ FSMs and case qualifiers):
   superset of both standards — Icarus in SV mode would reject
   `reg unique;`, we do not. A PORT may be named `bit` or `logic`
   (`module m(input bit, output y)`): the word reads as a type only
-  when a range, `signed`, or a name follows (F128).
+  when a range, `signed`, or a name follows, in a port list and in an
+  old-style declaration (`input bit;`) alike (F128).
 - **Process self-triggering** (F117, F129): a process's own
   blocking writes do not re-wake it while it runs — clocked blocks
   included (`always @(posedge a)` that clears and re-raises `a` runs
@@ -216,7 +226,9 @@ part-selects and 2-D arrays, once listed here, are supported now.
 - Rejections surface as raw parser errors today; friendlier
   "`task` is not supported yet" messages are on the roadmap.
 - `inout` ports parse but are rejected at elaboration.
-- Part-selects on memories are rejected (read a word, then select).
+- Selecting from a memory word (`m[i][3:0]`, read or written) is refused by
+  name: read the word into a signal, then select. So are two selects on a
+  vector (`v[7:4][1]`) and part-selects with reversed bounds.
 - Part-select bounds must be constant after parameter folding.
 - Mixed edge and level sensitivity (`@(posedge clk or a)`) is rejected.
 - Functions: locals are the inputs and the return name only (no local regs), no
@@ -339,7 +351,13 @@ P = 3000000000 + 5` is the positive 3000000005). Covers sized and wide unsized l
   item); part selects, memory reads and function results beside a 2^31+
   decimal (resolved in place at their self width); and `%h` of a
   negated 2^31+ decimal, which wraps at the operand's own width
-  (`-3000000000` prints `14d2fa200`). Division by zero evaluates at 32
+  (`-3000000000` prints `14d2fa200`). A constant built only from unsized
+  decimals is held in as few bits as its value needs, with a sign bit, as
+  Icarus folds it: `%h` of `-4294967296` is the 33-bit `100000000`; a
+  parameter of that kind is never narrower than 32 bits and keeps its sign
+  in what is derived from it (`1000000000 - FREQ` is negative, F132). A
+  `generate` condition tests every bit of its value, so 4294967296 is
+  true (F127). Division by zero evaluates at 32
   bits and zero-extends; a function whose body holds a 2^31+ decimal
   runs interpreted instead of compiled (F124). Synthesis REFUSES a
   2^31+ unsized decimal (`SynthError`, F126): cut to 32 bits it would

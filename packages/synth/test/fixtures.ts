@@ -369,4 +369,48 @@ export const fixtures: Fixture[] = [
         end
       endmodule`,
   },
+  {
+    name: 'vectors whose lowest index is not 0 (F154)',
+    dut: `
+      module low(clk, rst, d, i, q, lo, hi, pick, n);
+        input clk, rst;
+        input [4:1] d;
+        input [2:0] i;
+        output [8:1] q;
+        output [1:0] lo;
+        output [5:4] hi;
+        output pick;
+        output [2:-1] n;
+        reg [8:1] q;
+        assign lo = q[2:1];
+        assign hi = q[8:7];
+        assign pick = q[i + 4'd1];
+        assign n = {d[1], d[4:2]};
+        always @(posedge clk)
+          if (rst) q <= 8'h01;
+          else q <= {q[7:1], q[8] ^ d[4]};
+      endmodule`,
+    tb: `
+      module tb;
+        reg clk, rst;
+        reg [4:1] d;
+        reg [2:0] i;
+        wire [8:1] q;
+        wire [1:0] lo, hi;
+        wire pick;
+        wire [3:0] n;
+        low u(.clk(clk), .rst(rst), .d(d), .i(i), .q(q), .lo(lo), .hi(hi), .pick(pick), .n(n));
+        always #1 clk = ~clk;
+        integer k;
+        initial begin
+          clk = 0; rst = 1; d = 4'b1001; i = 0;
+          #4 rst = 0;
+          for (k = 0; k < 20; k = k + 1) begin
+            d = d * 3 + k; i = k;
+            #2 $display("SAMPLE %0d: %b %b %b %b %b", k, q, lo, hi, pick, n);
+          end
+          $finish;
+        end
+      endmodule`,
+  },
 ];

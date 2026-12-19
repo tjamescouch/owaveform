@@ -210,6 +210,16 @@ describe('VCD writer', () => {
     expect(doc.changes.get('top.u0.q')).toEqual([[0, 0], ...changes.get('u0.q')!]);
   });
 
+  it('writes the declared range of a vector that does not start at 0', () => {
+    const signals = [
+      { name: 'q', width: 8, lsb: 1 },
+      { name: 'd', width: 8 },
+    ];
+    const text = writeVcd({ signals, changes: new Map(), endTime: 1 });
+    expect(text).toMatch(/ q \[8:1\] \$end/);
+    expect(text).toMatch(/ d \[7:0\] \$end/);
+  });
+
   it('streams through onChunk identically', () => {
     const signals = [{ name: 'a', width: 1 }];
     const changes = new Map<string, [number, number][]>([

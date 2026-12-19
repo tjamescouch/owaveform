@@ -31,11 +31,13 @@ import type {
   Signal,
 } from './types.js';
 import {
+  constPos,
   containsBigLit,
   evalBigLitWide,
   evalConst,
   evalConstParamValue,
   evalWideConst,
+  isUnsized,
   exprSigned,
   exprWidth,
   carriesArith,
@@ -54,6 +56,12 @@ interface Scope {
   pwide: Map<string, { words: number[]; width: number }>;
   /** unsized parameters whose value holds a 2^31+ decimal (F113) */
   pbig: Set<string>;
+  /** parameters without a size of their own: unsized decimals throughout */
+  punsized: Set<string>;
+  /** lowest index of a ranged parameter; null when its range ascends */
+  plsb: Map<string, number | null>;
+  /** declared lowest index of a vector, where it is not 0 (F154) */
+  lsb: Map<string, number>;
   /** local name -> kind + flat name */
   names: Map<
     string,
@@ -71,6 +79,9 @@ interface Override {
   v: number;
   s: boolean;
 }
+
+/** the names local to a function body: its arguments and its result */
+type Locals = Map<string, { width: number; lsb: number }>;
 
 const EMPTY_DESIGN: Design = {
   name: '',
@@ -147,10 +158,10 @@ function flatName(path: string, name: string): string {
   return path ? path + '.' + name : name;
 }
 
-/** does the expression name a parameter whose value needed more than 32
- * bits (scope.pbig)? Such a derived value must go the wide path too:
+/** does the expression name a parameter held at more than 32 bits
+ * (scope.pwide)? Such a derived value must go the wide path too:
  * localparam DIV = FREQ / BAUD with FREQ = 3000000000 (F125) */
-function refsBigParam(e: Expr, pbig: Set<string>): boolean {
+function refsBigParam(e: Expr, pbig: { size: number; has(n: string): boolean }): boolean {
   if (pbig.size === 0) return false;
   const node = e as unknown as Record<string, unknown>;
   if (node.type === 'id') return pbig.has(node.name as string);
@@ -176,21 +187,91 @@ function paramRangeWidth(
   return Math.abs(a - b) + 1;
 }
 
-function rangeWidth(
-  range: Range | null,
-  params: Map<string, number>,
-  psigned?: Map<string, boolean>,
-  pwidth?: Map<string, number>,
-  pwide?: Map<string, { words: number[]; width: number }>,
-): number {
-  if (!range) return 1;
-  const w =
-    evalConst(range.msb, params, psigned, undefined, undefined, pwidth, pwide) -
-    evalConst(range.lsb, params, psigned, undefined, undefined, pwidth, pwide) +
-    1;
-  if (w < 1) throw new Error('invalid range width: ' + w);
-  if (w > 1024) throw new Error('signal widths > 1024 are not supported');
-  return w;
+const numNode = (value: number): Expr => ({
+  type: 'num',
+  width: 32,
+  value: value >>> 0,
+  signed: true,
+});
+
+/** is this an elaborated expression without names, so a constant? */
+function isConstNode(e: RtExpr): boolean {
+  switch (e.type) {
+    case 'num':
+      return !e.xmask && !e.zmask && !(e as { fill?: string }).fill;
+    case 'un':
+      return isConstNode(e.e);
+    case 'bin':
+      return isConstNode(e.l) && isConstNode(e.r);
+    case 'cond':
+      return isConstNode(e.c) && isConstNode(e.t) && isConstNode(e.f);
+    case 'concat':
+      return e.parts.every(isConstNode);
+    default:
+      return false;
+  }
+}
+
+/**
+ * The position of index `i` in a vector whose lowest index is `off`: i - off,
+ * as an expression the evaluators read as a signed position (F154).
+ *
+ * An index is self-determined, so `a[i + j]` with 4-bit i and j wraps at 4
+ * bits. Subtracting must not widen it: a compound index goes through a
+ * concatenation, which cuts it at its own width, and a signed one has its
+ * sign put back by the (x ^ s) - s identity.
+ */
+function rebase(i: RtExpr, off: number, width: () => number, signed: () => boolean): Expr {
+  const e = i as Expr;
+  if (off === 0) return e;
+  if (isConstNode(i)) return numNode(constPos(i) - off);
+  const minus = (l: Expr, r: number): Expr => ({ type: 'bin', op: '-', l, r: numNode(r) });
+  const leaf = i.type !== 'un' && i.type !== 'bin' && i.type !== 'cond';
+  const w = width();
+  if (leaf || w >= 32) return minus(e, off);
+  const cut: Expr = { type: 'concat', parts: [e] };
+  if (!signed()) return minus(cut, off);
+  const s = 2 ** (w - 1);
+  return minus({ type: 'bin', op: '^', l: cut, r: numNode(s) }, s + off);
+}
+
+/** Selects of a ranged parameter inside a constant expression, rebased to
+ * its declared range (F154). Returns the node itself when nothing applies. */
+function rebaseParams<T extends Expr | null>(
+  e: T,
+  scope: Pick<Scope, 'plsb' | 'psigned' | 'pwidth'>,
+): T {
+  if (!e || scope.plsb.size === 0) return e;
+  const ctx = {
+    design: EMPTY_DESIGN,
+    LW: Object.fromEntries(scope.pwidth),
+    LS: Object.fromEntries(scope.psigned),
+  };
+  const at = (x: Expr, off: number): Expr =>
+    rebase(
+      x,
+      off,
+      () => exprWidth(x, ctx),
+      () => exprSigned(x, ctx),
+    );
+  const walk = (x: Expr): Expr => {
+    const node = x as unknown as Record<string, unknown>;
+    const copy: Record<string, unknown> = { ...node };
+    for (const k of ['l', 'r', 'e', 'c', 't', 'f', 'count'])
+      if (node[k] && typeof node[k] === 'object') copy[k] = walk(node[k] as Expr);
+    if (Array.isArray(node.parts)) copy.parts = (node.parts as Expr[]).map(walk);
+    if (x.type === 'sel' && scope.plsb.has(x.name)) {
+      const off = scope.plsb.get(x.name)!;
+      if (off === null) throw new Error(`select on a parameter with an ascending range: ${x.name}`);
+      const sel = x.sel;
+      if (sel.type === 'bit') copy.sel = { type: 'bit', idx: at(walk(sel.idx), off) };
+      else if (sel.type === 'part')
+        copy.sel = { type: 'part', msb: at(walk(sel.msb), off), lsb: at(walk(sel.lsb), off) };
+      else throw new Error(`indexed part-select on a parameter: ${x.name}`);
+    }
+    return scrub(copy) as unknown as Expr;
+  };
+  return walk(e) as T;
 }
 
 /** honest x-init (D13) at the signal's width; SystemVerilog's 2-state types
@@ -269,6 +350,9 @@ function instantiate(
     pwide: new Map(),
     pwidth: new Map(),
     pbig: new Set(),
+    punsized: new Set(),
+    plsb: new Map(),
+    lsb: new Map(),
     names: new Map(),
   };
   const orderedParams: string[] = [];
@@ -357,8 +441,15 @@ function instantiate(
   }
   const psLW: Record<string, number> = {};
   const psLS: Record<string, boolean> = {};
-  const declaredSigned = new Set(defs.filter((d) => d.signed).map((d) => d.name));
-  for (const d of defs) {
+  for (const def of defs) {
+    const d = {
+      ...def,
+      value: rebaseParams(def.value, scope),
+      range: def.range && {
+        msb: rebaseParams(def.range.msb, scope),
+        lsb: rebaseParams(def.range.lsb, scope),
+      },
+    };
     orderedParams.push(d.name);
     const ov = resolvedOverrides.get(d.name);
     // a ranged parameter is unsigned unless declared signed, and masked to
@@ -406,12 +497,15 @@ function instantiate(
     if (ranged) val = (val & maskOf(w)) >>> 0;
     const lk = (n: string) => {
       const wide = scope.pwide.get(n);
-      if (wide) return { words: wide.words, width: wide.width, signed: declaredSigned.has(n) };
+      const signed = scope.psigned.get(n) ?? false; // an unranged value has a sign too (F132)
+      const unsized = scope.punsized.has(n);
+      if (wide) return { words: wide.words, width: wide.width, signed, unsized };
       if (scope.params.has(n))
         return {
           words: [scope.params.get(n)! >>> 0],
           width: scope.pwidth.get(n) ?? 32,
-          signed: scope.psigned.get(n) ?? false,
+          signed,
+          unsized,
         };
       return null;
     };
@@ -431,19 +525,25 @@ function instantiate(
       // P = 3000000000 + 5 is the positive 3000000005, not a negative
       // 32-bit pattern, and P = 3000000000 * 5 keeps all 34 bits
       const src = ov != null ? (ov.e ?? null) : d.value;
-      if (src && (containsBigLit(src as RtExpr) || refsBigParam(src as Expr, scope.pbig))) {
+      if (src && isUnsized(src as RtExpr, lk)) scope.punsized.add(d.name);
+      if (src && (containsBigLit(src as RtExpr) || refsBigParam(src as Expr, scope.pwide))) {
         const r = evalBigLitWide(src as RtExpr, lk, true);
         if (r) {
+          // a parameter is at least an integer wide, and no wider than it
+          // has to be when its value has no size: FREQ - FREQ - 1 is -1
+          const width = Math.max(r.w, 32);
           const words: number[] = [];
-          let b = r.big;
-          for (let i = 0; i < Math.ceil(r.w / 32); i++) {
+          let b = r.s ? BigInt.asUintN(width, BigInt.asIntN(r.w, r.big)) : r.big;
+          for (let i = 0; i < Math.ceil(width / 32); i++) {
             words.push(Number(b & 0xffffffffn) >>> 0);
             b >>= 32n;
           }
-          scope.pwide.set(d.name, { words, width: r.w });
-          scope.pbig.add(d.name);
+          if (width > 32) {
+            scope.pwide.set(d.name, { words, width });
+            scope.pbig.add(d.name);
+          }
           val = words[0];
-          pw = r.w;
+          pw = width;
           psgn = r.s;
         }
       }
@@ -455,6 +555,14 @@ function instantiate(
       const src = ov != null && ov.e ? ov.e : ov != null && !ov.e ? null : d.value;
       const words = src ? evalWideConst(src as RtExpr, wFull, lk) : null;
       if (words) scope.pwide.set(d.name, { words: Array.from(words), width: wFull });
+    }
+    if (d.range) {
+      const at = (e: Expr): number =>
+        evalConst(e, scope.params, scope.psigned, undefined, undefined, scope.pwidth, scope.pwide) |
+        0;
+      const [msb, lsb] = [at(d.range.msb), at(d.range.lsb)];
+      if (lsb !== 0) scope.plsb.set(d.name, lsb <= msb ? lsb : null);
+      else if (msb < 0) scope.plsb.set(d.name, null);
     }
     scope.params.set(d.name, val);
     scope.psigned.set(d.name, psgn);
@@ -475,7 +583,27 @@ function instantiate(
     scope.psigned,
     scope.pwidth,
     scope.pwide,
+    (e) => rebaseParams(e, scope),
   );
+  const constAt = (e: Expr): number =>
+    evalConst(
+      rebaseParams(e, scope),
+      scope.params,
+      scope.psigned,
+      undefined,
+      undefined,
+      scope.pwidth,
+      scope.pwide,
+    );
+  /** width and lowest index of a vector (F154) */
+  const vector = (range: Range | null): { width: number; lsb: number } => {
+    if (!range) return { width: 1, lsb: 0 };
+    const lsb = constAt(range.lsb) | 0;
+    const width = (constAt(range.msb) | 0) - lsb + 1;
+    if (width < 1) throw new Error('invalid range width: ' + width);
+    if (width > 1024) throw new Error('signal widths > 1024 are not supported');
+    return { width, lsb };
+  };
 
   // SystemVerilog typedefs (stage 2): resolve `name_t x, y;` and inline
   // enum variables into plain declarations before the declaration pass.
@@ -520,11 +648,14 @@ function instantiate(
   });
 
   // --- pass B: declarations (ports, nets, memories, functions) ---
+  const ranged = new Map<string, number>();
+  const SCALAR = { width: 1, lsb: 0 };
   const declare = (
     name: string,
     dir: 'input' | 'output' | 'inout' | null,
     kind: 'wire' | 'reg' | 'logic' | 'bit' | null,
-    width: number,
+    range: Range | null,
+    { width, lsb }: { width: number; lsb: number },
     signed = false,
     twoState = false,
   ) => {
@@ -535,6 +666,16 @@ function instantiate(
     const k = kind === 'logic' || kind === 'bit' ? 'reg' : kind;
     declareSignal(out, flat, dir, k, width, signed, twoState || kind === 'bit');
     if (!scope.names.has(name)) scope.names.set(name, { kind: 'sig', flat });
+    if (range) {
+      const had = ranged.get(name);
+      if (had !== undefined && had !== lsb)
+        throw new Error(`${name} is declared with lowest index ${had} and again with ${lsb}`);
+      ranged.set(name, lsb);
+      if (lsb !== 0) {
+        scope.lsb.set(name, lsb);
+        out.signals.get(flat)!.lsb = lsb;
+      }
+    }
   };
 
   // Verilog-2001: in an ANSI port list, a bare identifier after a
@@ -547,21 +688,14 @@ function instantiate(
     const eff = p.type === 'ansi' ? p : prevAnsi;
     if (p.type === 'ansi') prevAnsi = p;
     if (eff && eff.type === 'ansi')
-      declare(
-        p.name,
-        eff.dir,
-        eff.kind,
-        rangeWidth(eff.range, scope.params, scope.psigned, scope.pwidth, scope.pwide),
-        !!eff.signed,
-      );
-    else declare(p.name, null, null, 1);
+      declare(p.name, eff.dir, eff.kind, eff.range, vector(eff.range), !!eff.signed);
+    else declare(p.name, null, null, null, SCALAR);
   }
   for (const item of items) {
     if (item.type !== 'decl') continue;
     const isInteger = item.kind === 'integer' || item.kind === 'int';
-    const w = isInteger
-      ? 32
-      : rangeWidth(item.range, scope.params, scope.psigned, scope.pwidth, scope.pwide);
+    const vec = isInteger ? { width: 32, lsb: 0 } : vector(item.range);
+    const w = vec.width;
     const kind = isInteger ? 'reg' : (item.kind as 'wire' | 'reg' | 'logic' | 'bit' | null);
     const twoState = item.kind === 'int';
     item.names.forEach((n, i) => {
@@ -570,42 +704,10 @@ function instantiate(
       if (mdim && mdim.length > 1) {
         if (mdim.length > 2)
           throw new Error('arrays with more than 2 dimensions are not supported: ' + n);
-        const a0 = evalConst(
-            mdim[0].msb,
-            scope.params,
-            scope.psigned,
-            undefined,
-            undefined,
-            scope.pwidth,
-            scope.pwide,
-          ),
-          b0 = evalConst(
-            mdim[0].lsb,
-            scope.params,
-            scope.psigned,
-            undefined,
-            undefined,
-            scope.pwidth,
-            scope.pwide,
-          );
-        const a1 = evalConst(
-            mdim[1].msb,
-            scope.params,
-            scope.psigned,
-            undefined,
-            undefined,
-            scope.pwidth,
-            scope.pwide,
-          ),
-          b1 = evalConst(
-            mdim[1].lsb,
-            scope.params,
-            scope.psigned,
-            undefined,
-            undefined,
-            scope.pwidth,
-            scope.pwide,
-          );
+        const a0 = constAt(mdim[0].msb) | 0,
+          b0 = constAt(mdim[0].lsb) | 0;
+        const a1 = constAt(mdim[1].msb) | 0,
+          b1 = constAt(mdim[1].lsb) | 0;
         const base0 = Math.min(a0, b0),
           size0 = Math.abs(a0 - b0) + 1;
         const base1 = Math.min(a1, b1),
@@ -624,24 +726,8 @@ function instantiate(
         });
         scope.names.set(n, { kind: 'mem2d', flat, base0, size0, base1, size1 });
       } else if (dim) {
-        const a = evalConst(
-            dim.msb,
-            scope.params,
-            scope.psigned,
-            undefined,
-            undefined,
-            scope.pwidth,
-            scope.pwide,
-          ),
-          b = evalConst(
-            dim.lsb,
-            scope.params,
-            scope.psigned,
-            undefined,
-            undefined,
-            scope.pwidth,
-            scope.pwide,
-          );
+        const a = constAt(dim.msb) | 0,
+          b = constAt(dim.lsb) | 0;
         const base = Math.min(a, b),
           size = Math.abs(a - b) + 1;
         const flat = flatName(path, n);
@@ -658,7 +744,7 @@ function instantiate(
         });
         scope.names.set(n, { kind: 'mem', flat });
       } else {
-        declare(n, item.dir, kind, w, !!item.signed || isInteger, twoState);
+        declare(n, item.dir, kind, item.range, vec, !!item.signed || isInteger, twoState);
       }
     });
   }
@@ -670,49 +756,49 @@ function instantiate(
 
   // --- pass C: behavior (assigns, always, initial, functions) ---
   const implicitDeclare = (name: string): string => {
-    declare(name, null, 'wire', 1);
+    declare(name, null, 'wire', null, SCALAR);
     return scope.names.get(name)!.flat;
+  };
+
+  /** index `i` of a vector or array dimension whose lowest index is `off` */
+  const indexAt = (i: Expr, off: number, locals?: Locals, cut = false): Expr => {
+    const idx = cloneExpr(i, locals);
+    const ctx = {
+      design: out,
+      LW: locals && Object.fromEntries([...locals].map(([n, l]) => [n, l.width])),
+    };
+    const width = () => exprWidth(idx, ctx);
+    const signed = () => exprSigned(idx, ctx);
+    // an index that joins other arithmetic needs the cut even at offset 0
+    if (off === 0 && cut && !isConstNode(idx) && (signed() || width() < 32)) {
+      const at = rebase(idx, 1, width, signed) as Extract<Expr, { type: 'bin' }>;
+      return { ...at, r: numNode((at.r as { value: number }).value - 1) };
+    }
+    return rebase(idx, off, width, signed);
   };
 
   const mem2dIndex = (
     r: { base0: number; size1: number; base1: number },
     sels: any[] | null | undefined,
-    locals?: Set<string>,
+    locals?: Locals,
     name?: string,
   ): Expr => {
     if (!sels || sels.length !== 2 || sels[0].type !== 'bit' || sels[1].type !== 'bit')
       throw new Error('2D array access requires two scalar indices: ' + name);
-    const i0 = cloneExpr(sels[0].idx, locals) as Expr;
-    const i1 = cloneExpr(sels[1].idx, locals) as Expr;
-    const off0: Expr =
-      r.base0 === 0
-        ? i0
-        : {
-            type: 'bin',
-            op: '-',
-            l: i0,
-            r: { type: 'num', width: 32, value: r.base0 >>> 0, signed: true },
-          };
-    const off1: Expr =
-      r.base1 === 0
-        ? i1
-        : {
-            type: 'bin',
-            op: '-',
-            l: i1,
-            r: { type: 'num', width: 32, value: r.base1 >>> 0, signed: true },
-          };
+    const off0 = indexAt(sels[0].idx, r.base0, locals, true);
+    const off1 = indexAt(sels[1].idx, r.base1, locals, true);
     const row: Expr = {
       type: 'bin',
       op: '*',
       l: off0,
-      r: { type: 'num', width: 32, value: r.size1 >>> 0, signed: true },
+      r: numNode(r.size1),
     };
     return { type: 'bin', op: '+', l: row, r: off1 };
   };
 
-  const resolve = (name: string, locals?: Set<string>) => {
-    if (locals?.has(name)) return { kind: 'local' as const, flat: name };
+  const resolve = (name: string, locals?: Locals) => {
+    const local = locals?.get(name);
+    if (local) return { kind: 'local' as const, flat: name, lsb: local.lsb };
     if (scope.params.has(name))
       return {
         kind: 'param' as const,
@@ -721,13 +807,14 @@ function instantiate(
         width: scope.pwidth.get(name) ?? 32,
         wide: scope.pwide.get(name),
         big: scope.pbig.has(name),
+        unsized: scope.punsized.has(name),
       };
     const ent = scope.names.get(name);
-    if (ent) return ent;
-    return { kind: 'sig' as const, flat: implicitDeclare(name) };
+    if (ent) return ent.kind === 'sig' ? { ...ent, lsb: scope.lsb.get(name) ?? 0 } : ent;
+    return { kind: 'sig' as const, flat: implicitDeclare(name), lsb: 0 };
   };
 
-  function cloneExpr(e: Expr, locals?: Set<string>): RtExpr {
+  function cloneExpr(e: Expr, locals?: Locals): RtExpr {
     switch (e.type) {
       case 'num':
         // a fresh node per use: instances evaluate literals in their own
@@ -765,6 +852,7 @@ function instantiate(
             ...(r.wide ? { wideWords: r.wide.words, width: r.wide.width } : {}),
             // the substituted literal behaves like the unsized decimal it
             // came from: runtime expressions take the wide path (F113)
+            ...(r.unsized ? { unsized: true } : {}),
             ...(r.big ? { uwidth: r.wide ? r.wide.width : r.width } : {}),
           };
         if (r.kind === 'mem' || r.kind === 'mem2d')
@@ -781,12 +869,18 @@ function instantiate(
             idx: mem2dIndex(r, (e as any).sels, locals, e.name),
           };
         }
+        if ((e as any).sels)
+          throw new Error(
+            r.kind === 'mem'
+              ? `select of a memory word is not supported: ${e.name} (read the word into a signal first)`
+              : `too many selects on ${e.name}`,
+          );
         if (r.kind === 'mem') {
           if (e.sel.type !== 'bit')
             throw new Error('part-select on memory is not supported: ' + e.name);
           return { type: 'memread', name: r.flat, idx: cloneExpr(e.sel.idx, locals) };
         }
-        return { type: 'sel', name: r.flat, sel: cloneSel(e.sel, locals) };
+        return { type: 'sel', name: r.flat, sel: cloneSel(e.sel, lsbOf(r), locals) };
       }
       case 'un':
         return scrub({ ...e, e: cloneExpr(e.e, locals) as Expr });
@@ -828,37 +922,30 @@ function instantiate(
     throw new Error('cannot elaborate expression: ' + (e as { type?: string })?.type);
   }
 
-  function cloneSel(sel: Expr extends never ? never : any, locals?: Set<string>): any {
-    if (sel.type === 'bit') return { type: 'bit', idx: cloneExpr(sel.idx, locals) };
-    if (sel.type === 'part')
-      return {
-        type: 'part',
-        msb: cloneExpr(sel.msb, locals),
-        lsb: cloneExpr(sel.lsb, locals),
-      };
-    // normalize [base +: w] / [base -: w] to plus-form with a constant width
-    const width = {
-      type: 'num',
-      width: 32,
-      value: evalConst(cloneExpr(sel.width, locals), new Map()),
-    };
-    if (sel.type === 'plus') return { type: 'plus', base: cloneExpr(sel.base, locals), width };
-    return {
-      type: 'plus',
-      base: {
-        type: 'bin',
-        op: '-',
-        l: cloneExpr(sel.base, locals),
-        // signed, so a signed base keeps its sign
-        r: { type: 'num', width: 32, value: width.value - 1, signed: true },
-      },
-      width,
-    };
+  function lsbOf(r: object): number {
+    return (r as { lsb?: number }).lsb ?? 0;
+  }
+
+  /** a select, rebased so that the vector's lowest bit is bit 0 (F154) */
+  function cloneSel(sel: any, lsb0: number, locals?: Locals): any {
+    if (sel.type === 'bit') return { type: 'bit', idx: indexAt(sel.idx, lsb0, locals) };
+    if (sel.type === 'part') {
+      const msb = indexAt(sel.msb, lsb0, locals);
+      const lsb = indexAt(sel.lsb, lsb0, locals);
+      if (isConstNode(msb) && isConstNode(lsb) && constPos(msb) < constPos(lsb))
+        throw new Error('part-select bounds are reversed');
+      return { type: 'part', msb, lsb };
+    }
+    // [base +: w] / [base -: w] both become plus-form with a constant width
+    const w = evalConst(cloneExpr(sel.width, locals), new Map()) | 0;
+    if (w < 1) throw new Error('invalid part-select width: ' + w);
+    const off = sel.type === 'plus' ? lsb0 : lsb0 + w - 1;
+    return { type: 'plus', base: indexAt(sel.base, off, locals), width: numNode(w) };
   }
 
   function cloneLValue(
     lv: { name: string; sel: Expr | null } | RtLValue,
-    locals?: Set<string>,
+    locals?: Locals,
   ): RtLValue {
     const l = lv as {
       name: string;
@@ -873,6 +960,12 @@ function instantiate(
         mem: true,
       };
     }
+    if ((l as any).sels)
+      throw new Error(
+        r.kind === 'mem'
+          ? `writing part of a memory word is not supported: ${l.name}`
+          : `too many selects on ${l.name}`,
+      );
     if (r.kind === 'mem') {
       if (!l.sel || l.sel.type !== 'bit')
         throw new Error('memory writes need a word index: ' + l.name);
@@ -883,10 +976,10 @@ function instantiate(
       };
     }
     if (!l.sel) return { name: r.flat, sel: null };
-    return { name: r.flat, sel: cloneSel(l.sel, locals) };
+    return { name: r.flat, sel: cloneSel(l.sel, lsbOf(r), locals) };
   }
 
-  function cloneStmt(s: Stmt, locals?: Set<string>): RtStmt {
+  function cloneStmt(s: Stmt, locals?: Locals): RtStmt {
     switch (s.type) {
       case 'block':
         return { ...s, stmts: s.stmts.map((st) => cloneStmt(st, locals)) };
@@ -940,18 +1033,24 @@ function instantiate(
     throw new Error('cannot elaborate statement: ' + (s as { type?: string })?.type);
   }
 
-  // functions first so bodies referencing them clone cleanly
+  // functions first so bodies referencing them clone cleanly, and their
+  // headers before any body, which may call a later one
+  const bodies: (() => void)[] = [];
   for (const item of items) {
     if (item.type !== 'function') continue;
-    const flat = scope.names.get(item.name)!.flat;
-    const width = rangeWidth(item.range, scope.params);
-    const inputs = item.inputs.map((inp) => ({
-      name: inp.name,
-      width: rangeWidth(inp.range, scope.params),
-    }));
-    const locals = new Set([item.name, ...inputs.map((i) => i.name)]);
-    out.functions.set(flat, { name: item.name, width, inputs, body: cloneStmt(item.body, locals) });
+    const result = vector(item.range);
+    const locals: Locals = new Map(item.inputs.map((inp) => [inp.name, vector(inp.range)]));
+    const fn: RtFunction = {
+      name: item.name,
+      width: result.width,
+      inputs: [...locals].map(([name, l]) => ({ name, width: l.width })),
+      body: { type: 'block', stmts: [] },
+    };
+    locals.set(item.name, result);
+    out.functions.set(scope.names.get(item.name)!.flat, fn);
+    bodies.push(() => (fn.body = cloneStmt(item.body, locals)));
   }
+  for (const body of bodies) body();
 
   // a net declared with a value is a continuous assign; a VARIABLE's value
   // is an initializer, evaluated once before time 0 (LRM 6.2.1)
@@ -1380,6 +1479,7 @@ function expandGenerate(
   psigned: Map<string, boolean>,
   pwidth?: Map<string, number>,
   pwide?: Map<string, { words: number[]; width: number }>,
+  rebased: (e: Expr) => Expr = (e) => e,
 ): Item[] {
   const out: Item[] = [];
   const evalGenExpr = (e: Expr, env: Map<string, number>): number => {
@@ -1389,8 +1489,12 @@ function expandGenerate(
       merged.set(k, v);
       sgn.set(k, true); // genvars are integers: signed (F15)
     }
-    return evalConst(e, merged, sgn, undefined, undefined, pwidth, pwide);
+    return evalConst(rebased(e), merged, sgn, undefined, undefined, pwidth, pwide);
   };
+  // truth at the condition's own width: 4294967296 is true, though its low
+  // 32 bits are 0 (F127)
+  const holds = (e: Expr, env: Map<string, number>): boolean =>
+    evalGenExpr({ type: 'un', op: '!', e }, env) === 0;
   const expandBody = (body: GenBody, env: Map<string, number>, prefix: string): void => {
     const nextPrefix = body.label ? (prefix ? `${prefix}.${body.label}` : body.label) : prefix;
     expandList(body.items, env, nextPrefix);
@@ -1401,7 +1505,7 @@ function expandGenerate(
       if (item.type === 'generate') {
         expandList(item.items, env, prefix);
       } else if (item.type === 'genif') {
-        if (evalGenExpr(item.cond, env) !== 0) expandBody(item.then, env, prefix);
+        if (holds(item.cond, env)) expandBody(item.then, env, prefix);
         else if (item.else) expandBody(item.else, env, prefix);
       } else if (item.type === 'genfor') {
         const gname = item.init.lv.name;
@@ -1411,7 +1515,7 @@ function expandGenerate(
         for (let iter = 0; iter <= 1024; iter++) {
           const nextEnv = new Map(env);
           nextEnv.set(gname, v);
-          if (evalGenExpr(item.cond, nextEnv) === 0) {
+          if (!holds(item.cond, nextEnv)) {
             done = true;
             break;
           }

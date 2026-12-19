@@ -219,6 +219,7 @@ function run(): void {
     const sigs: WaveSignal[] = names.map((n) => ({
       name: n,
       width: design.signals.get(n)!.width,
+      lsb: design.signals.get(n)!.lsb,
       isClk: n === sim.clkName,
     }));
     setView('wave');

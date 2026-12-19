@@ -21,6 +21,7 @@ import {
   narrow,
   signalPlanes,
   slicePlanes,
+  wordsToBig,
 } from './wide.js';
 
 export function maskOf(w: number): number {
@@ -78,6 +79,38 @@ export function signExtend(v: number, w: number): number {
   return (v << sh) >> sh;
 }
 
+/** bits [lo, lo+w) of a masked value of at most 32 bits; bits outside read 0 */
+export function readBits(v: number, lo: number, w: number): number {
+  if (lo >= 32 || lo <= -32) return 0;
+  return ((lo >= 0 ? v >>> lo : v << -lo) & maskOf(w)) >>> 0;
+}
+
+/** `cur`, `width` bits wide, with bits [lo, lo+w) replaced; bits outside drop */
+export function writeBits(cur: number, width: number, lo: number, w: number, v: number): number {
+  if (lo >= width || lo <= -32) return cur;
+  const m = maskOf(w);
+  const place = (p: number): number => (lo >= 0 ? p << lo : p >>> -lo) & maskOf(width);
+  return ((cur & ~place(m)) | place((v & m) >>> 0)) >>> 0;
+}
+
+/** a constant index as a signed position, like indexOf in wide.ts */
+export function constPos(e: RtExpr): number {
+  if (e.type === 'num' && !(e as { wideWords?: unknown }).wideWords && e.width <= 32) {
+    const v = (e.value & maskOf(e.width)) >>> 0;
+    return e.signed || e.width === 32 ? signExtend(v, e.width) : v;
+  }
+  const v = evalConst(e, NO_PARAMS);
+  const ctx = { design: NO_DESIGN };
+  const w = exprWidth(e, ctx);
+  return w >= 32 || exprSigned(e, ctx) ? signExtend(v, w) : v;
+}
+
+/** a part-select's low position and width */
+export function partOf(sel: { msb: RtExpr; lsb: RtExpr }): [number, number] {
+  const lo = constPos(sel.lsb);
+  return [lo, constPos(sel.msb) - lo + 1];
+}
+
 /** static signedness of an expression (LRM-lite: signed only if all operands signed) */
 export function exprSigned(
   e: RtExpr,
@@ -118,6 +151,19 @@ export function exprSigned(
  * and logical operands, indices, conditions) start fresh groups. A group wider
  * than 32 bits evaluates with BigInt planes in wide.ts.
  */
+
+const NO_PARAMS = new Map<string, number>();
+const NO_DESIGN: Design = {
+  name: '',
+  aliases: new Map(),
+  signals: new Map(),
+  memories: new Map(),
+  order: [],
+  assigns: [],
+  inits: [],
+  processes: [],
+  functions: new Map(),
+};
 
 type WidthCtx = { design: Design; LW?: Record<string, number> };
 
@@ -195,9 +241,8 @@ export function lvalueWidth(
   if (!sel) return full;
   try {
     if (sel.type === 'bit') return 1;
-    const c = new Map<string, number>();
-    if (sel.type === 'part') return evalConst(sel.msb!, c) - evalConst(sel.lsb!, c) + 1;
-    return evalConst(sel.width!, c);
+    if (sel.type === 'part') return partOf({ msb: sel.msb!, lsb: sel.lsb! })[1];
+    return evalConst(sel.width!, NO_PARAMS);
   } catch {
     return full; // variable part bounds: over-approximate with the full width
   }
@@ -246,18 +291,9 @@ export function zmaskOf(e: RtExpr, ctx: EvalCtx): number {
       return ctx.S[e.name]?.zmask ?? 0;
     }
     case 'sel': {
-      const sig = ctx.S[e.name];
-      if (!sig) return 0;
-      const z = sig.zmask >>> 0;
-      if (e.sel.type === 'bit') return (z >>> evalExpr(e.sel.idx, ctx)) & 1;
-      if (e.sel.type === 'part') {
-        const msb = evalExpr(e.sel.msb, ctx),
-          lsb = evalExpr(e.sel.lsb, ctx);
-        return (z >>> lsb) & maskOf(msb - lsb + 1);
-      }
-      const base = evalExpr(e.sel.base, ctx);
-      const w = evalConst(e.sel.width, new Map());
-      return (z >>> base) & maskOf(w);
+      const sig = ctx.L && e.name in ctx.L ? undefined : ctx.S[e.name];
+      if (!sig || sig.wide) return 0;
+      return readBits(sig.zmask >>> 0, ...narrowBounds(e.sel as FnSel, ctx));
     }
     case 'cond':
       return isTrue(e.c, ctx) ? zmaskOf(e.t, ctx) : zmaskOf(e.f, ctx);
@@ -321,11 +357,23 @@ export function evalConst(
       functions: new Map(),
     },
     L: Object.fromEntries(params),
-    LW: Object.fromEntries([...params.keys()].map((k) => [k, widths?.get(k) ?? 32])),
+    LW: paramWidths(params, widths, wides),
     LS: signed ? Object.fromEntries(signed) : {},
     LWIDE: wides ? Object.fromEntries([...wides].map(([k, v]) => [k, v.words])) : undefined,
   };
   return evalExpr(e, ctx, W, S);
+}
+
+/** a parameter held at more than 32 bits has its full width here, so that a
+ * condition on it tests all of it (F127) */
+function paramWidths(
+  params: Map<string, number>,
+  widths?: Map<string, number>,
+  wides?: Map<string, { width: number }>,
+): Record<string, number> {
+  return Object.fromEntries(
+    [...params.keys()].map((k) => [k, wides?.get(k)?.width ?? widths?.get(k) ?? 32]),
+  );
 }
 
 /**
@@ -398,7 +446,7 @@ function paramCtx(
       functions: new Map(),
     },
     L: Object.fromEntries(params),
-    LW: Object.fromEntries([...params.keys()].map((k) => [k, widths?.get(k) ?? 32])),
+    LW: paramWidths(params, widths, wides),
     LS: signed ? Object.fromEntries(signed) : {},
     LWIDE: wides ? Object.fromEntries([...wides].map(([k, v]) => [k, v.words])) : undefined,
   };
@@ -619,7 +667,37 @@ export function evalBigLitWide(
   const w = Math.max(self, vw);
   const v = wideVal(e, BigInt(w), sgn, lk);
   if (v === null) return null;
+  if (sgn && isUnsized(e, lk)) {
+    // Icarus folds a constant with no size anywhere in it to its value and
+    // holds that in as few bits as it needs: -4294967296 in 33 (F127)
+    const n = BigInt.asIntN(w, v);
+    const fit = (n < 0n ? ~n : n).toString(2).length + (n === 0n || n === -1n ? 0 : 1);
+    return { big: BigInt.asUintN(fit, n), w: fit, s: true };
+  }
   return { big: v, w, s: sgn };
+}
+
+/** is the expression built from unsized decimals only? */
+export function isUnsized(e: RtExpr, lk?: WideLookup): boolean {
+  switch (e.type) {
+    case 'num':
+      return !!(e as { unsized?: boolean }).unsized;
+    case 'id':
+      return !!lk?.(e.name)?.unsized;
+    case 'un':
+      return (e.op === '-' || e.op === '~') && isUnsized(e.e, lk);
+    case 'bin':
+      if (['<<', '<<<', '>>', '>>>'].includes(e.op)) return isUnsized(e.l, lk);
+      return (
+        ['+', '-', '*', '/', '%', '&', '|', '^', '^~', '~^'].includes(e.op) &&
+        isUnsized(e.l, lk) &&
+        isUnsized(e.r, lk)
+      );
+    case 'cond':
+      return isUnsized(e.t, lk) && isUnsized(e.f, lk);
+    default:
+      return false;
+  }
 }
 
 /** is there an unsized decimal of 2^31+ in the expression? (exported for
@@ -633,7 +711,7 @@ export function evalExpr(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): numb
   }
   if (ctx.konst) {
     if (
-      (e.type === 'bin' || e.type === 'un' || e.type === 'cond') &&
+      (e.type === 'bin' || e.type === 'un' || e.type === 'cond' || e.type === 'concat') &&
       (containsBigLit(e) || refsBigLocal(e, ctx))
     ) {
       const r = tryBigLitWide(e, W, ctx);
@@ -658,26 +736,15 @@ export function evalExpr(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): numb
     }
     case 'sel': {
       const sig = !(ctx.L && e.name in ctx.L) ? ctx.S[e.name] : undefined;
-      const wide = sig?.wide ?? null;
-      const v = wide ? 0 : evalExpr({ type: 'id', name: e.name }, ctx);
-      if (e.sel.type === 'bit') {
-        const i = evalExpr(e.sel.idx, ctx);
-        return wide ? readWideBits(wide, i, 1) : (v >>> i) & 1;
-      }
-      if (e.sel.type === 'part') {
-        const msb = evalExpr(e.sel.msb, ctx),
-          lsb = evalExpr(e.sel.lsb, ctx);
-        const w = msb - lsb + 1;
-        return wide ? readWideBits(wide, lsb, w) : (v >>> lsb) & maskOf(w);
-      }
-      // indexed part-select [base +: w] (minus-form normalized at elaboration)
-      const base = evalExpr(e.sel.base, ctx);
-      const w = evalConst(e.sel.width, new Map());
-      return wide ? readWideBits(wide, base, w) : base >= 32 ? 0 : (v >>> base) & maskOf(w);
+      const wide = sig?.wide ?? ctx.LWIDE?.[e.name];
+      const [lo, w] = narrowBounds(e.sel as FnSel, ctx);
+      if (!wide) return readBits(evalExpr({ type: 'id', name: e.name }, ctx), lo, w);
+      return narrow(slicePlanes({ v: wordsToBig(wide), x: 0n }, wide.length * 32, BigInt(lo), w), w)
+        .v;
     }
     case 'memread': {
       const mm = ctx.M[e.name];
-      const i = evalExpr(e.idx, ctx) - mm.base;
+      const i = position(e.idx, evalExpr(e.idx, ctx), ctx) - mm.base;
       const raw = ((mm.data[i] ?? 0) & maskOf(mm.width)) >>> 0;
       return ext(raw, mm.width, W, sx);
     }
@@ -836,9 +903,8 @@ export function exprWidth(e: RtExpr, ctx: { design: Design; LW?: Record<string, 
     }
     case 'sel': {
       if (e.sel.type === 'bit') return 1;
-      const c = new Map<string, number>();
-      if (e.sel.type === 'part') return evalConst(e.sel.msb, c) - evalConst(e.sel.lsb, c) + 1;
-      return evalConst(e.sel.width, c);
+      if (e.sel.type === 'part') return partOf(e.sel)[1];
+      return evalConst(e.sel.width, NO_PARAMS);
     }
     case 'memread':
       return ctx.design.memories.get(e.name)?.width ?? 32;
@@ -985,8 +1051,19 @@ export function selBounds(sel: FnSel, ctx: EvalCtx): [bigint, number] | null {
   );
   if (lo === null) return null;
   if (sel.type === 'bit') return [lo, 1];
-  if (sel.type === 'part') return [lo, Number(evalBig(sel.msb!, ctx).v - lo) + 1];
-  return [lo, evalConst(sel.width!, new Map())];
+  if (sel.type === 'part') return [lo, partOf({ msb: sel.msb!, lsb: sel.lsb! })[1]];
+  return [lo, evalConst(sel.width!, NO_PARAMS)];
+}
+
+/** the same for the 2-state evaluators */
+function narrowBounds(sel: FnSel, ctx: EvalCtx): [number, number] {
+  const at = (e: RtExpr): number => position(e, evalExpr(e, ctx), ctx);
+  if (sel.type === 'bit') return [at(sel.idx!), 1];
+  if (sel.type === 'part') {
+    const lo = at(sel.lsb!);
+    return [lo, at(sel.msb!) - lo + 1];
+  }
+  return [at(sel.base!), evalConst(sel.width!, NO_PARAMS)];
 }
 
 function execFnAssign(lv: { name: string; sel: unknown }, expr: RtExpr, ctx: EvalCtx): void {
@@ -996,9 +1073,11 @@ function execFnAssign(lv: { name: string; sel: unknown }, expr: RtExpr, ctx: Eva
   if (!(name in L)) throw new Error(`function assigns to non-local: ${name}`);
   const w = LW[name];
   const [aw, as_] = assignCtx(lv as { name: string; sel: unknown }, expr, ctx);
-  if (w > 32 || aw > 32 || hasWide(expr, ctx)) {
+  const sel = lv.sel as FnSel | null;
+  const idx = sel?.idx ?? sel?.base;
+  if (w > 32 || aw > 32 || hasWide(expr, ctx) || (idx && hasWide(idx, ctx))) {
     const r = evalBig(expr, ctx, aw, as_).v;
-    const at: [bigint, number] | null = lv.sel ? selBounds(lv.sel as FnSel, ctx) : [0n, w];
+    const at: [bigint, number] | null = sel ? selBounds(sel, ctx) : [0n, w];
     if (!at) return;
     const [lo, sw] = at;
     const cur = { v: ctx.LBIG?.[name] ?? BigInt(L[name]), x: 0n };
@@ -1006,30 +1085,8 @@ function execFnAssign(lv: { name: string; sel: unknown }, expr: RtExpr, ctx: Eva
     return;
   }
   const v = evalExpr(expr, ctx, aw, as_) >>> 0;
-  const sel = lv.sel as {
-    type: string;
-    idx?: RtExpr;
-    msb?: RtExpr;
-    lsb?: RtExpr;
-    base?: RtExpr;
-    width?: RtExpr;
-  } | null;
-  if (!sel) {
-    L[name] = (v & maskOf(w)) >>> 0;
-  } else if (sel.type === 'bit') {
-    const i = evalExpr(sel.idx!, ctx);
-    L[name] = ((L[name] & ~(1 << i)) | ((v & 1) << i)) >>> 0;
-  } else if (sel.type === 'part') {
-    const msb = evalExpr(sel.msb!, ctx),
-      lsb = evalExpr(sel.lsb!, ctx);
-    const m = maskOf(msb - lsb + 1);
-    L[name] = ((L[name] & ~(m << lsb)) | ((v & m) << lsb)) >>> 0;
-  } else {
-    const base = evalExpr(sel.base!, ctx);
-    const wd = evalConst(sel.width!, new Map());
-    const m = maskOf(wd);
-    L[name] = ((L[name] & ~(m << base)) | ((v & m) << base)) >>> 0;
-  }
+  const [lo, sw] = sel ? narrowBounds(sel, ctx) : [0, w];
+  L[name] = writeBits(L[name], w, lo, sw, v);
 }
 
 /** an evaluated index as a signed position, as indexOf in wide.ts */
@@ -1095,13 +1152,15 @@ export function eval4(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): VX {
         return { v: (base4.v >>> lo.v) & maskOf(w), x: (base4.x >>> lo.v) & maskOf(w) };
       };
       const at = (i: RtExpr): VX => {
+        if (i.type === 'num' && i.width === 32 && !i.xmask && !i.zmask)
+          return { v: i.value | 0, x: 0 };
         const r = eval4(i, ctx);
         return { v: position(i, r.v, ctx), x: r.x };
       };
       if (e.sel.type === 'bit') return slice(at(e.sel.idx), 1);
       if (e.sel.type === 'part') {
-        const msb = eval4(e.sel.msb, ctx),
-          lsb = eval4(e.sel.lsb, ctx);
+        const msb = at(e.sel.msb),
+          lsb = at(e.sel.lsb);
         if (msb.x || lsb.x) return { v: 0, x: 1 };
         return slice(lsb, msb.v - lsb.v + 1);
       }
@@ -1420,7 +1479,7 @@ export function evalZ(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): { v: nu
  */
 export type WideLookup = (
   name: string,
-) => { words: number[]; width: number; signed: boolean } | null;
+) => { words: number[]; width: number; signed: boolean; unsized?: boolean } | null;
 
 export function evalWideConst(e: RtExpr, width: number, lookup?: WideLookup): Uint32Array | null {
   const sgn = wideSigned(e, lookup);

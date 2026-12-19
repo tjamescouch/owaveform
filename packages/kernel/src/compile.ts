@@ -7,7 +7,7 @@
  */
 import type { Case, Num } from '@owaveform/grammar';
 import type { CompiledExpr, Design, RtExpr, RtFunction, RtStmt } from './types.js';
-import { evalConst, exprSigned, exprWidth, maskOf } from './eval.js';
+import { constPos, evalConst, exprSigned, exprWidth, maskOf, partOf } from './eval.js';
 
 interface CompileScope {
   design: Design;
@@ -42,6 +42,22 @@ function numSrc(src: string, W: number, S: boolean): string {
   return `(((${src}) << ${sh}) >> ${sh})`;
 }
 
+/** source for an index as a signed position, as `position` in eval.ts */
+function positionSrc(e: RtExpr, sc: CompileScope): string {
+  const w = widthOf(e, sc);
+  return `(${numSrc(`(${exprSrc(e, sc)})`, w, w === 32 || signedOf(e, sc))})`;
+}
+
+type SelLike = { type: string; idx: RtExpr; msb: RtExpr; lsb: RtExpr; base: RtExpr; width: RtExpr };
+
+/** a select's low position (a number when constant) and width */
+function boundsSrc(sel: SelLike, sc: CompileScope): [number | string, number] {
+  if (sel.type === 'part') return partOf(sel);
+  const idx = sel.type === 'bit' ? sel.idx : sel.base;
+  const w = sel.type === 'bit' ? 1 : evalConst(sel.width, new Map());
+  return [idx.type === 'num' && !idx.xmask && !idx.zmask ? constPos(idx) : positionSrc(idx, sc), w];
+}
+
 function exprSrc(e: RtExpr, sc: CompileScope, W?: number, S?: boolean): string {
   if (W === undefined) {
     W = widthOf(e, sc);
@@ -74,23 +90,16 @@ function exprSrc(e: RtExpr, sc: CompileScope, W?: number, S?: boolean): string {
       if (!sc.locals?.[e.name] && sc.design.signals.get(e.name)?.wide)
         throw new Error('not compilable: wide signal select');
       const base = exprSrc({ type: 'id', name: e.name }, sc);
-      if (e.sel.type === 'bit') return `(((${base}) >>> (${exprSrc(e.sel.idx, sc)})) & 1)`;
-      if (e.sel.type === 'part') {
-        const c = new Map<string, number>();
-        const msb = evalConst(e.sel.msb, c),
-          lsb = evalConst(e.sel.lsb, c);
-        return `(((${base}) >>> ${lit(lsb)}) & ${lit(maskOf(msb - lsb + 1))})`;
-      }
-      if (e.sel.type === 'minus') throw new Error('not compilable: unnormalized -: select');
-      const w = evalConst(e.sel.width, new Map());
-      const b = exprSrc(e.sel.base, sc);
-      return `(((${b}) >= 32) ? 0 : (((${base}) >>> (${b})) & ${lit(maskOf(w))}))`;
+      const [at, w] = boundsSrc(e.sel as SelLike, sc);
+      if (typeof at === 'string') return `K.rd(${base}, ${at}, ${w})`;
+      if (at >= 32 || at <= -32) return '0';
+      return `((((${base}) ${at < 0 ? '<<' : '>>>'} ${Math.abs(at)}) & ${lit(maskOf(w))}) >>> 0)`;
     }
     case 'memread': {
       const mm = sc.design.memories.get(e.name);
       const mw = mm?.width ?? 32;
       const msrc = `M[${JSON.stringify(e.name)}]`;
-      const raw = `(((${msrc}.data[(${exprSrc(e.idx, sc)}) - ${msrc}.base]) ?? 0) & ${lit(maskOf(mw))}) >>> 0`;
+      const raw = `(((${msrc}.data[${positionSrc(e.idx, sc)} - ${msrc}.base]) ?? 0) & ${lit(maskOf(mw))}) >>> 0`;
       return `(${extSrc(raw, mw, W, sx)})`;
     }
     case 'un': {
@@ -290,37 +299,14 @@ function fnStmtSrc(s: RtStmt, sc: CompileScope, fname: string): string {
       const w = sc.locals[name];
       const tgt = `L[${JSON.stringify(name)}]`;
       // assignment context: max(RHS self width, target width), sign from the RHS
-      let tw = w;
-      if (s.lv.sel) {
-        try {
-          if (s.lv.sel.type === 'bit') tw = 1;
-          else if (s.lv.sel.type === 'part') {
-            const c = new Map<string, number>();
-            tw = evalConst(s.lv.sel.msb, c) - evalConst(s.lv.sel.lsb, c) + 1;
-          } else if (s.lv.sel.type === 'plus') tw = evalConst(s.lv.sel.width, new Map());
-        } catch {
-          tw = w;
-        }
-      }
+      const [at, tw] = s.lv.sel ? boundsSrc(s.lv.sel as SelLike, sc) : [0, w];
       const aw = Math.max(widthOf(s.expr, sc), tw);
       const v = `(${exprSrc(s.expr, sc, aw, signedOf(s.expr, sc))})`;
       if (!s.lv.sel) return `${tgt} = ((${v}) & ${lit(maskOf(w))}) >>> 0;`;
-      if (s.lv.sel.type === 'bit') {
-        const i = `(${exprSrc(s.lv.sel.idx, sc)})`;
-        return `${tgt} = ((${tgt} & ~(1 << ${i})) | (((${v}) & 1) << ${i})) >>> 0;`;
-      }
-      if (s.lv.sel.type === 'part') {
-        const c = new Map<string, number>();
-        const msb = evalConst(s.lv.sel.msb, c),
-          lsb = evalConst(s.lv.sel.lsb, c);
-        const m = lit(maskOf(msb - lsb + 1));
-        return `${tgt} = ((${tgt} & ~(${m} << ${lit(lsb)})) | (((${v}) & ${m}) << ${lit(lsb)})) >>> 0;`;
-      }
-      if (s.lv.sel.type !== 'plus') throw new Error('not compilable: select form');
-      const bw = evalConst(s.lv.sel.width, new Map());
-      const bsrc = `(${exprSrc(s.lv.sel.base, sc)})`;
-      const bm = lit(maskOf(bw));
-      return `${tgt} = ((${tgt} & ~(${bm} << ${bsrc})) | (((${v}) & ${bm}) << ${bsrc})) >>> 0;`;
+      if (typeof at === 'string' || at < 0 || at + tw > w)
+        return `${tgt} = K.wr(${tgt}, ${w}, ${at}, ${tw}, ${v});`;
+      const m = lit(maskOf(tw));
+      return `${tgt} = ((${tgt} & ~(${m} << ${at})) | (((${v}) & ${m}) << ${at})) >>> 0;`;
     }
     case 'syscall':
       return '/* $-task in function: ignored */';

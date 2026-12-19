@@ -36,7 +36,10 @@ import {
   readWideBits,
   writeWideBits,
   makeWideFn,
+  partOf,
+  readBits,
   selBounds,
+  writeBits,
   type EvalCtx,
   type VX,
 } from './eval.js';
@@ -76,6 +79,8 @@ export class Kernel {
     fn: Object.create(null),
     fnBig: Object.create(null),
     par: parity,
+    rd: readBits,
+    wr: writeBits,
   };
   readonly changes = new Map<string, [number, number, number][]>();
   readonly output: string[] = [];
@@ -527,9 +532,7 @@ export class Kernel {
       return i === null ? null : [i, 1];
     }
     if (sel.type === 'part') {
-      const msb = this.eval(sel.msb!),
-        lsb = this.eval(sel.lsb!);
-      return [lsb, msb - lsb + 1];
+      return partOf({ msb: sel.msb!, lsb: sel.lsb! });
     }
     const lo = this.index(sel.base!);
     return lo === null ? null : [lo, evalConst(sel.width!, new Map())];

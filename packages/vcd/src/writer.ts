@@ -5,7 +5,8 @@
  */
 
 export interface WriteVcdInput {
-  signals: { name: string; width: number }[];
+  /** `lsb` is the declared lowest index of a vector, 0 when absent */
+  signals: { name: string; width: number; lsb?: number }[];
   /** per-signal [time, value, xmask?][] — times ascending; x bits emit as 'x' */
   changes: Map<string, [number, number, number?][]>;
   endTime: number;
@@ -27,7 +28,7 @@ function idFor(n: number): string {
 
 interface ScopeNode {
   children: Map<string, ScopeNode>;
-  vars: { leaf: string; id: string; width: number }[];
+  vars: { leaf: string; id: string; width: number; lsb: number }[];
 }
 
 export function writeVcd(input: WriteVcdInput): string {
@@ -56,12 +57,12 @@ export function writeVcd(input: WriteVcdInput): string {
       }
       node = child;
     }
-    node.vars.push({ leaf, id, width: sig.width });
+    node.vars.push({ leaf, id, width: sig.width, lsb: sig.lsb ?? 0 });
   });
 
   const emitScope = (node: ScopeNode): void => {
     for (const v of node.vars) {
-      const range = v.width > 1 ? ` [${v.width - 1}:0]` : '';
+      const range = v.width > 1 ? ` [${v.lsb + v.width - 1}:${v.lsb}]` : '';
       emit(`$var wire ${v.width} ${v.id} ${v.leaf}${range} $end\n`);
     }
     for (const [name, child] of node.children) {

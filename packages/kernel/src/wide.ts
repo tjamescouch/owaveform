@@ -13,7 +13,7 @@ import {
   caseCtx,
   cmpCtx,
   eval4,
-  evalConst,
+  constPos,
   maskOf,
   selfSigned,
   selfWidth,
@@ -26,7 +26,6 @@ export interface VXB {
   x: bigint;
 }
 
-const NO_PARAMS = new Map<string, number>();
 const LOW = 0xffffffffn;
 
 export const maskB = (w: number): bigint => (1n << BigInt(w)) - 1n;
@@ -75,8 +74,11 @@ export function hasWide(e: RtExpr, ctx: EvalCtx): boolean {
   if (!wide && 'parts' in e && Array.isArray(e.parts))
     wide = e.parts.some((p: RtExpr) => hasWide(p, ctx));
   if (!wide && e.type === 'sel') {
+    // a select of a function local wider than 32 bits is itself narrow, but
+    // eval4 would read it from the local's low word (F153)
     const s = e.sel as { idx?: RtExpr; base?: RtExpr };
-    wide = !!(s.idx && hasWide(s.idx, ctx)) || !!(s.base && hasWide(s.base, ctx));
+    wide = (ctx.LW?.[e.name] ?? 0) > 32;
+    wide ||= !!(s.idx && hasWide(s.idx, ctx)) || !!(s.base && hasWide(s.base, ctx));
   }
   if (!wide && e.type === 'call')
     wide =
@@ -194,7 +196,7 @@ export function evalBig(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): VXB {
       const sel = e.sel as { type: string; idx?: RtExpr; lsb?: RtExpr; base?: RtExpr };
       const lo =
         sel.type === 'part'
-          ? BigInt(evalConst(sel.lsb!, NO_PARAMS))
+          ? BigInt(constPos(sel.lsb!))
           : indexOf(sel.type === 'bit' ? sel.idx! : sel.base!, ctx);
       if (lo === null) return { v: 0n, x: maskB(w) };
       return slicePlanes(readId(e.name, ctx), width, lo, w);

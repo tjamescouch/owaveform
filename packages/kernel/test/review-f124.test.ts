@@ -134,6 +134,74 @@ module t; reg b; wire y; m i(.bit(b), .y(y));
 initial begin b = 1; #1 $display("y=%0d", y); $finish; end endmodule`,
     expect: ['y=1'],
   },
+  {
+    name: 'an old-style port may be named bit too (F128)',
+    src: `module m(bit, y); input bit; output y; assign y = bit; endmodule
+module n(bit, a); output bit; input a; assign bit = ~a; endmodule
+module t; reg b; wire y, z; m i(.bit(b), .y(y)); n j(.bit(z), .a(b));
+initial begin b = 1; #1 $display("%b %b", y, z); $finish; end endmodule`,
+    expect: ['1 0'],
+  },
+  {
+    name: 'a generate condition is the truth of its full width (F127)',
+    src: `module t;
+  localparam P = 4294967296;
+  localparam [39:0] R = 40'h100000000;
+  genvar g;
+  generate
+    if (P) begin : a initial $display("P"); end else begin : b initial $display("not P"); end
+    if (R) begin : c initial #1 $display("R"); end else begin : d initial #1 $display("not R"); end
+    if (!P) begin : e initial #2 $display("!P"); end else begin : f initial #2 $display("not !P"); end
+    for (g = 0; (g < 2) ? P : 0; g = g + 1) begin : h initial #3 $display("loop"); end
+  endgenerate
+  initial #4 $finish;
+endmodule`,
+    expect: ['P', 'R', 'not !P', 'loop', 'loop'],
+  },
+  {
+    name: '%h of a constant without a size takes the bits its value needs (F127)',
+    src: `module t;
+  localparam P = 4294967296;
+  initial begin
+    $display("%h %h %h", -4294967296, -4294967297, -2147483648);
+    $display("%h %h %h", 0 - 4294967296, -P, 3000000000 - 5);
+    $display("%h %h", ~4294967296, -4294967296 >> 1);
+    $finish;
+  end
+endmodule`,
+    expect: [
+      '100000000 2ffffffff 80000000',
+      '100000000 100000000 0b2d05dfb',
+      '2ffffffff 180000000',
+    ],
+  },
+  {
+    name: 'a negative value derived from a 2^31+ parameter keeps its sign (F132)',
+    src: `module m #(parameter X = 0)(output signed [39:0] y); localparam H = X / 2; assign y = H; endmodule
+module t;
+  localparam FREQ = 3000000000;
+  localparam OFF = 1000000000 - FREQ;
+  localparam Y = FREQ - FREQ - 1;
+  localparam LO = -(FREQ / 1000000);
+  localparam N = -FREQ;
+  localparam signed [39:0] S = -FREQ;
+  localparam SD = S + 1;
+  localparam [39:0] U = 40'hff00000000;
+  localparam UD = U + 1;
+  integer i; wire signed [39:0] y;
+  m #(.X(OFF)) u(.y(y));
+  initial begin
+    i = -5;
+    #1 $display("%0d %0d %0d %0d %0d %0d %0d", OFF, Y, LO, N, SD, UD, y);
+    $display("%b %b %b %0d", i > OFF, i < Y, i > LO, OFF / 3);
+    $finish;
+  end
+endmodule`,
+    expect: [
+      '-2000000000 -1 -3000 -3000000000 -2999999999 1095216660481 -1000000000',
+      '1 1 1 -666666666',
+    ],
+  },
 ];
 
 describe('review fixes F124–F129', () => {

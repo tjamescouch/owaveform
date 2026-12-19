@@ -12,6 +12,7 @@ export {
   lvalueWidth,
   signExtend,
   maskOf,
+  partOf,
   parity,
   caseMatches,
 } from './eval.js';

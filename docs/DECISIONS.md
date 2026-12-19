@@ -441,3 +441,29 @@ agreed in both evaluator modes before the corpus was frozen.
 
 Not covered: synthesis still refuses signals and memory words wider than 32
 bits. Traces and the viewer still show the low 32 bits of a wide signal.
+
+## D23 — The lowest index of a vector is subtracted at elaboration (2026-12-19)
+
+A range used to be reduced to its width, so `reg [8:1] x` read and wrote
+`x[8]` at bit 8 of an 8-bit value: silently wrong in every path (F154).
+
+Two places could hold the fix. Teaching the evaluators, the compiler, the
+wide path, every write path and synthesis about a base would put the same
+subtraction in about a dozen places, each a chance to forget one.
+Elaboration already rewrites every select (`-:` to `+:`), so the index is
+rebased there and nothing after it changes. `Signal.lsb` is kept for
+display only.
+
+An index is self-determined, so the subtraction must not widen it:
+`a[i + j]` with 4-bit operands wraps at 4 bits before 1 is taken off. A
+compound index therefore goes through a concatenation first. The `-:` form
+had the same fault (`a[i + j -: 4]` was summed at 32 bits) and shares the
+fix, and so do the two indices of a 2-D array.
+
+Selects the elaborator used to drop without a word, `m[i][3:0]` reading the
+whole word and `v[7:4][1] = 1` writing the whole vector, are refused by name.
+
+**Evidence**: the wide fuzzer now declares ranges from -2 to 32 at random and
+selects inside function bodies, which no program did before; the kernel
+before this change disagrees with Icarus on 54 of 60 such programs. After it,
+6,700 new ones agree in both evaluator modes.

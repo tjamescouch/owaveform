@@ -164,7 +164,7 @@ ParamAssign
   = name:Ident _ "=" _ e:Expr { return { name, value: e }; }
 
 Decl
-  = dir:Direction __ kind:NetKind? _ sgn:(SIGNED __)? range:Range? _ vars:VarInitList _ ";"
+  = dir:Direction __ kind:PortNetKind? _ sgn:(SIGNED __)? range:Range? _ vars:VarInitList _ ";"
     { if (dir !== "output" && vars.inits) error("only an output port can have an initial value");
       return { type: "decl", dir, kind: kind || null, signed: !!sgn, range, ...vars }; }
   / kind:NetKind _ sgn:(SIGNED __)? range:Range? _ names:DeclAssignList _ ";"

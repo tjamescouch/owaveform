@@ -28,6 +28,9 @@ export interface Signal {
   name: string;
   width: number;
   widthSet: boolean;
+  /** declared lowest index, absent when 0. For display only: elaboration
+   * rebases every select, so bit 0 is the lowest bit everywhere else (F154) */
+  lsb?: number;
   dir: 'input' | 'output' | 'inout' | null;
   kind: 'wire' | 'reg' | null;
   signed: boolean;
@@ -114,6 +117,10 @@ export interface KernelApi {
   fn: Record<string, (...args: number[]) => number>;
   /** functions with an argument or result wider than 32 bits */
   fnBig?: Record<string, (...args: bigint[]) => bigint>;
+  /** selects of 32-bit values in compiled code, with positions outside the
+   * vector handled as in the interpreter */
+  rd?: (v: number, lo: number, w: number) => number;
+  wr?: (cur: number, width: number, lo: number, w: number, v: number) => number;
 }
 
 export interface SimOptions {

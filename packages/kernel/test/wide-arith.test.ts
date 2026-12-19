@@ -118,6 +118,47 @@ initial begin #1 c = 1; #1 $display("%0d", q); $finish; end endmodule`;
   });
 });
 
+describe('function locals past 32 bits', () => {
+  // a select is at most 32 bits wide itself, and used to read the local's
+  // low word wherever nothing else in the expression was wide (F153)
+  check(
+    'every select reads the whole local',
+    `reg [39:0] a; reg [5:0] i;
+     function [7:0] hi; input [39:0] x; hi = x[39:32]; endfunction
+     function [7:0] mid; input [39:0] x; mid = x[35:28]; endfunction
+     function [3:0] plus; input [39:0] x; input [5:0] i; plus = x[i +: 4]; endfunction
+     function top; input [39:0] x; input [5:0] i; top = x[i]; endfunction
+     function [1:0] branch; input [39:0] x; begin
+       branch = 0; if (x[39]) branch[0] = 1; case (x[39:38]) 2'b10: branch[1] = 1; endcase end endfunction
+     function [39:0] glue; input [39:0] x; glue = {x[39:32], x[31:0]}; endfunction
+     function [39:0] self; input [7:0] x; begin
+       self = 0; self[39:32] = x; self[7:0] = self[39:32]; end endfunction
+     function [7:0] at; input [39:0] x; input [7:0] t; at = t[x[39:37]]; endfunction
+     function [7:0] put; input [39:0] x; begin put = 0; put[x[34:32]] = 1; end endfunction`,
+    `a = 40'hab12345678; i = 36;
+     #1 $display("%h %h %h %b %b", hi(a), mid(a), plus(a, i), top(a, 6'd33), branch(a));
+     $display("%h %h %h %h", glue(a), self(8'hab), at(a, 8'h20), put(a));`,
+    ['ab b1 a 1 11', 'ab12345678 ab000000ab 01 08'],
+  );
+});
+
+describe('selects outside a vector in a function body', () => {
+  // bodies are 2-state: what Icarus reads as x reads 0 here; writes agree
+  check(
+    'write nothing',
+    `function [7:0] f; input [7:0] a; input [5:0] i;
+       begin f = a; f[31] = 1; f[i] = 1; f[9:6] = 4'h1; f[i +: 2] = 3; end endfunction`,
+    `$display("%h %h", f(8'h05, 6'd32), f(8'h05, 6'd7));`,
+    ['45 c5'],
+  );
+  it('and read 0', () => {
+    const src = `module tb; function [7:0] f; input [7:0] a; input [5:0] i; f = {a[i], a[9:6], a[i +: 2]}; endfunction
+      initial begin $display("%b", f(8'hff, 6'd32)); $finish; end endmodule`;
+    expect(runOurs(src)).toEqual(['00001100']);
+    expect(runOurs(src, true)).toEqual(['00001100']);
+  });
+});
+
 describe('signed parameters', () => {
   check(
     'a ranged one sign-extends, at any width',

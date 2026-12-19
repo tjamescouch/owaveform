@@ -7,6 +7,8 @@
 export interface SignalDef {
   name: string;
   width: number;
+  /** declared lowest index, 0 when absent */
+  lsb?: number;
   isClk: boolean;
 }
 

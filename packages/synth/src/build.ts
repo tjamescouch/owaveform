@@ -15,6 +15,7 @@ import {
   collectWrites,
   evalConst,
   maskOf,
+  partOf,
   selfSigned,
   selfWidth,
   signExtend,
@@ -137,8 +138,10 @@ class Builder {
           return this.ext(out, W, sx);
         }
         if (e.sel.type === 'part') {
-          const msb = evalConst(e.sel.msb, NO_PARAMS);
-          const lsb = evalConst(e.sel.lsb, NO_PARAMS);
+          const [lsb, w] = partOf(e.sel);
+          const msb = lsb + w - 1;
+          if (lsb < 0)
+            throw new SynthError(`part-select of '${e.name}' reaches below its lowest index`);
           const out = this.net(msb - lsb + 1, false);
           this.cells.push({ kind: 'slice', name: e.name, msb, lsb, out });
           return this.ext(out, W, sx);
