@@ -276,13 +276,43 @@ SensItem
   / sig:Ident { return { edge: null, sig }; }
 
 FunctionDecl
-  = FUNCTION _ range:Range? _ name:Ident _ ";" _ inputs:(FuncInput _)* body:Stmt _ ENDFUNCTION
-    { return { type: "function", name, range,
+  = FUNCTION _ ("automatic" !IdChar __)? ret:FuncRet _ name:Ident _ "(" _ ports:FuncPortList? _ ")" _ ";" _ body:Stmt _ ENDFUNCTION
+    { return { type: "function", name, range: ret.range, ...(ret.signed ? { signed: true } : {}),
+               inputs: ports || [], body, loc: location() }; }
+  / FUNCTION _ ("automatic" !IdChar __)? ret:FuncRet _ name:Ident _ ";" _ inputs:(FuncInput _)* body:Stmt _ ENDFUNCTION
+    { return { type: "function", name, range: ret.range, ...(ret.signed ? { signed: true } : {}),
                inputs: inputs.flatMap(i => i[0]), body, loc: location() }; }
 
+FuncRet
+  = INTEGER __ { return { signed: true, range: { msb: { type: "num", width: 32, value: 31, signed: true }, lsb: { type: "num", width: 32, value: 0, signed: true } } }; }
+  / sgn:(SIGNED __)? range:Range? { return { signed: !!sgn, range: range || null }; }
+
+FuncPortList
+  = head:FuncPortItem tail:(_ "," _ FuncPortItem)*
+    { const out = [head];
+      let prev = head;
+      for (const t of tail) {
+        const p = t[3];
+        if (!p.hasInput) { p.range = prev.range; p.signed = prev.signed; }
+        out.push(p);
+        prev = p;
+      }
+      return out.map(({ name, range, signed }) => ({ name, range, ...(signed ? { signed: true } : {}) })); }
+
+FuncPortItem
+  = INPUT __ INTEGER __ name:Ident
+    { return { hasInput: true, name, signed: true, range: { msb: { type: "num", width: 32, value: 31, signed: true }, lsb: { type: "num", width: 32, value: 0, signed: true } } }; }
+  / INPUT __ PortNetKind? _ sgn:(SIGNED __)? range:Range? _ name:Ident
+    { return { hasInput: true, name, signed: !!sgn, range: range || null }; }
+  / name:Ident
+    { return { hasInput: false, name, signed: false, range: null }; }
+
 FuncInput
-  = INPUT __ range:Range? _ names:IdentList _ ";"
-    { return names.map(n => ({ name: n, range })); }
+  = INPUT __ INTEGER __ names:IdentList _ ";"
+    { const r = { msb: { type: "num", width: 32, value: 31, signed: true }, lsb: { type: "num", width: 32, value: 0, signed: true } };
+      return names.map(n => ({ name: n, range: r, signed: true })); }
+  / INPUT __ PortNetKind? _ sgn:(SIGNED __)? range:Range? _ names:IdentList _ ";"
+    { return names.map(n => ({ name: n, range: range || null, ...(sgn ? { signed: true } : {}) })); }
 
 Instantiation
   = mod:Ident _ params:ParamOverride? _ inst:Ident _ "(" _ conns:ConnList? _ ")" _ ";"
@@ -334,7 +364,7 @@ DelayStmt
   / "#" _ n:$[0-9]+ _ s:Stmt { return { type: "delay", n: parseInt(n, 10), stmt: s }; }
 
 SysTaskStmt
-  = "$" name:Ident _ args:SysArgs? _ ";"
+  = "$" name:$([a-zA-Z_][a-zA-Z0-9_$]*) _ args:SysArgs? _ ";"
     { return { type: "syscall", name, args: args || [], loc: location() }; }
 
 SysArgs
@@ -344,7 +374,7 @@ SysArgs
 SysArg = String / Expr
 
 LValue
-  = name:Ident sels:(_ Select)*
+  = name:HierIdent sels:(_ Select)*
     { return { name, sel: sels.length === 1 ? sels[0][1] : null, sels: sels.length > 1 ? sels.map(s => s[1]) : null }; }
 
 Select
@@ -385,12 +415,17 @@ Primary
   = Number
   / Concat
   / "(" _ e:Expr _ ")" { return e; }
-  / "$" name:Ident { return { type: "sys", name }; }
+  / "$" name:$([a-zA-Z_][a-zA-Z0-9_$]*) _ "(" _ args:ExprList? _ ")" { return { type: "sys", name, args: args || [] }; }
+  / "$" name:$([a-zA-Z_][a-zA-Z0-9_$]*) { return { type: "sys", name }; }
   / name:Ident _ "(" _ args:ExprList? _ ")" { return { type: "call", name, args: args || [] }; }
-  / name:Ident sels:(_ Select)*
+  / name:HierIdent sels:(_ Select)*
     { if (!sels.length) return { type: "id", name };
       if (sels.length === 1) return { type: "sel", name, sel: sels[0][1] };
       return { type: "sel", name, sel: sels[0][1], sels: sels.map(s => s[1]) }; }
+
+HierIdent
+  = head:Ident tail:("." Ident)*
+    { return tail.length ? head + tail.map(t => "." + t[1]).join("") : head; }
 
 ExprList
   = head:Expr tail:(_ "," _ Expr)* { return [head, ...tail.map(t => t[3])]; }

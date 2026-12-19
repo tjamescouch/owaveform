@@ -73,6 +73,7 @@ export function hasWide(e: RtExpr, ctx: EvalCtx): boolean {
   }
   if (!wide && 'parts' in e && Array.isArray(e.parts))
     wide = e.parts.some((p: RtExpr) => hasWide(p, ctx));
+  if (!wide && e.type === 'sys' && e.args) wide = e.args.some((a) => hasWide(a, ctx));
   if (!wide && e.type === 'sel') {
     // a select of a function local wider than 32 bits is itself narrow, but
     // eval4 would read it from the local's low word (F153)
@@ -271,14 +272,18 @@ export function evalBig(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): VXB {
         ),
       );
       // function bodies are 2-state: any x argument yields all-x
-      if (args.some((a) => a.x)) return { v: 0n, x: maskB(fw) };
+      if (args.some((a) => a.x)) return { v: 0n, x: maskB(W) };
       const big = ctx.K.fnBig?.[e.name];
-      if (big) return { v: big(...args.map((a) => a.v)), x: 0n };
+      if (big) return extB({ v: big(...args.map((a) => a.v)), x: 0n }, fw, W, sx);
       const f = ctx.K.fn[e.name];
       if (!f) throw new Error('unknown function: ' + e.name);
-      return { v: BigInt(f(...args.map((a) => low32(a.v))) >>> 0), x: 0n };
+      return extB({ v: BigInt(f(...args.map((a) => low32(a.v))) >>> 0), x: 0n }, fw, W, sx);
     }
     case 'sys': {
+      if ((e.name === 'signed' || e.name === 'unsigned') && e.args?.length === 1) {
+        const aw = selfWidth(e.args[0], ctx);
+        return extB(evalBig(e.args[0], ctx), aw, W, sx);
+      }
       const r = eval4(e, ctx);
       return { v: BigInt(r.v >>> 0), x: BigInt(r.x >>> 0) };
     }

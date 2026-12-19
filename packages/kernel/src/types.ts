@@ -79,7 +79,8 @@ export interface Wakeable {
 export interface RtFunction {
   name: string;
   width: number;
-  inputs: { name: string; width: number }[];
+  signed?: boolean;
+  inputs: { name: string; width: number; signed?: boolean }[];
   body: RtStmt;
 }
 

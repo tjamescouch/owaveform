@@ -97,11 +97,15 @@ export class Kernel {
   private unknownTasks = new Set<string>();
   private readonly ctx: EvalCtx;
   private readonly evalE: (e: RtExpr) => number;
+  private readonly traceEnabled: boolean;
+  private readonly traceFilter: ReadonlySet<string> | null;
 
   constructor(
     readonly design: Design,
-    opts: { interpret?: boolean } = {},
+    opts: { interpret?: boolean; trace?: boolean | ReadonlySet<string> } = {},
   ) {
+    this.traceEnabled = opts.trace !== false;
+    this.traceFilter = opts.trace && typeof opts.trace === 'object' ? opts.trace : null;
     this.activeBudget = Math.max(ACTIVE_BUDGET, ACTIVE_BUDGET_PER_ASSIGN * design.assigns.length);
     for (const [n, s] of design.signals) this.S[n] = s;
     for (const [n, m] of design.memories) this.M[n] = m;
@@ -559,6 +563,7 @@ export class Kernel {
   }
 
   private recordChange(name: string, value: number, xmask: number): void {
+    if (!this.traceEnabled || (this.traceFilter && !this.traceFilter.has(name))) return;
     xmask >>>= 0; // OR-ing planes can go negative in JS when bit 31 is set
     let arr = this.changes.get(name);
     if (!arr) {

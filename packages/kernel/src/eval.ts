@@ -135,6 +135,12 @@ export function exprSigned(
       return false;
     case 'cond':
       return exprSigned(e.t, ctx) && exprSigned(e.f, ctx);
+    case 'call':
+      return !!ctx.design.functions.get(e.name)?.signed;
+    case 'sys':
+      if (e.name === 'signed') return true;
+      if (e.name === 'unsigned') return false;
+      return false;
     default:
       return false;
   }
@@ -165,7 +171,7 @@ const NO_DESIGN: Design = {
   functions: new Map(),
 };
 
-type WidthCtx = { design: Design; LW?: Record<string, number> };
+type WidthCtx = { design: Design; LW?: Record<string, number>; LS?: Record<string, boolean> };
 
 /** per-node caches live as non-enumerable properties: invisible to spread
  * clones and JSON, and much faster than WeakMaps on the hot path */
@@ -875,14 +881,20 @@ export function evalExpr(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): numb
       const f = ctx.K.fn[e.name];
       if (!f) throw new Error('unknown function: ' + e.name);
       const fd = ctx.design.functions.get(e.name);
-      return f(
+      const fw = fd?.width ?? 32;
+      const res = f(
         ...e.args.map((a, i) => {
-          const fw = fd?.inputs[i]?.width ?? 32;
-          return evalExpr(a, ctx, Math.max(fw, selfWidth(a, ctx)), selfSigned(a, ctx));
+          const iw = fd?.inputs[i]?.width ?? 32;
+          return evalExpr(a, ctx, Math.max(iw, selfWidth(a, ctx)), selfSigned(a, ctx));
         }),
       );
+      return ext(res, fw, W, sx);
     }
     case 'sys':
+      if ((e.name === 'signed' || e.name === 'unsigned') && e.args?.length === 1) {
+        const aw = selfWidth(e.args[0], ctx);
+        return ext(evalExpr(e.args[0], ctx), aw, W, sx);
+      }
       if (e.name === 'time') return ctx.K.time >>> 0;
       throw new Error('unsupported system function: $' + e.name);
   }
@@ -921,6 +933,8 @@ export function exprWidth(e: RtExpr, ctx: { design: Design; LW?: Record<string, 
     case 'call':
       return ctx.design.functions.get(e.name)?.width ?? 32;
     case 'sys':
+      if ((e.name === 'signed' || e.name === 'unsigned') && e.args?.length === 1)
+        return exprWidth(e.args[0], ctx);
       return 32;
   }
   return 32;
@@ -959,13 +973,16 @@ export function makeWideFn(fn: RtFunction, ctx: EvalCtx): (...args: bigint[]) =>
       ...ctx,
       L: Object.create(null),
       LW: Object.create(null),
+      LS: Object.create(null),
       LBIG: Object.create(null),
     };
     fn.inputs.forEach((inp, i) => {
       fctx.LW![inp.name] = inp.width;
+      fctx.LS![inp.name] = !!inp.signed;
       setLocal(fctx, inp.name, args[i] ?? 0n);
     });
     fctx.LW![fn.name] = fn.width;
+    fctx.LS![fn.name] = !!fn.signed;
     setLocal(fctx, fn.name, 0n);
     execFnStmt(fn.body, fctx);
     return fctx.LBIG![fn.name] ?? BigInt(fctx.L![fn.name]);
@@ -1384,16 +1401,21 @@ export function eval4(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): VX {
     case 'call': {
       // function bodies are 2-state: any x argument pessimistically yields all-x
       const fd = ctx.design.functions.get(e.name);
+      const fw = fd?.width ?? 32;
       const args = e.args.map((a, i) => {
-        const fw = fd?.inputs[i]?.width ?? 32;
-        return eval4(a, ctx, Math.max(fw, selfWidth(a, ctx)), selfSigned(a, ctx));
+        const iw = fd?.inputs[i]?.width ?? 32;
+        return eval4(a, ctx, Math.max(iw, selfWidth(a, ctx)), selfSigned(a, ctx));
       });
       if (args.some((a) => a.x !== 0)) return ALLX;
       const f = ctx.K.fn[e.name];
       if (!f) throw new Error('unknown function: ' + e.name);
-      return { v: f(...args.map((a) => a.v)), x: 0 };
+      return ext4({ v: f(...args.map((a) => a.v)), x: 0 }, fw, W, sx);
     }
     case 'sys':
+      if ((e.name === 'signed' || e.name === 'unsigned') && e.args?.length === 1) {
+        const aw = selfWidth(e.args[0], ctx);
+        return ext4(eval4(e.args[0], ctx), aw, W, sx);
+      }
       return { v: evalExpr(e, ctx), x: 0 };
   }
   throw new Error('cannot evaluate: ' + (e as { type?: string })?.type);

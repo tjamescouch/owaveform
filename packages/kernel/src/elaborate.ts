@@ -81,7 +81,7 @@ interface Override {
 }
 
 /** the names local to a function body: its arguments and its result */
-type Locals = Map<string, { width: number; lsb: number }>;
+type Locals = Map<string, { width: number; lsb: number; signed?: boolean }>;
 
 const EMPTY_DESIGN: Design = {
   name: '',
@@ -799,6 +799,13 @@ function instantiate(
   const resolve = (name: string, locals?: Locals) => {
     const local = locals?.get(name);
     if (local) return { kind: 'local' as const, flat: name, lsb: local.lsb };
+    if (name.includes('.')) {
+      const flat = flatName(path, name);
+      if (out.memories.has(flat)) return { kind: 'mem' as const, flat };
+      const sig = out.signals.get(flat);
+      if (sig) return { kind: 'sig' as const, flat, lsb: sig.lsb ?? 0 };
+      throw new Error('unknown hierarchical reference: ' + name);
+    }
     if (scope.params.has(name))
       return {
         kind: 'param' as const,
@@ -917,7 +924,7 @@ function instantiate(
         });
       }
       case 'sys':
-        return e;
+        return e.args ? scrub({ ...e, args: e.args.map((a) => cloneExpr(a, locals) as Expr) }) : e;
     }
     throw new Error('cannot elaborate expression: ' + (e as { type?: string })?.type);
   }
@@ -1018,9 +1025,14 @@ function instantiate(
       case 'syscall':
         return {
           ...s,
-          args: s.args.map((a) =>
-            (a as Str).type === 'str' ? a : (cloneExpr(a as Expr, locals) as Expr),
-          ),
+          args: s.args.map((a) => {
+            if ((a as Str).type === 'str') return a;
+            if ((s.name === 'readmemh' || s.name === 'readmemb') && (a as Expr).type === 'id') {
+              const r = resolve((a as { name: string }).name, locals);
+              if (r.kind === 'mem' || r.kind === 'mem2d') return { type: 'id', name: r.flat };
+            }
+            return cloneExpr(a as Expr, locals) as Expr;
+          }),
         };
       case 'nba':
       case 'ba':
@@ -1038,12 +1050,22 @@ function instantiate(
   const bodies: (() => void)[] = [];
   for (const item of items) {
     if (item.type !== 'function') continue;
-    const result = vector(item.range);
-    const locals: Locals = new Map(item.inputs.map((inp) => [inp.name, vector(inp.range)]));
+    const result = { ...vector(item.range), ...(item.signed ? { signed: true } : {}) };
+    const locals: Locals = new Map(
+      item.inputs.map((inp) => [
+        inp.name,
+        { ...vector(inp.range), ...(inp.signed ? { signed: true } : {}) },
+      ]),
+    );
     const fn: RtFunction = {
       name: item.name,
       width: result.width,
-      inputs: [...locals].map(([name, l]) => ({ name, width: l.width })),
+      ...(item.signed ? { signed: true } : {}),
+      inputs: [...locals].map(([name, l]) => ({
+        name,
+        width: l.width,
+        ...(l.signed ? { signed: true } : {}),
+      })),
       body: { type: 'block', stmts: [] },
     };
     locals.set(item.name, result);
@@ -1246,6 +1268,9 @@ export function collectReads(
         }
         return;
       }
+      case 'sys':
+        e.args?.forEach((a) => walkExpr(a, locals));
+        return;
     }
   };
   const walkStmt = (s: RtStmt | null, locals?: Set<string>): void => {
@@ -1359,6 +1384,8 @@ function substExpr(e: Expr, env: Map<string, number>): Expr {
       return { ...e, count: substExpr(e.count, env), parts: e.parts.map((p) => substExpr(p, env)) };
     case 'call':
       return { ...e, args: e.args.map((a) => substExpr(a, env)) };
+    case 'sys':
+      return e.args ? { ...e, args: e.args.map((a) => substExpr(a, env)) } : e;
     default:
       return e;
   }

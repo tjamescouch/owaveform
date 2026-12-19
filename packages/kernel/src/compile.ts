@@ -13,6 +13,7 @@ interface CompileScope {
   design: Design;
   /** function-local names (compiled to L[...]) and widths */
   locals?: Record<string, number>;
+  localSigned?: Record<string, boolean>;
 }
 
 function lit(n: number): string {
@@ -24,7 +25,7 @@ function widthOf(e: RtExpr, sc: CompileScope): number {
 }
 
 function signedOf(e: RtExpr, sc: CompileScope): boolean {
-  return exprSigned(e, { design: sc.design, LW: sc.locals });
+  return exprSigned(e, { design: sc.design, LW: sc.locals, LS: sc.localSigned });
 }
 
 /** source that extends a masked leaf value from its width into context (W, S) */
@@ -208,13 +209,18 @@ function exprSrc(e: RtExpr, sc: CompileScope, W?: number, S?: boolean): string {
     }
     case 'call': {
       const fd = sc.design.functions.get(e.name);
+      const fw = fd?.width ?? 32;
       const args = e.args.map((a, i) => {
-        const fw = fd?.inputs[i]?.width ?? 32;
-        return exprSrc(a, sc, Math.max(fw, widthOf(a, sc)), signedOf(a, sc));
+        const iw = fd?.inputs[i]?.width ?? 32;
+        return exprSrc(a, sc, Math.max(iw, widthOf(a, sc)), signedOf(a, sc));
       });
-      return `K.fn[${JSON.stringify(e.name)}](${args.join(', ')})`;
+      return `(${extSrc(`K.fn[${JSON.stringify(e.name)}](${args.join(', ')})`, fw, W, sx)})`;
     }
     case 'sys':
+      if ((e.name === 'signed' || e.name === 'unsigned') && e.args?.length === 1) {
+        const aw = widthOf(e.args[0], sc);
+        return `(${extSrc(`(${exprSrc(e.args[0], sc)})`, aw, W, sx)})`;
+      }
       if (e.name === 'time') return `(K.time >>> 0)`;
       throw new Error('unsupported system function: $' + e.name);
   }
@@ -326,9 +332,14 @@ export function compileFunction(
   if (fn.width > 32 || fn.inputs.some((i) => i.width > 32))
     throw new Error('not compilable: wider than 32 bits');
   const locals: Record<string, number> = Object.create(null);
-  for (const inp of fn.inputs) locals[inp.name] = inp.width;
+  const localSigned: Record<string, boolean> = Object.create(null);
+  for (const inp of fn.inputs) {
+    locals[inp.name] = inp.width;
+    localSigned[inp.name] = !!inp.signed;
+  }
   locals[fn.name] = fn.width;
-  const sc: CompileScope = { design, locals };
+  localSigned[fn.name] = !!fn.signed;
+  const sc: CompileScope = { design, locals, localSigned };
   const bindArgs = fn.inputs
     .map(
       (inp, i) =>

@@ -183,8 +183,9 @@ export interface SensItem {
 export interface FunctionDecl {
   type: 'function';
   name: string;
+  signed?: boolean;
   range: Range | null;
-  inputs: { name: string; range: Range | null }[];
+  inputs: { name: string; range: Range | null; signed?: boolean }[];
   body: Stmt;
   loc: Loc;
 }
@@ -379,6 +380,7 @@ export interface Call {
 export interface Sys {
   type: 'sys';
   name: string;
+  args?: Expr[];
 }
 
 export interface Str {

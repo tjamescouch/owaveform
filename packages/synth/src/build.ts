@@ -230,8 +230,16 @@ class Builder {
       }
       case 'call':
         throw new SynthError(`function call '${e.name}' (stage 3)`);
-      case 'sys':
+      case 'sys': {
+        if ((e.name === 'signed' || e.name === 'unsigned') && e.args?.length === 1) {
+          const aw = selfWidth(e.args[0], ctx);
+          const inner = this.expr(e.args[0]);
+          const out = this.net(aw, e.name === 'signed');
+          this.cells.push({ kind: 'cast', a: inner, out });
+          return this.ext(out, W, sx);
+        }
         throw new SynthError(`system function '$${e.name}' is not synthesizable`);
+      }
     }
     throw new SynthError(`unsupported expression '${(e as { type: string }).type}'`);
   }
