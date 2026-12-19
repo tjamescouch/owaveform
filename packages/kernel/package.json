@@ -3,7 +3,10 @@
   "version": "0.1.0",
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": {
+      "owaveform-dist": "./dist/index.js",
+      "default": "./src/index.ts"
+    }
   },
   "scripts": {
     "build": "tsc -b",
@@ -16,7 +19,7 @@
     "typescript": "^5.6.3",
     "vitest": "^2.1.9"
   },
-  "description": "Event-driven Verilog simulation kernel (2-state, tristate-aware, no DOM)",
+  "description": "Event-driven Verilog simulation kernel (4-state, tristate-aware, no DOM)",
   "license": "MIT",
   "repository": {
     "type": "git",

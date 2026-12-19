@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Working from a checkout**: Node 18 is supported and tested; a test run
+  without Icarus Verilog ends by saying what it left out, and in CI it
+  fails; `node --conditions=owaveform-dist` runs the built JavaScript;
+  install followed by build generates the parser once; the app's bundle
+  is split into three.js, the editor and the app.
+
 - **Synthesis: block RAM** (D21). `techmap` maps memories whose reads are
   registered to ECP5 DP16KD blocks, contents included, with the RTL's
   read-old-word behaviour when a read meets a write. Asynchronous reads

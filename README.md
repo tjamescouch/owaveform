@@ -80,9 +80,9 @@ simulator itself.**
   (iCESugar-Pro, ECP5) is already verified bit-for-bit against its Python
   reference in both simulators — before any bitstream exists.
 
-Block RAM and DSP inference (`DP16KD`, `MULT18X18D`) are next
-([ROADMAP.md](docs/ROADMAP.md)); until then memories reach hardware through the
-yosys flow and multipliers map as shift-add arrays.
+Multiplies map to `MULT18X18D` blocks and memories with registered reads to
+`DP16KD` block RAM, contents included. Other memory shapes are refused by name
+and reach hardware through the yosys flow ([ROADMAP.md](docs/ROADMAP.md)).
 
 ## Quickstart
 
@@ -99,6 +99,16 @@ pnpm build:single     # dependency-free dist/waveform.html
 pnpm bench            # perf budgets
 pnpm diffuzz -n 100   # differential fuzz vs Icarus (brew/apt install iverilog)
 ```
+
+Inside this checkout the packages resolve to their TypeScript sources (Vitest,
+Vite and tsx run those directly), so a stale build is never picked up by
+accident. To run the built JavaScript in plain Node, ask for it:
+
+```sh
+pnpm build && node --conditions=owaveform-dist your-script.mjs
+```
+
+The packages on npm need no flag.
 
 ## Packages
 

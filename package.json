@@ -4,13 +4,14 @@
   "version": "0.0.1",
   "packageManager": "pnpm@9.15.9",
   "engines": {
-    "node": ">=20"
+    "node": ">=18"
   },
   "scripts": {
     "build": "pnpm -r build",
     "build:single": "pnpm --filter @owaveform/app build:single",
     "dev": "pnpm --filter @owaveform/app dev",
     "test": "vitest run",
+    "smoke:dist": "node --conditions=owaveform-dist scripts/smoke-dist.mjs",
     "test:sem": "vitest run --project kernel",
     "diffuzz": "pnpm --filter @owaveform/diffuzz exec tsx src/cli.ts",
     "typecheck": "tsc -b",

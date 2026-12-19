@@ -32,6 +32,8 @@ export function hasIcarus(): boolean {
     execFileSync('iverilog', ['-V'], { stdio: 'pipe' });
     return true;
   } catch {
+    // in CI an absent oracle is a broken build, not a shorter test run
+    if (process.env.CI) throw new Error('iverilog is required in CI: no differential test can run');
     return false;
   }
 }
