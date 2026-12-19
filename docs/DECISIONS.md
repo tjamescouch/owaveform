@@ -332,3 +332,36 @@ it. The engine now fetches from two ROMs, 16 + 32 bits, which is also
 the shape the BRAM mapper wants. Refusal pinned in
 `kernel/test/signed-width.test.ts`; silent truncation was the one
 unforgivable output.
+
+## D20 — Multiplies map to MULT18X18D; what counts as worth a block (2026-12-19)
+
+A multiply becomes MULT18X18D blocks when a shift-and-add array would
+need at least 64 partial-product bits (8x8, or a 16-bit signal times a
+constant with four set bits). Smaller products and sparse constants stay
+in LUTs: the 25F has 28 blocks. `techmap(nl, { dsp: false })` keeps every
+product in LUTs.
+
+Operands are first trimmed to the bits that carry information, so a
+16-bit signal in a 32-bit context uses one block, not three. Wider ones
+split into 18-bit limbs, the lower limbs unsigned and the top one signed
+if the operand is. That is what the block's per-input SIGNEDA/SIGNEDB are
+for. Limb pairs at or above the result width are never built: 32x32 to 32
+bits takes three blocks.
+
+Every register in the block is bypassed. Retiming a design's own flops
+into the block would be faster, and is a separate decision.
+
+The simulation model `OWF_MULT18` returns the product as two 18-bit
+halves because the kernel evaluates arithmetic at 32 bits. Icarus holds
+the model to all 36 bits; kernel and Icarus hold the mapping on directed
+products of every signedness and on the full plain and signed fuzz
+corpora (181 designs mapped, 119 refused by name, 15 blocks). sel2rtl's
+`ewma16`, `gd_learner16`, `fir8` and `lms416` map to 1, 6, 5 and 12
+blocks, agree with their own testbenches in Icarus, and place and route
+on the LFE5U-25F with nextpnr-ecp5.
+
+Known limit, in the kernel rather than the mapping: a large mapped
+network can glitch past the kernel's budget of 100,000 evaluations per
+time step. It then reports "combinational loop did not settle -- values
+may be wrong", and they are: `lms416` is right in Icarus and wrong in the
+kernel. Check `warnings` before believing a mapped simulation.

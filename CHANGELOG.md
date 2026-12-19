@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Synthesis: multiplier blocks** (D20). `techmap` maps multiplies to
+  ECP5 MULT18X18D blocks in both backends: every signedness, mixed
+  widths, and products that need several blocks. Small products and
+  sparse constants stay in LUTs, and `{ dsp: false }` keeps them all
+  there.
+
 - **Phone layout**: below 760px the panes stack — editor above the
   waveform with a touch-draggable grip divider (pointer events, so it
   works with a finger), the header wraps with larger touch targets, and
