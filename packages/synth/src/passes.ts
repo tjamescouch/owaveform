@@ -8,7 +8,7 @@ import { maskOf, parity, signExtend } from '@owaveform/kernel';
 import type { Cell, Netlist } from './ir.js';
 
 /** the nets a cell reads */
-function cellIns(c: Cell): number[] {
+export function cellIns(c: Cell): number[] {
   switch (c.kind) {
     case 'const':
     case 'sig':
