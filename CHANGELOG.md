@@ -14,7 +14,7 @@
   refuses (2^31+ decimal) falls back to the interpreter instead of
   stopping `simulate()` in the constructor (F124); values DERIVED from
   a 2^31+ parameter stay wide — derived localparams (`DIV =
-  FREQ/BAUD`), generate conditions, signal ranges, instance overrides
+FREQ/BAUD`), generate conditions, signal ranges, instance overrides
   reaching child-derived params, and memory reads beside a big decimal
   (F125); the wide path now also covers `if`/`for` conditions,
   `&&`/`||`, reductions, `===`/`!==`, case items, part selects and
