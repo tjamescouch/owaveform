@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Phone layout**: below 760px the panes stack — editor above the
+  waveform with a touch-draggable grip divider (pointer events, so it
+  works with a finger), the header wraps with larger touch targets, and
+  the viewport tracks the URL bar (100dvh). The waveform canvas now
+  binds pointer events: one finger pans (or zoom-selects, same as the
+  mouse), two fingers pinch-zoom about their midpoint, and a finger
+  drag scrolls the signal list. Desktop behavior is unchanged.
+
 - **Review fixes F124–F129, F112, F126**: a function the compiler
   refuses (2^31+ decimal) falls back to the interpreter instead of
   stopping `simulate()` in the constructor (F124); values DERIVED from

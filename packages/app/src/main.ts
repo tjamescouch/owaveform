@@ -343,22 +343,47 @@ hooks.__owaveformSetSource = (text: string) => editor.setValue(text);
 hooks.__owaveformGetSource = () => editor.getValue();
 
 /* ---------- pane resize ---------- */
+// pointer events so the divider also drags on touch; below 760px the
+// panes stack (style.css) and the divider moves the editor's HEIGHT
 const dragbar = document.getElementById('dragbar')!,
   editorPane = document.getElementById('editorPane')!;
+// jsdom (boot.test) has no matchMedia; a stub that never stacks is fine there
+const stacked =
+  typeof window.matchMedia === 'function'
+    ? window.matchMedia('(max-width: 760px)')
+    : ({ matches: false } as MediaQueryList);
 let resizing = false;
-dragbar.addEventListener('mousedown', () => {
+dragbar.addEventListener('pointerdown', (e) => {
   resizing = true;
+  dragbar.classList.add('dragging');
+  dragbar.setPointerCapture(e.pointerId);
   document.body.style.userSelect = 'none';
+  e.preventDefault();
 });
-window.addEventListener('mouseup', () => {
+dragbar.addEventListener('pointerup', (e) => {
   resizing = false;
+  dragbar.classList.remove('dragging');
+  dragbar.releasePointerCapture(e.pointerId);
   document.body.style.userSelect = '';
 });
-window.addEventListener('mousemove', (e) => {
+dragbar.addEventListener('pointermove', (e) => {
   if (!resizing) return;
-  editorPane.style.width = Math.max(260, Math.min(window.innerWidth * 0.6, e.clientX)) + 'px';
+  if (stacked.matches) {
+    const top = editorPane.getBoundingClientRect().top;
+    const h = Math.max(120, Math.min(window.innerHeight * 0.75, e.clientY - top));
+    editorPane.style.height = h + 'px';
+  } else {
+    editorPane.style.width = Math.max(260, Math.min(window.innerWidth * 0.6, e.clientX)) + 'px';
+  }
   waveView.resize();
 });
+const onLayoutFlip = () => {
+  // a size set for one orientation is wrong for the other
+  editorPane.style.width = '';
+  editorPane.style.height = '';
+  waveView.resize();
+};
+if (stacked.addEventListener) stacked.addEventListener('change', onLayoutFlip);
 window.addEventListener('resize', () => waveView.resize());
 
 /* ---------- PWA (offline shell) ---------- */

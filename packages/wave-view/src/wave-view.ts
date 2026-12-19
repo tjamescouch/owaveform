@@ -696,7 +696,23 @@ export class WaveView {
       startX = 0,
       moved = false,
       zoomDrag = false;
-    this.wrap.addEventListener('mousedown', (e) => {
+    // pointer events so phones work too: one finger drags (pan or zoom
+    // select, same as the mouse), two fingers pinch-zoom about their
+    // midpoint; touch-action: none on the wrap keeps the browser from
+    // claiming the gesture
+    this.wrap.style.touchAction = 'none';
+    const pointers = new Map<number, { x: number; y: number }>();
+    let pinchDist = 0;
+    this.wrap.addEventListener('pointerdown', (e) => {
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (pointers.size === 2) {
+        // the second finger ends the drag and starts the pinch
+        dragging = false;
+        this.dragSel.hidden = true;
+        const [a, b] = [...pointers.values()];
+        pinchDist = Math.hypot(a.x - b.x, a.y - b.y);
+        return;
+      }
       dragging = true;
       moved = false;
       dragX = startX = e.clientX;
@@ -705,7 +721,9 @@ export class WaveView {
       zoomDrag = (this.dragMode === 'zoom') !== e.shiftKey;
       this.wrap.focus();
     });
-    window.addEventListener('mouseup', (e) => {
+    const release = (e: PointerEvent) => {
+      pointers.delete(e.pointerId);
+      if (pointers.size > 0) return; // a pinch finger lifted
       if (dragging && this.data) {
         if (!moved) {
           this.addMarkerAt(this.snapStep(e.clientX));
@@ -722,8 +740,26 @@ export class WaveView {
         }
       }
       dragging = false;
-    });
-    window.addEventListener('mousemove', (e) => {
+    };
+    window.addEventListener('pointerup', release);
+    window.addEventListener('pointercancel', release);
+    window.addEventListener('pointermove', (e) => {
+      const pt = pointers.get(e.pointerId);
+      if (pt) {
+        pt.x = e.clientX;
+        pt.y = e.clientY;
+      }
+      if (pointers.size === 2) {
+        const [a, b] = [...pointers.values()];
+        const d = Math.hypot(a.x - b.x, a.y - b.y);
+        if (this.data && pinchDist > 0 && d > 0) {
+          const r = this.wrap.getBoundingClientRect();
+          const mx = (a.x + b.x) / 2 - r.left;
+          this.zoomAt(this.view.x0 + mx / this.view.pps, d / pinchDist, mx);
+        }
+        pinchDist = d;
+        return;
+      }
       if (dragging) {
         const dx = e.clientX - dragX,
           dy = e.clientY - dragY;
@@ -746,8 +782,8 @@ export class WaveView {
         dragY = e.clientY;
       }
     });
-    this.wrap.addEventListener('mousemove', (e) => {
-      if (!this.data) return;
+    this.wrap.addEventListener('pointermove', (e) => {
+      if (!this.data || pointers.size === 2) return;
       this.cursorStep = this.snapStep(e.clientX);
       this.positionCursor();
       this.refreshMeasure();
@@ -755,7 +791,7 @@ export class WaveView {
       this.refreshMarkerPanel();
       this.renderer.render(this.scene, this.camera);
     });
-    this.wrap.addEventListener('mouseleave', () => {
+    this.wrap.addEventListener('pointerleave', () => {
       if (this.cursorLine) this.cursorLine.visible = false;
       this.cursorStep = null;
       this.refreshMeasure();
@@ -782,6 +818,23 @@ export class WaveView {
       },
       { passive: false },
     );
+    // a finger drag scrolls the signal list (mouse keeps click/drag-reorder)
+    this.gutterEl.style.touchAction = 'none';
+    let gutterY: number | null = null;
+    this.gutterEl.addEventListener('pointerdown', (e) => {
+      if (e.pointerType !== 'mouse') gutterY = e.clientY;
+    });
+    this.gutterEl.addEventListener('pointermove', (e) => {
+      if (gutterY === null || e.pointerType === 'mouse') return;
+      this.view.yOff = this.clampY(this.view.yOff + (gutterY - e.clientY));
+      gutterY = e.clientY;
+      this.applyView();
+    });
+    const gutterEnd = () => {
+      gutterY = null;
+    };
+    this.gutterEl.addEventListener('pointerup', gutterEnd);
+    this.gutterEl.addEventListener('pointercancel', gutterEnd);
   }
 
   private zoomAt(worldX: number, f: number, anchorPx?: number): void {

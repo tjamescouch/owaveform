@@ -29,6 +29,13 @@ body {
   display: flex;
   flex-direction: column;
 }
+@supports (height: 100dvh) {
+  /* phones: the URL bar shrinks the viewport; dvh tracks it */
+  html,
+  body {
+    height: 100dvh;
+  }
+}
 /* ---------- header ---------- */
 header {
   display: flex;
@@ -204,8 +211,10 @@ main {
   cursor: col-resize;
   flex: none;
   background: transparent;
+  touch-action: none;
 }
-#dragbar:hover {
+#dragbar:hover,
+#dragbar.dragging {
   background: var(--line);
 }
 /* ---------- wave pane ---------- */
@@ -354,15 +363,88 @@ main {
     transition: none !important;
   }
 }
+/* ---------- phones and narrow windows: stack the panes ---------- */
 @media (max-width: 760px) {
-  #editorPane {
-    width: 45vw;
-  }
-  #gutter {
-    width: 150px;
-  }
   .tagline {
     display: none;
+  }
+  header {
+    flex-wrap: wrap;
+    gap: 8px 10px;
+    padding: 8px 10px;
+  }
+  header button {
+    padding: 8px 12px; /* touch targets */
+  }
+  #status {
+    min-width: 0;
+    flex: 1 1 100%;
+    text-align: left;
+    order: 99;
+  }
+  #status:empty {
+    display: none;
+  }
+  #examples {
+    max-width: 34vw;
+  }
+  main {
+    flex-direction: column;
+  }
+  #editorPane {
+    width: 100% !important; /* the dragbar sets height here, not width */
+    max-width: none;
+    min-width: 0;
+    height: 42vh;
+    min-height: 120px;
+    max-height: 75vh;
+    border-right: none;
+    border-bottom: 1px solid var(--line);
+  }
+  .paneHead .k {
+    display: none;
+  }
+  #dragbar {
+    width: auto;
+    height: 18px;
+    cursor: row-resize;
+    position: relative;
+    border-bottom: 1px solid var(--line);
+    background: var(--panel);
+  }
+  #dragbar::after {
+    /* a visible grip, since on touch this is the resize handle */
+    content: '';
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 44px;
+    height: 4px;
+    border-radius: 2px;
+    background: var(--faint);
+    transform: translate(-50%, -50%);
+  }
+  #gutter {
+    width: 128px;
+  }
+  #measure {
+    gap: 10px;
+    padding: 6px 10px;
+    font-size: 11px;
+  }
+  #measure .hint {
+    display: none;
+  }
+  #tCursor,
+  #tMarker,
+  #tDelta {
+    min-width: 0;
+  }
+  #markerPanel {
+    right: 6px;
+    bottom: 6px;
+    max-width: 60vw;
+    overflow: auto;
   }
 }
 
