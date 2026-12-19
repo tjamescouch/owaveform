@@ -196,6 +196,29 @@ describe('combinational loop guard', () => {
     expect(la[la.length - 1][2]).toBe(1); // still x at the end
   });
 
+  it('a deep loop-free network settles, however often it glitches', () => {
+    // the `x` ripple reaches the front of the `s` chain last, so each new
+    // bit reruns a longer tail of it: about N^2/2 evaluations, past the
+    // fixed 100,000
+    const N = 600;
+    const stages = Array.from(
+      { length: N },
+      (_, i) => `assign x[${i + 1}] = ~x[${i}]; assign s[${i + 1}] = s[${i}] ^ x[${N - i}];`,
+    ).map((t) => t.replace(/([xs])\[(\d+)\]/g, '$1$2'));
+    const decl = Array.from({ length: N + 1 }, (_, i) => `x${i}, s${i}`).join(', ');
+    const sim = run(
+      `module deep(input clk);
+        reg a; wire ${decl};
+        assign x0 = a; assign s0 = a; ${stages.join('\n')}
+        initial begin a = 0; #1 a = 1; #1 $display("%0d %0d", x${N}, s${N}); $finish; end
+      endmodule`,
+      4,
+    );
+    expect(sim.warnings).toEqual([]);
+    // N inversions of 1, N even; s = 1 ^ (N/2 ones)
+    expect(sim.output).toEqual(['1 1']);
+  });
+
   it('warns instead of hanging on a definite-valued oscillation', () => {
     const sim = run(
       `
