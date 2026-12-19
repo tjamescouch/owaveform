@@ -10,7 +10,7 @@
     "build": "pnpm -r build",
     "build:single": "pnpm --filter @owaveform/app build:single",
     "dev": "pnpm --filter @owaveform/app dev",
-    "test": "vitest run",
+    "test": "pnpm --filter @owaveform/grammar generate && vitest run",
     "smoke:dist": "node --conditions=owaveform-dist scripts/smoke-dist.mjs",
     "test:sem": "vitest run --project kernel",
     "diffuzz": "pnpm --filter @owaveform/diffuzz exec tsx src/cli.ts",
