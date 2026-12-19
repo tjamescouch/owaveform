@@ -28,7 +28,7 @@ module tb;
   c u2(.a(x[4:1]), .n(n), .y(parts), .z(), .o());
   function [8:1] f; input [8:1] a; input [4:1] b; begin f = 0; f[8:5] = a[4:1]; f[b] = a[b]; f[2 +: 2] = a[8 -: 2]; if (a[8]) f[1] = a[1]; end endfunction
   function [40:1] g; input [40:1] a; begin g = 0; g[40:33] = a[8:1]; g[a[4:1]] = a[40]; end endfunction
-  function [7:0] oor; input [7:0] a; input [3:0] d; begin oor = a; oor[31] = 1; oor[a] = 1; oor[9:6] = 4'hf; end endfunction
+  function [7:0] oor; input [7:0] a; input [3:0] d; begin a[31] = 1; a[a] = 1; a[9:6] = 4'hf; oor = a; end endfunction
   reg [3:0] nq [8:1];
   initial begin
     x = 8'b1011_0010; n = 8'b0110_1101; w = 40'hab12345678; i = 15; j = 3; s = -2; t = 7; hi = 32'hdeadbeef; m[1] = 8'h5a;

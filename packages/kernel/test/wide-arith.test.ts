@@ -147,10 +147,19 @@ describe('selects outside a vector in a function body', () => {
   check(
     'write nothing',
     `function [7:0] f; input [7:0] a; input [5:0] i;
-       begin f = a; f[31] = 1; f[i] = 1; f[9:6] = 4'h1; f[i +: 2] = 3; end endfunction`,
+       begin a[31] = 1; a[i] = 1; a[9:6] = 4'h1; a[i +: 2] = 3; f = a; end endfunction`,
     `$display("%h %h", f(8'h05, 6'd32), f(8'h05, 6'd7));`,
     ['45 c5'],
   );
+  // the same on the function's own name, where Icarus 12 aborts
+  // (of_RET_VEC4: a write partly outside the return value)
+  it('write nothing to the return value either', () => {
+    const src = `module tb; function [7:0] f; input [7:0] a; input [5:0] i;
+       begin f = a; f[31] = 1; f[i] = 1; f[9:6] = 4'h1; f[i +: 2] = 3; end endfunction
+      initial begin $display("%h %h", f(8'h05, 6'd32), f(8'h05, 6'd7)); $finish; end endmodule`;
+    expect(runOurs(src)).toEqual(['45 c5']);
+    expect(runOurs(src, true)).toEqual(['45 c5']);
+  });
   it('and read 0', () => {
     const src = `module tb; function [7:0] f; input [7:0] a; input [5:0] i; f = {a[i], a[9:6], a[i +: 2]}; endfunction
       initial begin $display("%b", f(8'hff, 6'd32)); $finish; end endmodule`;
