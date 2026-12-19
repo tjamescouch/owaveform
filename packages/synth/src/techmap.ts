@@ -9,7 +9,10 @@
 // primitives, must reproduce the original design's output bit-for-bit in
 // our kernel and in Icarus.
 //
-// Out of the v1 subset, loudly: memories (DP16KD mapping is stage 4.5),
+// Multiplies worth a hard block map to MULT18X18D (D20); small ones and
+// sparse constants stay shift-and-add.
+//
+// Out of the subset, loudly: memories (DP16KD mapping is stage 4.5),
 // division and modulo. A design using them raises SynthError.
 import { SynthError, type Cell, type Dff, type Netlist, type PortDecl } from './ir.js';
 
@@ -36,6 +39,28 @@ export interface MappedFf {
   arst?: { lsr: BitId; inv: boolean; value: 0 | 1 };
 }
 
+/** one 18x18 multiplier block, every register bypassed */
+export interface MappedMul {
+  /** 18 bits each, LSB first, already extended by the operand's own sign */
+  a: BitId[];
+  b: BitId[];
+  signedA: boolean;
+  signedB: boolean;
+  /** 36 product bits; two's complement when either input is signed */
+  p: BitId[];
+}
+
+/** input width of a MULT18X18D */
+const MUL_W = 18;
+/** partial-product bits below which LUTs are the better home for a product */
+const MUL_MIN_BITS = 64;
+
+export interface TechmapOptions {
+  /** map multiplies to MULT18X18D blocks (default true); false keeps every
+   * product in LUTs, for a part or a budget without blocks to spare */
+  dsp?: boolean;
+}
+
 export interface MappedNetlist {
   name: string;
   ports: PortDecl[];
@@ -43,6 +68,7 @@ export interface MappedNetlist {
   portBits: Map<string, BitId[]>;
   luts: Lut[];
   ffs: MappedFf[];
+  muls: MappedMul[];
   /** total bit ids allocated (ids 0 and 1 are constants) */
   nBits: number;
 }
@@ -54,12 +80,18 @@ class Mapper {
   nBits = 2;
   luts: Lut[] = [];
   ffs: MappedFf[] = [];
+  muls: MappedMul[] = [];
   /** structural CSE: one LUT per (init, inputs) */
   private cache = new Map<string, BitId>();
   private netBits = new Map<number, BitId[]>();
   private sigBits = new Map<string, BitId[]>();
 
-  constructor(private nl: Netlist) {}
+  private mulCache = new Map<string, BitId[]>();
+
+  constructor(
+    private nl: Netlist,
+    private opts: TechmapOptions = {},
+  ) {}
 
   fresh(): BitId {
     return this.nBits++;
@@ -200,8 +232,78 @@ class Mapper {
     return bits;
   }
 
-  /** a * b mod 2^W, operands already at width W: shift-and-add array */
+  /** a * b mod 2^W, operands already at width W */
   mulVec(a: BitId[], b: BitId[]): BitId[] {
+    const x = this.trim(a);
+    const y = this.trim(b);
+    if (this.opts.dsp !== false && this.mulBits(x.bits, y.bits) >= MUL_MIN_BITS)
+      return this.mulBlocks(x, y, a.length);
+    return this.mulLuts(a, b);
+  }
+
+  /** The narrowest vector that extends back to `v`. A vector at the full
+   * context width reads as unsigned, which is right mod 2^W either way. */
+  private trim(v: BitId[]): { bits: BitId[]; signed: boolean } {
+    const top = v[v.length - 1];
+    let n = v.length;
+    if (top === ZERO) {
+      while (n > 1 && v[n - 1] === ZERO) n--;
+      return { bits: v.slice(0, n), signed: false };
+    }
+    while (n > 1 && v[n - 2] === top) n--;
+    return { bits: v.slice(0, n), signed: n < v.length };
+  }
+
+  /** partial-product bits a shift-and-add array would need */
+  private mulBits(a: BitId[], b: BitId[]): number {
+    const rows = (v: BitId[]): number =>
+      v.every((x) => x === ZERO || x === ONE) ? v.filter((x) => x === ONE).length : v.length;
+    return Math.min(rows(a) * b.length, rows(b) * a.length);
+  }
+
+  /** Split each operand into 18-bit limbs: the lower ones unsigned, the top
+   * one carrying the operand's sign. One block per limb pair that reaches
+   * below 2^W, and the shifted partial products summed in LUTs. */
+  private mulBlocks(
+    x: { bits: BitId[]; signed: boolean },
+    y: { bits: BitId[]; signed: boolean },
+    W: number,
+  ): BitId[] {
+    const limbs = (v: { bits: BitId[]; signed: boolean }) => {
+      const out: { bits: BitId[]; signed: boolean; at: number }[] = [];
+      for (let at = 0; at < v.bits.length; at += MUL_W) {
+        const signed = v.signed && at + MUL_W >= v.bits.length;
+        out.push({ bits: this.extend(v.bits.slice(at, at + MUL_W), MUL_W, signed), signed, at });
+      }
+      return out;
+    };
+    let acc: BitId[] = Array(W).fill(ZERO);
+    for (const l of limbs(x))
+      for (const r of limbs(y)) {
+        const at = l.at + r.at;
+        if (at >= W) continue;
+        const p = this.extend(this.mulBlock(l, r), W - at, l.signed || r.signed);
+        acc = this.addVec(acc, Array<BitId>(at).fill(ZERO).concat(p), ZERO).sum;
+      }
+    return acc;
+  }
+
+  private mulBlock(
+    l: { bits: BitId[]; signed: boolean },
+    r: { bits: BitId[]; signed: boolean },
+  ): BitId[] {
+    const key = [l.signed, r.signed, ...l.bits, ...r.bits].join(',');
+    let p = this.mulCache.get(key);
+    if (!p) {
+      p = Array.from({ length: 2 * MUL_W }, () => this.fresh());
+      this.muls.push({ a: l.bits, b: r.bits, signedA: l.signed, signedB: r.signed, p });
+      this.mulCache.set(key, p);
+    }
+    return p;
+  }
+
+  /** shift-and-add array */
+  private mulLuts(a: BitId[], b: BitId[]): BitId[] {
     const W = a.length;
     let acc: BitId[] = Array(W).fill(ZERO);
     for (let i = 0; i < W; i++) {
@@ -331,6 +433,7 @@ class Mapper {
       portBits,
       luts: this.luts,
       ffs: this.ffs,
+      muls: this.muls,
       nBits: this.nBits,
     };
   }
@@ -583,6 +686,6 @@ class Mapper {
   }
 }
 
-export function techmap(nl: Netlist): MappedNetlist {
-  return new Mapper(nl).map();
+export function techmap(nl: Netlist, opts: TechmapOptions = {}): MappedNetlist {
+  return new Mapper(nl, opts).map();
 }

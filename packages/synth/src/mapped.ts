@@ -1,13 +1,14 @@
 // Backends for the mapped (stage-4) netlist. One MappedNetlist, two
 // spellings:
 //
-//   emitMappedVerilog -- structural Verilog over the OWF_LUT4 / OWF_FF
-//   simulation primitives below, with the module's original word-level
+//   emitMappedVerilog -- structural Verilog over the OWF_LUT4 / OWF_FF /
+//   OWF_MULT18 simulation primitives below, with the module's original word-level
 //   ports, so the original testbench drives the mapped network unchanged
 //   in our kernel and in Icarus. This is the stage-4 differential check.
 //
 //   emitMappedJson -- the same network as Yosys-format JSON over the
-//   ECP5 primitives nextpnr-ecp5 places (LUT4, TRELLIS_FF). The two
+//   ECP5 primitives nextpnr-ecp5 places (LUT4, TRELLIS_FF,
+//   MULT18X18D). The two
 //   backends are generated from one data structure, so what simulates is
 //   what gets placed; the primitive names and parameter spellings differ
 //   because the simulators and nextpnr each have their own (D18).
@@ -42,6 +43,23 @@ module OWF_FF (input CLK, input LSR, input DI, output reg Q);
     if (sr) Q <= (SET != 0);
     else Q <= DI;
 endmodule
+
+// MULT18X18D with every register bypassed. The product is split into
+// halves because the kernel evaluates arithmetic at 32 bits: a 19-bit
+// operand times 9 bits fits, a 36-bit product does not.
+module OWF_MULT18 (input [17:0] A, input [17:0] B, output [17:0] PL, output [17:0] PH);
+  parameter SIGNEDA = 0;
+  parameter SIGNEDB = 0;
+  wire signed [18:0] sa = {SIGNEDA ? A[17] : 1'b0, A};
+  wire signed [9:0] blo = {1'b0, B[8:0]};
+  wire signed [9:0] bhi = {SIGNEDB ? B[17] : 1'b0, B[17:9]};
+  wire signed [28:0] lo = sa * blo;
+  wire signed [28:0] hi = sa * bhi;
+  wire signed [19:0] carry = lo >>> 9;
+  wire signed [29:0] up = hi + carry;
+  assign PL = {up[8:0], lo[8:0]};
+  assign PH = up[26:9];
+endmodule
 `;
 
 function freePrefix(base: string, names: Set<string>): string {
@@ -61,6 +79,9 @@ export function emitMappedVerilog(m: MappedNetlist): string {
   const bp = freePrefix('b', portNames);
   const lutp = freePrefix('lut', portNames);
   const ffp = freePrefix('ff', portNames);
+  const mulp = freePrefix('mul', portNames);
+  const lowp = freePrefix('mlo', portNames);
+  const highp = freePrefix('mhi', portNames);
   const bitName = (id: number): string => {
     if (id === 0) return "1'b0";
     if (id === 1) return "1'b1";
@@ -87,6 +108,7 @@ export function emitMappedVerilog(m: MappedNetlist): string {
     mark(f.clk);
     if (f.arst) mark(f.arst.lsr);
   }
+  for (const u of m.muls) [...u.a, ...u.b, ...u.p].forEach(mark);
   for (const bits of m.portBits.values()) bits.forEach(mark);
   for (const id of [...used].sort((x, y) => x - y)) lines.push(`  wire ${bp}${id};`);
 
@@ -128,6 +150,20 @@ export function emitMappedVerilog(m: MappedNetlist): string {
     lines.push(
       `  OWF_FF${params} ${ffp}${k} (.CLK(${bitName(f.clk)}), .LSR(${lsr}), ` +
         `.DI(${bitName(f.d)}), .Q(${bitName(f.q)}));`,
+    );
+  });
+
+  m.muls.forEach((_, k) => lines.push(`  wire [17:0] ${lowp}${k}, ${highp}${k};`));
+  const vec = (bits: number[]): string => `{${[...bits].reverse().map(bitName).join(', ')}}`;
+  m.muls.forEach((u, k) => {
+    const ps = `.SIGNEDA(${u.signedA ? 1 : 0}), .SIGNEDB(${u.signedB ? 1 : 0})`;
+    lines.push(
+      `  OWF_MULT18 #(${ps}) ${mulp}${k} (.A(${vec(u.a)}), .B(${vec(u.b)}), ` +
+        `.PL(${lowp}${k}), .PH(${highp}${k}));`,
+    );
+    // an output port connects to one signal, so the bits fan out here
+    u.p.forEach((id, i) =>
+      lines.push(`  assign ${bitName(id)} = ${i < 18 ? lowp : highp}${k}[${i % 18}];`),
     );
   });
 
@@ -189,6 +225,39 @@ export function emitMappedJson(m: MappedNetlist): string {
         DI: [jb(f.d)],
         Q: [jb(f.q)],
       },
+    };
+  });
+
+  m.muls.forEach((u, k) => {
+    // SOURCEA/B = 0 takes the parallel inputs rather than the shift chain
+    const conn: Record<string, JsonBit[]> = {
+      SIGNEDA: [u.signedA ? '1' : '0'],
+      SIGNEDB: [u.signedB ? '1' : '0'],
+      SOURCEA: ['0'],
+      SOURCEB: ['0'],
+    };
+    u.a.forEach((id, i) => (conn[`A${i}`] = [jb(id)]));
+    u.b.forEach((id, i) => (conn[`B${i}`] = [jb(id)]));
+    for (let i = 0; i < 18; i++) conn[`C${i}`] = ['0'];
+    const dirs: Record<string, string> = {};
+    for (const n of Object.keys(conn)) dirs[n] = 'input';
+    u.p.forEach((id, i) => {
+      conn[`P${i}`] = [jb(id)];
+      dirs[`P${i}`] = 'output';
+    });
+    cells[`mul${k}`] = {
+      hide_name: 1,
+      type: 'MULT18X18D',
+      // the defaults, spelled out: no input, pipeline or output register
+      parameters: {
+        REG_INPUTA_CLK: 'NONE',
+        REG_INPUTB_CLK: 'NONE',
+        REG_INPUTC_CLK: 'NONE',
+        REG_PIPELINE_CLK: 'NONE',
+        REG_OUTPUT_CLK: 'NONE',
+      },
+      port_directions: dirs,
+      connections: conn,
     };
   });
 

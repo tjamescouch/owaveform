@@ -202,6 +202,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { generate } from '../../../tools/diffuzz/src/gen.js';
+import { runCase } from '../../../tools/diffuzz/src/run.js';
 import { optimize as optimizePass, synthesize as synthFn } from '../src/index.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -227,13 +228,15 @@ function dutAndTb(source: string): [string, string] {
 
 describe('techmap refines diffuzz designs (defined bits identical)', () => {
   const cases = [
-    ...corpus.seeds.slice(0, 40).map((s) => ({ seed: s, signed: false })),
-    ...corpus.sseeds.slice(0, 40).map((s) => ({ seed: s, signed: true })),
+    ...corpus.seeds.map((s) => ({ seed: s, signed: false })),
+    ...corpus.sseeds.map((s) => ({ seed: s, signed: true })),
   ];
-  it('plain and signed corpus prefixes', () => {
+  it('plain and signed corpora', () => {
     let mapped = 0;
     let skipped = 0;
     let comparedBits = 0;
+    let blocks = 0;
+    const withIcarus = hasIcarus();
     for (const { seed, signed } of cases) {
       const g = generate(seed, { signed });
       const [dut, tb] = dutAndTb(g.source);
@@ -251,6 +254,13 @@ describe('techmap refines diffuzz designs (defined bits identical)', () => {
         throw e;
       }
       mapped++;
+      blocks += m.muls.length;
+      // the kernel's run of the mapped network, refereed by Icarus
+      if (withIcarus) {
+        const source = emitMappedVerilog(m) + '\n' + MAPPED_PRIMITIVES + tb;
+        const signals = g.signals.filter((n) => ports.includes(n.split('.').pop() ?? n));
+        expect(runCase({ ...g, source, signals }), `seed ${seed} in Icarus`).toEqual([]);
+      }
       const o = { maxTime: g.endTime + 4 };
       const orig = simulate(elaborate(parse(g.source)), o);
       const sim = simulate(
@@ -282,5 +292,6 @@ describe('techmap refines diffuzz designs (defined bits identical)', () => {
     }
     expect(mapped).toBeGreaterThan(cases.length / 2);
     expect(comparedBits).toBeGreaterThan(500);
+    expect(blocks).toBeGreaterThan(10); // the corpus exercises MULT18X18D too
   });
 });
