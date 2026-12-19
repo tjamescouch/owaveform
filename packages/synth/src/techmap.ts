@@ -111,6 +111,12 @@ export interface MappedNetlist {
 const ZERO: BitId = 0;
 const ONE: BitId = 1;
 
+/** a multiplicand trimmed to the bits that carry information */
+interface Operand {
+  bits: BitId[];
+  signed: boolean;
+}
+
 class Mapper {
   nBits = 2;
   luts: Lut[] = [];
@@ -279,12 +285,12 @@ class Mapper {
     const y = this.trim(b);
     if (this.opts.dsp !== false && this.mulBits(x.bits, y.bits) >= MUL_MIN_BITS)
       return this.mulBlocks(x, y, a.length);
-    return this.mulLuts(a, b);
+    return this.mulLuts(x, y, a.length);
   }
 
   /** The narrowest vector that extends back to `v`. A vector at the full
    * context width reads as unsigned, which is right mod 2^W either way. */
-  private trim(v: BitId[]): { bits: BitId[]; signed: boolean } {
+  private trim(v: BitId[]): Operand {
     const top = v[v.length - 1];
     let n = v.length;
     if (top === ZERO) {
@@ -297,9 +303,12 @@ class Mapper {
 
   /** partial-product bits a shift-and-add array would need */
   private mulBits(a: BitId[], b: BitId[]): number {
-    const rows = (v: BitId[]): number =>
-      v.every((x) => x === ZERO || x === ONE) ? v.filter((x) => x === ONE).length : v.length;
-    return Math.min(rows(a) * b.length, rows(b) * a.length);
+    return Math.min(this.rows(a) * b.length, this.rows(b) * a.length);
+  }
+
+  private rows(v: BitId[]): number {
+    const constant = v.every((x) => x === ZERO || x === ONE);
+    return constant ? v.filter((x) => x === ONE).length : v.length;
   }
 
   /** Split each operand into 18-bit limbs: the lower ones unsigned, the top
@@ -343,17 +352,31 @@ class Mapper {
     return p;
   }
 
-  /** shift-and-add array */
-  private mulLuts(a: BitId[], b: BitId[]): BitId[] {
-    const W = a.length;
-    let acc: BitId[] = Array(W).fill(ZERO);
-    for (let i = 0; i < W; i++) {
-      if (b[i] === ZERO) continue;
-      const row: BitId[] = Array(W).fill(ZERO);
-      for (let j = 0; i + j < W; j++) row[i + j] = b[i] === ONE ? a[j] : this.and2(a[j], b[i]);
-      acc = this.addVec(acc, row, ZERO).sum;
-    }
-    return acc;
+  /**
+   * Shift-and-add over the trimmed operands, the rows mulBits counts: one
+   * per bit of the operand that gives fewer partial-product bits, the zero
+   * bits of a constant left out. The top bit of a signed operand weighs
+   * -2^i, so its row is subtracted. After row i the sum needs one bit more
+   * than that row, which keeps the adders short and the carries with them.
+   */
+  private mulLuts(x: Operand, y: Operand, W: number): BitId[] {
+    const [rx, ry] = [this.rows(x.bits), this.rows(y.bits)];
+    // on a tie, the fewer rows: fewer adders
+    const less = rx * y.bits.length - ry * x.bits.length || rx - ry;
+    const [m, by] = less < 0 ? [y, x] : [x, y];
+    let acc: BitId[] = [ZERO];
+    let signed = m.signed;
+    by.bits.forEach((bit, i) => {
+      if (bit === ZERO) return;
+      const n = Math.min(W, m.bits.length + i + 1);
+      const part = m.bits.slice(0, W - i).map((b) => (bit === ONE ? b : this.and2(b, bit)));
+      const row = this.extend(Array<BitId>(i).fill(ZERO).concat(part), n, m.signed);
+      const sum = this.extend(acc, n, signed);
+      const minus = by.signed && i === by.bits.length - 1;
+      acc = minus ? this.addVec(sum, this.notVec(row), ONE).sum : this.addVec(sum, row, ZERO).sum;
+      signed ||= minus;
+    });
+    return this.extend(acc, W, signed);
   }
 
   /** unsigned a < b on equal widths: borrow out of a - b */

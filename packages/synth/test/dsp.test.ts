@@ -161,6 +161,64 @@ module tb;
     expect(simulate(elaborate(parse(mappedSrc(m) + tbOf(c))), {}).output).toEqual(ref);
   });
 
+  // D20's threshold counts the rows of the trimmed operands, so the array in
+  // LUTs has to be built from those rows and not from 32 sign copies (F147)
+  it('a signed product in LUTs costs the partial products it was counted at', () => {
+    const luts = (dut: string): number => {
+      const m = map(dut);
+      expect(m.muls.length).toBe(0);
+      return m.luts.length;
+    };
+    const times = (w: number, expr: string): string =>
+      `module m(input signed [${w - 1}:0] a, output signed [31:0] p); assign p = ${expr}; endmodule`;
+    expect(luts(times(16, 'a * (-3)'))).toBeLessThan(64);
+    expect(luts(times(22, 'a * (-3)'))).toBeLessThan(80);
+    const c = { wa: 16, sa: true, wb: 3, sb: true, wp: 32, blocks: 0 };
+    expect(luts(dutOf(c))).toBeLessThan(150);
+    expect(luts(dutOf({ ...c, wa: 3, wb: 16 }))).toBeLessThan(150);
+  });
+
+  for (const [wa, wb, wp] of [
+    [16, 3, 32],
+    [3, 16, 32],
+    [1, 12, 20],
+    [7, 8, 32],
+    [7, 8, 9],
+    [5, 5, 10],
+  ])
+    for (const both of [true, false]) {
+      const c: Case = { wa, sa: both, wb, sb: both, wp, blocks: 0 };
+      it(`${s(both)}${wa} x ${wb} -> ${wp} in LUTs: every product right`, () => {
+        const m = map(dutOf(c));
+        expect(m.muls.length).toBe(0);
+        const ref = simulate(elaborate(parse(dutOf(c) + tbOf(c))), {}).output;
+        expect(simulate(elaborate(parse(mappedSrc(m) + tbOf(c))), {}).output).toEqual(ref);
+        if (hasIcarus()) {
+          expect(runIcarus(dutOf(c) + tbOf(c))).toEqual(ref);
+          expect(runIcarus(mappedSrc(m) + tbOf(c))).toEqual(ref);
+        }
+      });
+    }
+
+  it('products by negative and sparse constants agree', () => {
+    const ks = [-1, -2, -3, -7, -128, 5, 6, 0];
+    const each = ks.map(
+      (k) =>
+        `module m(input signed [21:0] a, output signed [31:0] p); assign p = a * (${k}); endmodule`,
+    );
+    for (const d of each) {
+      const tb = tbOf({ wa: 22, sa: true, wb: 1, sb: false, wp: 32, blocks: 0 }).replace(
+        '.b(b), ',
+        '',
+      );
+      const ref = simulate(elaborate(parse(d + tb)), {}).output;
+      const m = map(d);
+      expect(m.muls.length).toBe(0);
+      expect(simulate(elaborate(parse(mappedSrc(m) + tb)), {}).output).toEqual(ref);
+      if (hasIcarus()) expect(runIcarus(d + tb)).toEqual(ref);
+    }
+  });
+
   it('the JSON backend carries the same blocks pin for pin', () => {
     const m = map(dutOf({ wa: 24, sa: true, wb: 12, sb: true, wp: 32, blocks: 2 }));
     expect(m.muls.length).toBe(2);
