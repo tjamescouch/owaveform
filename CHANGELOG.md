@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- **Arithmetic past 32 bits** (D22). Signals, memory words, function
+  arguments and every operator work at any width, with x-propagation, checked
+  bit for bit against Icarus by a new fuzzer mode. Wide signals are now
+  4-state like the others, so one that was never written reads x, not 0.
+
+- **Initializers**: `integer i = 0;` and `output reg q = 0` parse, and
+  `reg x = y;` runs once instead of following `y`. `` `timescale `` no longer
+  needs the preprocessor, and binary `~^` parses.
+
+- **Selects outside a vector** read x and write nothing instead of wrapping
+  modulo 32; a signed index keeps its sign; a write through an unknown index
+  does nothing.
+
+- **Synthesis**: `optimize()` no longer folds constants on nets wider than
+  32 bits, where it dropped carries.
+
 - **Working from a checkout**: Node 18 is supported and tested; a test run
   without Icarus Verilog ends by saying what it left out, and in CI it
   fails; `node --conditions=owaveform-dist` runs the built JavaScript;

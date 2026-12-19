@@ -34,12 +34,14 @@ export interface Signal {
   value: number;
   /** bits currently at high-impedance (tristate nets only; value bits are 0 there) */
   zmask: number;
-  /** bits currently unknown (value bits are 0 there); all non-wide signals x-init */
+  /** bits currently unknown (value bits are 0 there); every 4-state signal x-inits */
   xmask: number;
   /** SystemVerilog 2-state type (bit, int): writes fold x and z to 0 (F118) */
   twoState: boolean;
-  /** word storage for widths > 32 (select-only access, see SEMANTICS.md) */
+  /** value and unknown planes for widths > 32, low word first; value and
+   * xmask mirror word 0 */
   wide: Uint32Array | null;
+  wideX: Uint32Array | null;
   /** wakeups registered by processes and continuous assigns */
   listeners: Listener[];
 }
@@ -52,6 +54,8 @@ export interface Memory {
   base: number;
   /** declared signed: element reads are signed operands (LRM) */
   signed: boolean;
+  /** 32-bit words per element (1 up to 32 bits); element i is data[i * stride ...] */
+  stride: number;
   data: Uint32Array;
   listeners: Listener[];
 }
@@ -98,6 +102,8 @@ export interface Design {
   memories: Map<string, Memory>;
   order: string[];
   assigns: ContAssign[];
+  /** variable declaration initializers (reg x = 0;), run once before t=0 */
+  inits: ContAssign[];
   processes: ProcDef[];
   functions: Map<string, RtFunction>;
 }
@@ -106,6 +112,8 @@ export interface Design {
 export interface KernelApi {
   time: number;
   fn: Record<string, (...args: number[]) => number>;
+  /** functions with an argument or result wider than 32 bits */
+  fnBig?: Record<string, (...args: bigint[]) => bigint>;
 }
 
 export interface SimOptions {
@@ -145,6 +153,8 @@ export interface DisplayArg {
   s?: boolean;
   /** full value when the self-determined width exceeds 32 bits (F113) */
   big?: bigint;
+  /** unknown bits of `big` */
+  bigX?: bigint;
 }
 
 /**
@@ -171,11 +181,14 @@ export function formatDisplay(fmt: string, args: (DisplayArg | number)[]): strin
       // h/b/o print by bit-group; the group digit is x/X when unknown
       const grouped = (bits: number): string => {
         if (a.big != null) {
-          // the wide path never carries x (F113)
           const digits = Math.ceil(a.w / bits);
           let s = '';
-          for (let g = digits - 1; g >= 0; g--)
-            s += Number((a.big >> BigInt(g * bits)) & BigInt((1 << bits) - 1)).toString(1 << bits);
+          for (let g = digits - 1; g >= 0; g--) {
+            const mask = (1 << Math.min(bits, a.w - g * bits)) - 1;
+            const at = (p: bigint): number => Number((p >> BigInt(g * bits)) & BigInt(mask));
+            const xm = at(a.bigX ?? 0n);
+            s += !xm ? at(a.big).toString(1 << bits) : xm === mask ? 'x' : 'X';
+          }
           return minimal ? s.replace(/^0+(?=.)/, '') : s;
         }
         const digits = Math.ceil(a.w / bits);
@@ -206,17 +219,13 @@ export function formatDisplay(fmt: string, args: (DisplayArg | number)[]): strin
           s = String.fromCharCode(a.v & 0xff);
           break;
         case 's': {
-          // one character per byte, high to low; leading NUL bytes print
-          // as spaces (Icarus-matched)
+          // one character per byte, high to low; a zero byte prints as a
+          // space, and %0s drops the leading ones (Icarus-matched)
           s = '';
-          let leading = true;
           for (let b = Math.ceil(a.w / 8) - 1; b >= 0; b--) {
-            const byte = (a.v >>> (b * 8)) & 0xff;
-            if (byte === 0 && leading && b > 0) s += ' ';
-            else {
-              leading = false;
-              s += String.fromCharCode(byte);
-            }
+            const byte = Number(((a.big ?? BigInt(a.v)) >> BigInt(b * 8)) & 0xffn);
+            if (byte) s += String.fromCharCode(byte);
+            else if (s || !minimal) s += ' ';
           }
           break;
         }
@@ -224,9 +233,10 @@ export function formatDisplay(fmt: string, args: (DisplayArg | number)[]): strin
         case 'd':
         default: {
           if (a.big != null) {
-            // full-width value past 32 bits (F113); never x
+            // full-width value past 32 bits
             const neg = a.s && c === 'd' && (a.big >> BigInt(a.w - 1)) & 1n;
-            s = String(neg ? a.big - (1n << BigInt(a.w)) : a.big);
+            if (a.bigX) s = a.bigX === (1n << BigInt(a.w)) - 1n ? 'x' : 'X';
+            else s = String(neg ? a.big - (1n << BigInt(a.w)) : a.big);
             if (c === 'd' && !minimal && !width) {
               const max = a.s ? -(1n << BigInt(a.w - 1)) : (1n << BigInt(a.w)) - 1n;
               const padTo = String(max).length;
@@ -249,7 +259,8 @@ export function formatDisplay(fmt: string, args: (DisplayArg | number)[]): strin
           // (Icarus-matched); %t stays minimal
           if (c === 'd' && !minimal && !width) {
             const max = a.s ? -(2 ** (Math.min(a.w, 32) - 1)) : 2 ** a.w - 1;
-            const padTo = String(max).length;
+            // one bit is one column, signed or not, though -1 needs two
+            const padTo = a.w === 1 ? 1 : String(max).length;
             if (s.length < padTo) s = ' '.repeat(padTo - s.length) + s;
           }
         }

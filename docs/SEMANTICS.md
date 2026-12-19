@@ -9,8 +9,8 @@ documented here. The seed differential corpus lives in
 ## Value system
 
 - **4-state simulation (D13, 2026-07-09).** Signals carry an x plane (`xmask`,
-  value bits are 0 there) beside the value plane; all non-wide signals initialize
-  to x and become definite on their first driven write. Operator rules follow
+  value bits are 0 there) beside the value plane, at any width; all signals
+  except SystemVerilog's 2-state types initialize to x and become definite on their first driven write. Operator rules follow
   IEEE 1364: bitwise dominance (`0&x=0`, `1|x=1`), x-poisoned
   arithmetic/relational equality, definite case equality (`===`), unknown
   `if`/`case`/loop conditions are not true (else/default runs), ternary under an
@@ -23,9 +23,7 @@ documented here. The seed differential corpus lives in
   `x` bits.
 - **Deliberate 2-state islands**, each folding x pessimistically (D13 stage C
   shrinks this list): function bodies (an x argument returns all-x without
-  executing the body), memories (uninitialized words read 0; an x-valued write
-  stores the value plane), wide (>32-bit) signals (initialize to 0, reads are
-  definite), write-side select indices (evaluated on the value plane).
+  executing the body), memories (uninitialized words read 0; an x-valued write stores the value plane).
 - **`$display`/`$monitor` are x-aware** (Icarus-matched): fully-unknown decimal
   prints `x`, partially-unknown `X`; hex digits are `x`/`X` per nibble; binary
   is per-bit. `$monitor` retriggers on x-plane changes (x→0 prints even though
@@ -39,8 +37,8 @@ documented here. The seed differential corpus lives in
 - **Comb loops that stabilize at x settle silently** (`a = ~b; b = a` stays x
   forever), matching 4-state simulators; the loop guard still catches
   definite-valued oscillation.
-- **Context-determined widths, capped at 32 bits** (repaired 2026-12-16,
-  ROADMAP stage 2; the deviation was found while building `packages/synth`
+- **Context-determined widths** (repaired 2026-12-16, ROADMAP stage 2; past 32
+  bits since D22; the deviation was found while building `packages/synth`
   stage 1). Expressions follow IEEE 1364-2005 §5.4/5.5: each operand group —
   an assignment RHS with its LHS width, both sides of a comparison, a case
   subject with its items — evaluates at the group's width (the max of the
@@ -51,15 +49,22 @@ documented here. The seed differential corpus lives in
   Division and modulus are signed in signed contexts (truncating, remainder
   keeps the dividend's sign). Directed differential tests live in
   `kernel/test/signed-width.test.ts`; the diffuzz signed-mode corpus
-  (s-seeds 2001–2100) fuzzes the calculus against Icarus. Remaining cap:
-  context widths above 32 bits evaluate at 32 (wider signals are select-only,
-  see CPU-milestone additions). `===`/`!==` evaluate both sides in the
+  (s-seeds 2001–2100) fuzzes the calculus against Icarus, and the wide corpus (w-seeds) does
+  so at widths up to 130 bits, comparing every bit. An operand group wider
+  than 32 bits evaluates with BigInt planes (`kernel/src/wide.ts`); narrow
+  subtrees stay on the 32-bit path. `===`/`!==` evaluate both sides in the
   comparison context, like `==` — the larger of the two self-widths — so a
   fill literal replicates to the other operand's width (F119).
-- **Division/modulo by zero** yield `0` instead of X. **Shifts ≥ 32** yield `0`.
-- **Out-of-range bit selects** use JavaScript shift semantics (count mod 32) instead
-  of returning X. Out-of-range _memory_ reads return 0; out-of-range memory writes
-  are ignored.
+- **Division/modulo by zero** yield `0` instead of x, at every width.
+- **Selects outside the vector** read x and write nothing, as the LRM and
+  Icarus have it; a signed index keeps its sign (`a[i]` with `i = -1` is
+  outside), and a write through an unknown index does nothing. Inside function
+  bodies, which are 2-state, a narrow out-of-range bit select still uses
+  JavaScript shift semantics (count mod 32). Out-of-range _memory_ reads return
+  0; out-of-range memory writes are ignored.
+- **Unsized decimals in a sum or product**: Icarus evaluates `a - 1278332734` one
+  bit (a product: more) wider than the LRM's context, so a `%`, `/` or `>>` of it
+  can differ. owaveform follows the LRM. Sized literals agree.
 
 ## Scheduling (event-driven kernel, D2)
 
@@ -205,8 +210,7 @@ part-selects and 2-D arrays, once listed here, are supported now.
 - `$signed`/`$unsigned`, the power operator `**`, `<<<` as an operator,
   concatenation on the left-hand side, string literals as expression
   arguments.
-- Arithmetic is 32-bit: wider operands simulate but wide arithmetic
-  results are not LRM-complete (no 64-bit counters).
+
 - Rejections surface as raw parser errors today; friendlier
   "`task` is not supported yet" messages are on the roadmap.
 - `inout` ports parse but are rejected at elaboration.
@@ -275,21 +279,24 @@ part-selects and 2-D arrays, once listed here, are supported now.
 - **Preprocessor**: object-like `` `define `` only (no function-like macros);
   `` `include `` resolves via callback (the app skips it with a warning — paste all
   files into one buffer, defines apply globally); `` `ifdef/ifndef/else/endif ``;
-  `` `timescale `` stripped (time stays raw units).
+  `` `timescale `` stripped (time stays raw units). `parse()` itself also skips
+  `` `timescale ``, `` `default_nettype ``, `` `celldefine `` and `` `resetall `` lines, so a
+  source that bypasses the preprocessor still parses.
+- **Initializers**: `reg x = 0;`, `integer i = 0;` and `output reg q = 0` run once,
+  in order, before any process exists, so they are not edges. On a net
+  (`wire w = a;`) the same syntax is a continuous assign.
 - **Signedness**: `signed` declarations and `integer` (32-bit signed reg).
   Comparisons are signed only when _both_ operands are signed (LRM); plain decimal
   literals are signed, based literals unsigned. `>>>` is arithmetic when its left
   operand is signed and the context is signed. A `signed` memory's element reads
   are signed operands that extend by their context, like every other signed leaf
   (see the context-determined width entry above, updated 2026-12-16).
-- **Wide memories**: a memory's WORDS are at most 32 bits; declaring wider
-  words is an elaboration error (found 2026-12-17 by the sequential
-  transformer engine's 48-bit schedule ROM: words silently kept their low
-  32 bits while Icarus kept all 48 -- the differential gate caught it, and
-  refusal replaced the lie; split wide words across parallel memories).
-- **Wide signals (>32 bits, up to 1024)**: word-array storage, bit/part/indexed
-  selects and whole-signal constant assigns only — using a wide signal as a plain
-  operand is an elaboration/runtime error. A whole-signal constant assign
+- **Wide memories**: words may be any width up to the signal limit (refused
+  until D22).
+- **Wide signals (>32 bits)** are ordinary operands in every construct (D22):
+  arithmetic, conditions, cases, selects, ports, memories, function arguments
+  and results. Multiple or tristate drivers on one are refused. Constants follow
+  the same rules; a whole-signal constant assign
   evaluates at the LARGER of the target's width and the expression's own
   width, then cuts to the target, fixed-width as Icarus does (F47, F49,
   F52): every intermediate is cut to that context width (a carry does
@@ -309,14 +316,11 @@ part-selects and 2-D arrays, once listed here, are supported now.
   `-5 % 3000000000` is `-5` (F66, F75). Any RUN-TIME expression holding
   such a literal also takes the wide path (F113): the 33-bit literal
   widens the whole expression, as Icarus does, so `3000000000 > 5` is
-  true, `3000000000 / 2` is 1500000000 and `s < 3000000000` holds for
-  any signed 32-bit `s` — a 32-bit ASSIGNMENT still truncates the final
+  true, `3000000000 / 2` is 1500000000 and `s < 3000000000` holds for any signed 32-bit `s` — a 32-bit ASSIGNMENT still truncates the final
   value, like Icarus. A $display argument is self-determined and prints
   the full magnitude (`3000000000 * 5` prints 15000000000), and an
   unsized parameter keeps its value's own width and sign (`localparam
-P = 3000000000 + 5` is the positive 3000000005). When a signal in
-  such an expression carries x or z the wide path declines and the
-  32-bit evaluation stands. Covers sized and wide unsized literals,
+P = 3000000000 + 5` is the positive 3000000005). Covers sized and wide unsized literals,
   `~`, unary `-`, `+ - * / % & | ^ ^~`, comparisons, constant shifts,
   `?:`, nested concatenation and replication, and ranged parameters
   wider than 32 bits. Known deviation: a constant multiply whose

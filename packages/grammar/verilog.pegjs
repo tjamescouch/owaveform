@@ -37,26 +37,35 @@
       }
     }
     const node = { type: "num", width, value };
-    if (width > 32 && radix !== 10) {
-      // keep the full constant for targets wider than 32 bits (F47);
-      // value above stays the truncated low word for the 32-bit paths
-      let big = 0n;
-      const bits = BigInt({ 2: 1, 8: 3, 16: 4 }[radix]);
-      for (const ch of clean) {
-        const isXZ = /[xXzZ?]/.test(ch);
-        big = (big << bits) | BigInt(isXZ ? 0 : parseInt(ch, radix));
+    if (width > 32) {
+      // keep the full constant: value and the masks above are its low word
+      const m = (1n << BigInt(width)) - 1n;
+      const words = (v) => {
+        const out = [];
+        for (let i = 0; i < Math.ceil(width / 32); i++)
+          out.push(Number((v >> BigInt(32 * i)) & 0xffffffffn));
+        return out;
+      };
+      if (radix === 10) {
+        node.wideWords = words(BigInt(clean.replace(/[xXzZ?]/g, "0")) & m);
+      } else {
+        const bits = BigInt({ 2: 1, 8: 3, 16: 4 }[radix]);
+        const full = (1n << bits) - 1n;
+        let big = 0n, bx = 0n, bz = 0n;
+        for (const ch of clean) {
+          const isX = /[xX]/.test(ch), isZ = /[zZ?]/.test(ch);
+          big = (big << bits) | BigInt(isX || isZ ? 0 : parseInt(ch, radix));
+          bx = (bx << bits) | (isX ? full : 0n);
+          bz = (bz << bits) | (isZ ? full : 0n);
+        }
+        // left-extension of a leading x/z digit, to the full width
+        const ext = m & ~((1n << (BigInt(clean.length) * bits)) - 1n);
+        if (/^[xX]/.test(clean)) bx |= ext;
+        if (/^[zZ?]/.test(clean)) bz |= ext;
+        node.wideWords = words(big & m);
+        if (bx & m) node.wideX = words(bx & m);
+        if (bz & m) node.wideZ = words(bz & m);
       }
-      big &= (1n << BigInt(width)) - 1n;
-      const words = [];
-      for (let i = 0; i < Math.ceil(width / 32); i++)
-        words.push(Number((big >> BigInt(32 * i)) & 0xffffffffn));
-      node.wideWords = words;
-    } else if (width > 32) {
-      const big = BigInt(clean.replace(/[xXzZ?]/g, "0")) & ((1n << BigInt(width)) - 1n);
-      const words = [];
-      for (let i = 0; i < Math.ceil(width / 32); i++)
-        words.push(Number((big >> BigInt(32 * i)) & 0xffffffffn));
-      node.wideWords = words;
     }
     if (signed) node.signed = true;
     if (xmask) node.xmask = xmask >>> 0;
@@ -99,8 +108,10 @@ PortList
   / "(" _ ")" { return []; }
 
 PortItem
-  = dir:Direction __ kind:PortNetKind? _ sgn:(SIGNED __)? range:Range? _ name:Ident
-    { return { type: "ansi", dir, kind: kind || null, signed: !!sgn, range, name }; }
+  = dir:Direction __ kind:PortNetKind? _ sgn:(SIGNED __)? range:Range? _ name:Ident init:(_ "=" _ Expr)?
+    { if (init && dir !== "output") error("only an output port can have an initial value");
+      return { type: "ansi", dir, kind: kind || null, signed: !!sgn, range, name,
+               ...(init ? { init: init[3] } : {}) }; }
   / name:Ident { return { type: "plain", name }; }
 
 // bit and logic are not reserved words, so a port may be NAMED bit or
@@ -153,22 +164,23 @@ ParamAssign
   = name:Ident _ "=" _ e:Expr { return { name, value: e }; }
 
 Decl
-  = dir:Direction __ kind:NetKind? _ sgn:(SIGNED __)? range:Range? _ names:IdentList _ ";"
-    { return { type: "decl", dir, kind: kind || null, signed: !!sgn, range, names }; }
+  = dir:Direction __ kind:NetKind? _ sgn:(SIGNED __)? range:Range? _ vars:VarInitList _ ";"
+    { if (dir !== "output" && vars.inits) error("only an output port can have an initial value");
+      return { type: "decl", dir, kind: kind || null, signed: !!sgn, range, ...vars }; }
   / kind:NetKind _ sgn:(SIGNED __)? range:Range? _ names:DeclAssignList _ ";"
     { return { type: "decl", dir: null, kind, signed: !!sgn, range,
                names: names.map(n => n.name), inits: names,
                dims: names.map(n => n.dim || null),
                mdims: names.map(n => n.dims || null) }; }
-  / INTEGER __ names:IdentList _ ";"
-    { return { type: "decl", dir: null, kind: "integer", signed: true, range: null, names }; }
-  / INT __ names:IdentList _ ";"
+  / INTEGER __ vars:VarInitList _ ";"
+    { return { type: "decl", dir: null, kind: "integer", signed: true, range: null, ...vars }; }
+  / INT __ vars:VarInitList _ ";"
     { // SystemVerilog int: 32-bit signed, 2-state (reads 0 before any write)
-      return { type: "decl", dir: null, kind: "int", signed: true, range: null, names }; }
-  / e:EnumType _ names:IdentList _ ";"
+      return { type: "decl", dir: null, kind: "int", signed: true, range: null, ...vars }; }
+  / e:EnumType _ vars:VarInitList _ ";"
     { // inline enum variable(s): the members are module constants, the
       // variable takes the enum's base type (int when unstated)
-      return { type: "decl", dir: null, kind: "enum", signed: false, range: null, names, enum: e }; }
+      return { type: "decl", dir: null, kind: "enum", signed: false, range: null, ...vars, enum: e }; }
 
 // ---- SystemVerilog types (stage 2): typedef, enum, user-typed decls ----
 // A typedef names a packed base type or an enum; enum members become
@@ -200,8 +212,16 @@ EnumMember
   = name:Ident v:(_ "=" _ Expr)? { return { name, value: v ? v[3] : null }; }
 
 TypedDecl
-  = tname:Ident __ names:IdentList _ ";"
-    { return { type: "typeddecl", tname, names }; }
+  = tname:Ident __ vars:VarInitList _ ";"
+    { return { type: "typeddecl", tname, ...vars }; }
+
+// names that may each carry an initial value; inits is present only if one does
+VarInitList
+  = head:VarInit tail:(_ "," _ VarInit)*
+    { const vs = [head, ...tail.map(t => t[3])];
+      const names = vs.map(v => v.name);
+      return vs.some(v => v.init) ? { names, inits: vs } : { names }; }
+VarInit = name:Ident init:(_ "=" _ Expr)? { return { name, init: init ? init[3] : null }; }
 
 IdentList = head:Ident tail:(_ "," _ Ident)* { return [head, ...tail.map(t => t[3])]; }
 
@@ -349,7 +369,7 @@ Ternary
 LogOr  = head:LogAnd tail:(_ "||" _ LogAnd)* { return binfold(head, tail); }
 LogAnd = head:BitOr  tail:(_ "&&" _ BitOr)*  { return binfold(head, tail); }
 BitOr  = head:BitXor tail:(_ $("|" !"|") _ BitXor)* { return binfold(head, tail); }
-BitXor = head:BitAnd tail:(_ $("^" "~"?) _ BitAnd)* { return binfold(head, tail); }
+BitXor = head:BitAnd tail:(_ $("^~" / "~^" / "^") _ BitAnd)* { return binfold(head, tail); }
 BitAnd = head:Equality tail:(_ $("&" !"&") _ Equality)* { return binfold(head, tail); }
 Equality = head:Relational tail:(_ $("===" / "!==" / "==" / "!=") _ Relational)* { return binfold(head, tail); }
 Relational = head:Shift tail:(_ $("<=" / ">=" / ("<" !"<") / (">" !">")) _ Shift)* { return binfold(head, tail); }
@@ -495,3 +515,11 @@ WS = [ \t\r\n]
 Comment
   = "//" [^\n]*
   / "/*" (!"*/" .)* "*/"
+  / Directive
+
+// directives that do not change what this simulator does: time stays in raw
+// units. preprocess() strips them too; taking them here means a source that
+// skips it still parses. The ones that DO change the source (`define,
+// `ifdef, `include) are left to fail, since skipping them would be wrong.
+Directive
+  = "`" ("timescale" / "default_nettype" / "celldefine" / "endcelldefine" / "resetall") !IdChar [^\n]*

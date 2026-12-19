@@ -47,16 +47,14 @@ function exprSrc(e: RtExpr, sc: CompileScope, W?: number, S?: boolean): string {
     W = widthOf(e, sc);
     S = signedOf(e, sc);
   }
+  // JS numbers carry 32 bits: anything wider runs interpreted (wide.ts)
+  if (W > 32 || widthOf(e, sc) > 32) throw new Error('not compilable: wider than 32 bits');
   const sx = S === true;
   const m = lit(maskOf(W));
   switch (e.type) {
     case 'num': {
       const f = (e as { fill?: string }).fill;
       if (f === 'x' || f === 'z') throw new Error('not compilable: x/z fill literal');
-      if (((e as { uwidth?: number }).uwidth ?? 0) > 32)
-        // an unsized decimal of 2^31+ widens its whole expression past 32
-        // bits (F113); the interpreter's wide path handles that
-        throw new Error('not compilable: unsized decimal of 2^31 or more');
       if (f) return lit(f === '1' ? maskOf(W) : 0);
       // literals extend statically
       let v = (e.value & maskOf(e.width)) >>> 0;
@@ -70,7 +68,6 @@ function exprSrc(e: RtExpr, sc: CompileScope, W?: number, S?: boolean): string {
       if (sc.locals && e.name in sc.locals)
         return `(${extSrc(`L[${JSON.stringify(e.name)}]`, sc.locals[e.name], W, sx)})`;
       const sig = sc.design.signals.get(e.name);
-      if (sig?.wide) throw new Error('not compilable: wide signal read');
       return `(${extSrc(`S[${JSON.stringify(e.name)}].value`, sig?.width ?? 32, W, sx)})`;
     }
     case 'sel': {
@@ -340,6 +337,8 @@ export function compileFunction(
   fn: RtFunction,
   design: Design,
 ): (S: unknown, M: unknown, K: unknown) => (...args: number[]) => number {
+  if (fn.width > 32 || fn.inputs.some((i) => i.width > 32))
+    throw new Error('not compilable: wider than 32 bits');
   const locals: Record<string, number> = Object.create(null);
   for (const inp of fn.inputs) locals[inp.name] = inp.width;
   locals[fn.name] = fn.width;

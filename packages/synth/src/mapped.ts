@@ -45,8 +45,8 @@ module OWF_FF (input CLK, input LSR, input DI, output reg Q);
 endmodule
 
 // MULT18X18D with every register bypassed. The product is split into
-// halves because the kernel evaluates arithmetic at 32 bits: a 19-bit
-// operand times 9 bits fits, a 36-bit product does not.
+// halves so the kernel stays on its fast 32-bit path: a 19-bit operand
+// times 9 bits fits, a 36-bit product would evaluate with BigInt.
 module OWF_MULT18 (input [17:0] A, input [17:0] B, output [17:0] PL, output [17:0] PH);
   parameter SIGNEDA = 0;
   parameter SIGNEDB = 0;

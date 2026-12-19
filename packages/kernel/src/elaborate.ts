@@ -20,7 +20,16 @@ import type {
   Str,
   TypeSpec,
 } from '@owaveform/grammar';
-import type { ContAssign, Design, ProcDef, RtExpr, RtFunction, RtLValue, RtStmt } from './types.js';
+import type {
+  ContAssign,
+  Design,
+  ProcDef,
+  RtExpr,
+  RtFunction,
+  RtLValue,
+  RtStmt,
+  Signal,
+} from './types.js';
 import {
   containsBigLit,
   evalBigLitWide,
@@ -67,6 +76,7 @@ const EMPTY_DESIGN: Design = {
   memories: new Map(),
   order: [],
   assigns: [],
+  inits: [],
   processes: [],
   functions: new Map(),
 };
@@ -79,6 +89,7 @@ function scrub<T extends object>(c: T): T {
   delete r._ss;
   delete r._cc;
   delete r._ac;
+  delete r._wd;
   return c;
 }
 
@@ -121,6 +132,7 @@ export function elaborate(ast: AstDesign, topName?: string): Design {
     memories: new Map(),
     order: [],
     assigns: [],
+    inits: [],
     processes: [],
     functions: new Map(),
   };
@@ -178,6 +190,19 @@ function rangeWidth(
   return w;
 }
 
+/** honest x-init (D13) at the signal's width; SystemVerilog's 2-state types
+ * (bit, int) start at 0 instead */
+function initPlanes(s: Signal): void {
+  const n = Math.ceil(s.width / 32);
+  s.wide = s.width > 32 ? new Uint32Array(n) : null;
+  s.wideX = null;
+  s.xmask = s.twoState ? 0 : maskOf(s.width);
+  if (s.wide) {
+    s.wideX = new Uint32Array(n).fill(s.xmask);
+    if (s.xmask && s.width % 32) s.wideX[n - 1] = maskOf(s.width % 32);
+  }
+}
+
 function declareSignal(
   out: Design,
   flat: string,
@@ -192,16 +217,18 @@ function declareSignal(
     if (dir) prev.dir = dir;
     if (kind) prev.kind = kind;
     if (signed) prev.signed = true;
-    if (twoState) prev.twoState = true;
+    if (twoState) {
+      prev.twoState = true;
+      initPlanes(prev);
+    }
     if (width > 1 || !prev.widthSet) {
       prev.width = width;
       prev.widthSet = width > 1 || prev.widthSet;
-      prev.wide = width > 32 ? new Uint32Array(Math.ceil(width / 32)) : null;
-      prev.xmask = width > 32 ? 0 : maskOf(width);
+      initPlanes(prev);
     }
     return;
   }
-  out.signals.set(flat, {
+  const sig: Signal = {
     name: flat,
     width,
     widthSet: width > 1,
@@ -210,13 +237,14 @@ function declareSignal(
     signed,
     value: 0,
     zmask: 0,
-    // honest x-init (D13); wide signals stay 2-state and start defined-0,
-    // and so do SystemVerilog's 2-state types (bit, int)
-    xmask: width > 32 || twoState ? 0 : maskOf(width),
+    xmask: 0,
     twoState,
-    wide: width > 32 ? new Uint32Array(Math.ceil(width / 32)) : null,
+    wide: null,
+    wideX: null,
     listeners: [],
-  });
+  };
+  initPlanes(sig);
+  out.signals.set(flat, sig);
   out.order.push(flat);
 }
 
@@ -434,22 +462,39 @@ function instantiate(
   // 2-state).
   const typedefs = new Map<string, TypeSpec>();
   for (const it of items) if (it.type === 'typedef') typedefs.set(it.name, it.base);
-  const typeToDecl = (ts: TypeSpec, names: string[]): Decl => {
+  const typeToDecl = (ts: TypeSpec, names: string[], inits?: Decl['inits']): Decl => {
     if (ts.t === 'enum') {
       const b = ts.base;
-      if (!b) return { type: 'decl', dir: null, kind: 'int', signed: true, range: null, names };
-      return { type: 'decl', dir: null, kind: b.kind, signed: b.signed, range: b.range, names };
+      if (!b)
+        return { type: 'decl', dir: null, kind: 'int', signed: true, range: null, names, inits };
+      return {
+        type: 'decl',
+        dir: null,
+        kind: b.kind,
+        signed: b.signed,
+        range: b.range,
+        names,
+        inits,
+      };
     }
-    return { type: 'decl', dir: null, kind: ts.kind, signed: ts.signed, range: ts.range, names };
+    return {
+      type: 'decl',
+      dir: null,
+      kind: ts.kind,
+      signed: ts.signed,
+      range: ts.range,
+      names,
+      inits,
+    };
   };
   items = items.map((it) => {
     if (it.type === 'typeddecl') {
       const ts = typedefs.get(it.tname);
       if (!ts)
         throw new Error(`unknown type '${it.tname}' in the declaration of ${it.names.join(', ')}`);
-      return typeToDecl(ts, it.names);
+      return typeToDecl(ts, it.names, it.inits);
     }
-    if (it.type === 'decl' && it.kind === 'enum') return typeToDecl(it.enum!, it.names);
+    if (it.type === 'decl' && it.kind === 'enum') return typeToDecl(it.enum!, it.names, it.inits);
     return it;
   });
 
@@ -546,19 +591,14 @@ function instantiate(
           size1 = Math.abs(a1 - b1) + 1;
         const flat = flatName(path, n);
         if (out.memories.has(flat)) throw new Error('duplicate memory: ' + flat);
-        if (w > 32)
-          throw new Error(
-            `memory ${flat} has ${w}-bit words — elements wider than 32 bits ` +
-              'are silently untruthful in a 32-bit value model, so they are ' +
-              'refused; split the memory into <=32-bit words (docs/SEMANTICS.md)',
-          );
         out.memories.set(flat, {
           name: flat,
           width: w,
           size: size0 * size1,
           base: 0,
           signed: !!item.signed || isInteger,
-          data: new Uint32Array(size0 * size1),
+          stride: Math.ceil(w / 32),
+          data: new Uint32Array(size0 * size1 * Math.ceil(w / 32)),
           listeners: [],
         });
         scope.names.set(n, { kind: 'mem2d', flat, base0, size0, base1, size1 });
@@ -585,19 +625,14 @@ function instantiate(
           size = Math.abs(a - b) + 1;
         const flat = flatName(path, n);
         if (out.memories.has(flat)) throw new Error('duplicate memory: ' + flat);
-        if (w > 32)
-          throw new Error(
-            `memory ${flat} has ${w}-bit words — elements wider than 32 bits ` +
-              'are silently untruthful in a 32-bit value model, so they are ' +
-              'refused; split the memory into <=32-bit words (docs/SEMANTICS.md)',
-          );
         out.memories.set(flat, {
           name: flat,
           width: w,
           size,
           base,
           signed: !!item.signed || isInteger,
-          data: new Uint32Array(size),
+          stride: Math.ceil(w / 32),
+          data: new Uint32Array(size * Math.ceil(w / 32)),
           listeners: [],
         });
         scope.names.set(n, { kind: 'mem', flat });
@@ -685,6 +720,12 @@ function instantiate(
           ...(e.zmask ? { zmask: e.zmask } : {}),
           ...((e as { wideWords?: number[] }).wideWords
             ? { wideWords: (e as { wideWords?: number[] }).wideWords }
+            : {}),
+          ...((e as { wideX?: number[] }).wideX
+            ? { wideX: (e as { wideX?: number[] }).wideX }
+            : {}),
+          ...((e as { wideZ?: number[] }).wideZ
+            ? { wideZ: (e as { wideZ?: number[] }).wideZ }
             : {}),
           ...((e as { unsized?: boolean }).unsized ? { unsized: true } : {}),
           ...((e as { fill?: string }).fill ? { fill: (e as { fill?: string }).fill } : {}),
@@ -787,7 +828,8 @@ function instantiate(
         type: 'bin',
         op: '-',
         l: cloneExpr(sel.base, locals),
-        r: { type: 'num', width: 32, value: width.value - 1 },
+        // signed, so a signed base keeps its sign
+        r: { type: 'num', width: 32, value: width.value - 1, signed: true },
       },
       width,
     };
@@ -890,16 +932,19 @@ function instantiate(
     out.functions.set(flat, { name: item.name, width, inputs, body: cloneStmt(item.body, locals) });
   }
 
+  // a net declared with a value is a continuous assign; a VARIABLE's value
+  // is an initializer, evaluated once before time 0 (LRM 6.2.1)
+  const declInit = (name: string, kind: Decl['kind'], e: Expr): void => {
+    const ent = scope.names.get(name)!;
+    const a = { lv: { name: ent.flat, sel: null }, expr: cloneExpr(e) };
+    (kind === null || kind === 'wire' ? out.assigns : out.inits).push(a);
+  };
+  for (const p of mod.ports) if (p.type === 'ansi' && p.init) declInit(p.name, p.kind, p.init);
+
   for (const item of items) {
     switch (item.type) {
       case 'decl':
-        if (item.inits)
-          for (const di of item.inits)
-            if (di.init)
-              out.assigns.push({
-                lv: { name: scope.names.get(di.name)!.flat, sel: null },
-                expr: cloneExpr(di.init),
-              });
+        for (const di of item.inits ?? []) if (di.init) declInit(di.name, item.kind, di.init);
         break;
       case 'assign':
         out.assigns.push({ lv: cloneLValue(item.lv as never), expr: cloneExpr(item.expr) });
@@ -988,7 +1033,7 @@ function instantiate(
         const parent = out.signals.get(cloned.name)!;
         const child = out.signals.get(port.flat)!;
         parent.width = Math.max(parent.width, child.width);
-        parent.wide = parent.width > 32 ? new Uint32Array(Math.ceil(parent.width / 32)) : null;
+        initPlanes(parent);
         parent.signed = parent.signed || child.signed;
         out.signals.set(port.flat, parent);
         out.aliases.set(port.flat, parent.name);

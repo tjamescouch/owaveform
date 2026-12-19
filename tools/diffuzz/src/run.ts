@@ -13,6 +13,7 @@ import { parse } from '@owaveform/grammar';
 import { elaborate, simulate } from '@owaveform/kernel';
 import { parseVcd } from '@owaveform/vcd';
 import { generate, type GenCase } from './gen.js';
+import { generateWide } from './gen-wide.js';
 
 export interface Mismatch {
   seed: number;
@@ -122,4 +123,38 @@ export function runCase(seedOrCase: number | GenCase): Mismatch[] {
     if (out.length) break; // report compiled-mode mismatches without double noise
   }
   return out;
+}
+
+/** Run one wide program (gen-wide.ts) under Icarus and both evaluator modes,
+ * comparing the printed lines. null = agreement, else the first difference. */
+export function runWideCase(seed: number): string | null {
+  const source = generateWide(seed);
+  const dir = mkdtempSync(join(tmpdir(), 'owaveform-diffuzz-'));
+  let want: string[];
+  try {
+    writeFileSync(join(dir, 'tb.v'), source);
+    execFileSync('iverilog', ['-g2001', '-o', join(dir, 'tb.vvp'), join(dir, 'tb.v')], {
+      stdio: 'pipe',
+    });
+    want = execFileSync('vvp', [join(dir, 'tb.vvp')], { stdio: 'pipe' })
+      .toString()
+      .split('\n')
+      .filter((l) => l && !l.includes('$finish called'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  if (want.length !== 20) return `Icarus printed ${want.length} lines, expected 20`;
+  for (const interpret of [false, true]) {
+    const sim = simulate(elaborate(parse(source)), { interpret });
+    const mode = interpret ? 'interpreted' : 'compiled';
+    if (sim.output.length !== want.length) return `${mode}: ${sim.output.length} lines`;
+    for (let i = 0; i < want.length; i++) {
+      if (sim.output[i] === want[i]) continue;
+      const a = sim.output[i].split(' '),
+        b = want[i].split(' ');
+      const k = b.findIndex((t, j) => t !== a[j]);
+      return `${mode} line ${i}: ours ${a[k]}, Icarus ${b[k]}`;
+    }
+  }
+  return null;
 }

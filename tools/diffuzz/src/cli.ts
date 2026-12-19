@@ -3,7 +3,8 @@
 // diffuzz-fail-<seed>.v and exits nonzero on any mismatch.
 import { writeFileSync } from 'node:fs';
 import { generate } from './gen.js';
-import { hasIcarus, runCase } from './run.js';
+import { generateWide } from './gen-wide.js';
+import { hasIcarus, runCase, runWideCase } from './run.js';
 
 const args = process.argv.slice(2);
 const opt = (name: string, dflt: number): number => {
@@ -18,11 +19,21 @@ if (!hasIcarus()) {
   process.exit(2);
 }
 
-console.log(`diffuzz: ${n} cases from base seed ${base} (cycling plain/x/signed/sv modes)`);
+console.log(`diffuzz: ${n} cases from base seed ${base} (cycling plain/x/signed/sv/wide modes)`);
 let failures = 0;
 for (let i = 0; i < n; i++) {
   const seed = (base + i * 2654435761) >>> 0;
-  const mode = i % 4; // 0 plain, 1 x, 2 signed, 3 sv
+  const mode = i % 5; // 0 plain, 1 x, 2 signed, 3 sv, 4 wide
+  if (mode === 4) {
+    const diff = runWideCase(seed);
+    if (diff) {
+      failures++;
+      const file = `diffuzz-fail-${seed}-w.v`;
+      writeFileSync(file, generateWide(seed));
+      console.error(`FAIL seed=${seed}-w ${diff} -> ${file}`);
+    }
+    continue;
+  }
   const mismatches = runCase(generate(seed, { x: mode === 1, signed: mode === 2, sv: mode === 3 }));
   if (mismatches.length) {
     failures++;

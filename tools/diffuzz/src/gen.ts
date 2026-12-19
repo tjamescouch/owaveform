@@ -29,7 +29,7 @@ export interface GenCase {
   sv?: boolean;
 }
 
-function mulberry32(seed: number): () => number {
+export function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
   return () => {
     a |= 0;

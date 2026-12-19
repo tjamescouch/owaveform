@@ -6,10 +6,10 @@ import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { generate } from '../src/gen.js';
-import { hasIcarus, runCase } from '../src/run.js';
+import { hasIcarus, runCase, runWideCase } from '../src/run.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const { seeds, xseeds, sseeds, svseeds, sv2seeds } = JSON.parse(
+const { seeds, xseeds, sseeds, svseeds, sv2seeds, wseeds } = JSON.parse(
   readFileSync(join(here, '..', 'corpus.json'), 'utf8'),
 ) as {
   seeds: number[];
@@ -17,6 +17,7 @@ const { seeds, xseeds, sseeds, svseeds, sv2seeds } = JSON.parse(
   sseeds: number[];
   svseeds: number[];
   sv2seeds: number[];
+  wseeds: number[];
 };
 
 const CHUNK = 25;
@@ -103,6 +104,15 @@ describe.skipIf(!hasIcarus())('diffuzz signed-mode corpus vs Icarus (ROADMAP sta
               `ours=${mismatches[0].ours} icarus=${mismatches[0].icarus} (${mismatches[0].mode})`,
         ).toEqual([]);
       }
+    });
+  }
+});
+
+describe.skipIf(!hasIcarus())('diffuzz wide corpus vs Icarus, every bit (D22)', () => {
+  for (let i = 0; i < wseeds.length; i += CHUNK) {
+    const chunk = wseeds.slice(i, i + CHUNK);
+    it(`w-seeds ${chunk[0]}\u2013${chunk[chunk.length - 1]}`, () => {
+      for (const seed of chunk) expect(runWideCase(seed), `w-seed ${seed}`).toBeNull();
     });
   }
 });

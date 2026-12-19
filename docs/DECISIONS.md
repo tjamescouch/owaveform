@@ -406,3 +406,38 @@ LFE5U-25F (out of context, since it has more pins than the package).
 Not covered: synthesis refuses a design that instantiates submodules with
 driven input ports, so the engine inside sel2rtl's UART board top still
 goes through yosys.
+
+## D22 — Arithmetic past 32 bits runs on BigInt planes (2026-12-19)
+
+The evaluators keep values in JS numbers, which stops at 32 bits. A wide
+signal could be stored and sliced but not used as an operand, so sel2rtl,
+whose 24-bit datapaths form 48-bit products, carried a second 16-bit build of
+each design just to be simulated here. That checked the wrong hardware.
+
+**One question per expression.** `hasWide(e)` asks, once per node and
+cached, whether any operand group in it is wider than 32 bits. If so the
+expression evaluates in `wide.ts`, with the same width calculus and the same
+x rules on BigInt planes; a narrow subtree goes back to `eval4`. Narrow
+designs pay one property read, and `pnpm bench` does not move.
+
+**Wide signals became 4-state.** They used to start at 0 with no x plane.
+Keeping that would have made an unreset 48-bit product read 0 where
+Icarus reads x: a wrong answer in place of a refusal.
+
+**Fixed on the way**, all found by comparing with Icarus:
+
+- `reg x = y;` was lowered to a continuous assign, so `x` followed `y`,
+  and `reg c = 1` produced a posedge. It is now a one-time initializer.
+- Selects outside a narrow vector wrapped modulo 32; they read x now. A
+  negative signed index, and a write through an unknown index, are handled.
+- `optimize()` folded constants on nets wider than 32 bits in 32-bit
+  arithmetic and dropped carries: wrong netlists for any design with a wide
+  intermediate. Such nets no longer fold.
+
+**Evidence**: `gen-wide.ts` writes random programs at 1 to 130 bits, with x
+bits, memories, cases, functions and dynamic selects, and compares every bit
+of every signal rather than the low word a VCD trace carries. 1,202 programs
+agreed in both evaluator modes before the corpus was frozen.
+
+Not covered: synthesis still refuses signals and memory words wider than 32
+bits. Traces and the viewer still show the low 32 bits of a wide signal.

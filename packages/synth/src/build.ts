@@ -11,6 +11,8 @@ import type { Design, ProcDef, RtExpr, RtLValue, RtStmt } from '@owaveform/kerne
 import {
   assignCtx,
   caseCtx,
+  collectReads,
+  collectWrites,
   evalConst,
   maskOf,
   selfSigned,
@@ -496,7 +498,25 @@ export function synthesize(design: Design): Netlist {
     wires.set(name, net);
   };
 
-  for (const a of design.assigns) {
+  for (const m of design.memories.values())
+    if (m.width > 32) throw new SynthError(`memory '${m.name}' has words wider than 32 bits`);
+
+  // `reg [7:0] K = 5;` that nothing ever writes is a constant. On a register
+  // that is written, the value is a power-on state this flow does not carry
+  // into the flop, so it is refused rather than dropped.
+  const written = new Set<string>();
+  for (const p of design.processes) collectWrites(p.body, written);
+  const constants = design.inits.filter((a) => {
+    if (written.has(a.lv.name))
+      throw new SynthError(
+        `register '${a.lv.name}' has a declaration initializer — give it a reset value instead`,
+      );
+    if (collectReads(a.expr, design, new Set()).size)
+      throw new SynthError(`non-constant initializer of '${a.lv.name}'`);
+    return true;
+  });
+
+  for (const a of [...design.assigns, ...constants]) {
     if (a.lv.mem || a.lv.sel)
       throw new SynthError(`continuous assign to a select of '${a.lv.name}' (stage 3)`);
     drive(a.lv.name, b.expr(a.expr, ...assignCtx(a.lv, a.expr, b.wctx)));

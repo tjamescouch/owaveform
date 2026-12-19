@@ -64,6 +64,8 @@ function mapCell(c: Cell, f: (n: number) => number, out = true): Cell {
  * cells on the same net, mirroring the kernel's operator semantics at the
  * out net's width and signedness (which the builder set to the context
  * group's). Muxes with a constant select collapse to the taken branch.
+ * Nets wider than 32 bits never fold: the arithmetic here is JS numbers,
+ * and folding one at 32 bits drops its carries.
  */
 export function constFold(nl: Netlist): Netlist {
   const N = nl.nets;
@@ -71,13 +73,14 @@ export function constFold(nl: Netlist): Netlist {
   const cells = nl.cells.map((c): Cell => {
     const K = (v: number): Cell => {
       const w = N[c.out].width;
+      if (w > 32) return c;
       const masked = (v & maskOf(w)) >>> 0;
       val.set(c.out, masked);
       return { kind: 'const', out: c.out, value: masked, width: Math.min(w, 32), signed: false };
     };
     switch (c.kind) {
       case 'const':
-        val.set(c.out, (c.value & maskOf(N[c.out].width)) >>> 0);
+        if (N[c.out].width <= 32) val.set(c.out, (c.value & maskOf(N[c.out].width)) >>> 0);
         return c;
       case 'cast': {
         const v = val.get(c.a);

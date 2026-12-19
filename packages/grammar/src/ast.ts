@@ -35,6 +35,8 @@ export interface AnsiPort {
   signed?: boolean;
   range: Range | null;
   name: string;
+  /** output reg q = 0 */
+  init?: Expr;
 }
 
 export interface PlainPort {
@@ -86,6 +88,7 @@ export interface TypedDecl {
   type: 'typeddecl';
   tname: string;
   names: string[];
+  inits?: Decl['inits'];
 }
 
 export type GenItem = GenFor | GenIf | Item;
@@ -320,6 +323,11 @@ export interface Num {
   xmask?: number;
   /** Bits written as z or ? (casez/casex don't-care). Present only when nonzero. */
   zmask?: number;
+  /** full value of a literal wider than 32 bits, low word first (`value`,
+   * `xmask` and `zmask` hold word 0), and its x and z digits if any */
+  wideWords?: number[];
+  wideX?: number[];
+  wideZ?: number[];
 }
 
 export interface Id {

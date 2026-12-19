@@ -22,10 +22,7 @@ import {
 } from './types.js';
 import {
   assignCtx,
-  bigLitCaseItemEq,
-  bigLitTruthy,
   caseCtx,
-  containsBigLit,
   eval4,
   evalConst,
   evalBigLitSelf,
@@ -38,10 +35,24 @@ import {
   parity,
   readWideBits,
   writeWideBits,
-  evalWideConst,
+  makeWideFn,
+  selBounds,
   type EvalCtx,
   type VX,
 } from './eval.js';
+import {
+  caseIsWide,
+  caseMatchBig,
+  evalBig,
+  hasWide,
+  indexOf,
+  insertPlanes,
+  isTrue,
+  low32,
+  maskB,
+  signalPlanes,
+  type VXB,
+} from './wide.js';
 import { compileExpr, compileFunction } from './compile.js';
 import { collectReads } from './elaborate.js';
 
@@ -63,6 +74,7 @@ export class Kernel {
   readonly K: KernelApi & { par: typeof parity } = {
     time: 0,
     fn: Object.create(null),
+    fnBig: Object.create(null),
     par: parity,
   };
   readonly changes = new Map<string, [number, number, number][]>();
@@ -92,11 +104,13 @@ export class Kernel {
     for (const s of design.signals.values()) this.recordChange(s.name, s.value, s.xmask);
     this.ctx = { S: this.S, M: this.M, K: this.K, design };
     for (const [n, fn] of design.functions) {
+      if (fn.width > 32 || fn.inputs.some((i) => i.width > 32))
+        this.K.fnBig![n] = makeWideFn(fn, this.ctx);
       if (opts.interpret) {
         this.K.fn[n] = makeInterpretedFn(fn, this.ctx);
       } else {
-        // a function the compiler refuses (an unsized decimal of 2^31 or
-        // more, F124) falls back to the interpreted reference instead of
+        // a function the compiler refuses (anything past 32 bits, F124)
+        // falls back to the interpreted reference instead of
         // stopping the whole simulation in the constructor
         try {
           this.K.fn[n] = compileFunction(fn, design)(this.S, this.M, this.K);
@@ -124,6 +138,10 @@ export class Kernel {
         return c ? c(this.S, this.M, this.K) : evalExpr(e, this.ctx);
       };
     }
+
+    // variable initializers run before any process exists to see them, so
+    // `reg clk = 1;` is not an edge (Icarus-matched)
+    for (const a of design.inits) this.assign(a.lv, a.expr);
 
     // continuous assigns. Whole-signal drivers that use z literals — or that
     // share a net with other whole-signal drivers — go through tristate
@@ -161,7 +179,7 @@ export class Kernel {
       // every whole-signal assign resolves through the z-aware path so high
       // impedance propagates through plain copies (e.g. port connections)
       if (sig.wide) {
-        if (drivers.length > 1 || drivers.some((a) => hasZLiteral(a.expr)))
+        if (drivers.length > 1 || drivers.some((a) => hasZLiteral(a.expr, true)))
           throw new Error(`tristate drivers on wide signal ${sig.name} are not supported`);
         const a = drivers[0];
         const proc = new ContAssignProc(this, a.lv, a.expr);
@@ -278,7 +296,8 @@ export class Kernel {
 
   writeSignal(sig: Signal, value: number, xmask = 0): void {
     if (sig.wide) {
-      this.writeWide(sig, 0, sig.width, value, true); // wide signals stay 2-state
+      const x = BigInt(xmask >>> 0);
+      this.writePlanes(sig, { v: BigInt(value >>> 0) & ~x, x });
       return;
     }
     const m = maskOf(sig.width);
@@ -315,66 +334,107 @@ export class Kernel {
     this.wake(sig, oldV & 1, oldU & 1, v & 1, (x | z) & 1);
   }
 
-  /** write bits [lo, lo+w) of a wide signal (whole=true zeroes the rest) */
-  private writeWide(sig: Signal, lo: number, w: number, value: number, whole = false): void {
-    const words = sig.wide!;
-    const oldLsb = words[0] & 1;
-    let changed = false;
-    if (whole) {
-      for (let i = 1; i < words.length; i++) {
-        if (words[i] !== 0) {
-          words[i] = 0;
-          changed = true;
-        }
-      }
-      changed = writeWideBits(words, 0, Math.min(32, sig.width), value) || changed;
-    } else {
-      changed = writeWideBits(words, lo, w, value);
-    }
-    if (!changed) return;
-    sig.value = words[0] >>> 0; // low word mirrors for traces/plain reads
-    this.recordChange(sig.name, words[0] >>> 0, 0);
-    this.wake(sig, oldLsb, 0, words[0] & 1, 0);
+  /** write bits [lo, lo+w) of a wide signal, w <= 32 and in range */
+  private writeWide(sig: Signal, lo: number, w: number, value: number, xmask: number): void {
+    const oldV = sig.wide![0] & 1,
+      oldU = sig.wideX![0] & 1;
+    const x = sig.twoState ? 0 : xmask;
+    const dv = writeWideBits(sig.wide!, lo, w, value & ~xmask);
+    const dx = writeWideBits(sig.wideX!, lo, w, x);
+    if (dv || dx) this.wideChanged(sig, oldV, oldU);
   }
 
-  /** whole write of a wide signal from full-width words (F47) */
-  private writeWideWords(sig: Signal, src: Uint32Array): void {
-    const words = sig.wide!;
-    const oldLsb = words[0] & 1;
+  /** whole write of a wide signal */
+  private writePlanes(sig: Signal, r: VXB): void {
+    const words = sig.wide!,
+      xs = sig.wideX!;
+    const oldV = words[0] & 1,
+      oldU = xs[0] & 1;
+    const m = maskB(sig.width);
+    let v = r.v & m,
+      x = sig.twoState ? 0n : r.x & m;
     let changed = false;
     for (let i = 0; i < words.length; i++) {
-      const v = (src[i] ?? 0) >>> 0;
-      if (words[i] !== v) {
-        words[i] = v;
+      const nv = low32(v),
+        nx = low32(x);
+      if (words[i] !== nv || xs[i] !== nx) {
+        words[i] = nv;
+        xs[i] = nx;
         changed = true;
       }
+      v >>= 32n;
+      x >>= 32n;
     }
-    const top = sig.width % 32;
-    if (top) {
-      const last = words.length - 1;
-      const m = maskOf(top);
-      if ((words[last] & ~m) >>> 0) {
-        words[last] = (words[last] & m) >>> 0;
-      }
-    }
-    if (!changed) return;
-    sig.value = words[0] >>> 0;
-    this.recordChange(sig.name, words[0] >>> 0, 0);
-    this.wake(sig, oldLsb, 0, words[0] & 1, 0);
+    if (changed) this.wideChanged(sig, oldV, oldU);
   }
 
-  /** a whole assign to a wide target: full precision for constants (F47) */
-  wideWholeWrite(lv: RtLValue, expr: RtExpr, value: number): boolean {
-    if (lv.sel || lv.mem) return false;
-    const sig = this.S[lv.name];
-    if (!sig || !sig.wide) return false;
-    const words = evalWideConst(expr, sig.width);
-    if (words) {
-      this.writeWideWords(sig, words);
-      return true;
+  /** a wide signal changed: mirror word 0 for traces, then wake readers */
+  private wideChanged(sig: Signal, oldV: number, oldU: number): void {
+    sig.value = sig.wide![0] >>> 0;
+    sig.xmask = sig.wideX![0] >>> 0;
+    this.recordChange(sig.name, sig.value, sig.xmask);
+    this.wake(sig, oldV, oldU, sig.value & 1, sig.xmask & 1);
+  }
+
+  /** does this assignment need more than 32 bits anywhere? */
+  private isWide(expr: RtExpr, W: number): boolean {
+    return W > 32 || hasWide(expr, this.ctx);
+  }
+
+  /** evaluate an assignment's right side now and return the write */
+  private prepare(lv: RtLValue, expr: RtExpr): (nba: boolean) => void {
+    const [W, S] = this.assignCtx(lv, expr);
+    if (!this.isWide(expr, W)) {
+      const r = this.eval4(expr, W, S);
+      return (nba) => (nba ? this.scheduleNBA(lv, r.v, r.x) : this.writeLValue(lv, r.v, r.x));
     }
-    this.writeSignal(sig, value);
-    return true;
+    const r = evalBig(expr, this.ctx, W, S);
+    return (nba) => this.writeBig(lv, r, nba);
+  }
+
+  /** blocking assignment */
+  assign(lv: RtLValue, expr: RtExpr): void {
+    this.prepare(lv, expr)(false);
+  }
+
+  /** write a value of any width; target indices evaluate now, and a
+   * non-blocking write commits in the NBA region */
+  private writeBig(lv: RtLValue, r: VXB, nba: boolean): void {
+    const commit = (f: () => void): void => {
+      if (nba) this.nba.push(f);
+      else f();
+    };
+    if (lv.mem) {
+      const mem = this.M[lv.name];
+      const idx = this.index((lv.sel as { idx: RtExpr }).idx);
+      if (idx === null) return;
+      commit(() => this.writeMemory(mem, idx, r.v & ~r.x)); // memories stay 2-state
+      return;
+    }
+    const sig = this.sigOrThrow(lv.name);
+    if (!lv.sel) {
+      commit(() =>
+        sig.wide ? this.writePlanes(sig, r) : this.writeSignal(sig, low32(r.v), low32(r.x)),
+      );
+      return;
+    }
+    const at = selBounds(lv.sel as never, this.ctx);
+    if (!at) return;
+    const [lo, w] = at;
+    commit(() => this.writeSlice(sig, lo, w, r));
+  }
+
+  private writeSlice(sig: Signal, lo: bigint, w: number, r: VXB): void {
+    const n = insertPlanes(signalPlanes(sig), sig.width, lo, w, r);
+    if (sig.wide) this.writePlanes(sig, n);
+    else this.writeSignal(sig, low32(n.v), low32(n.x));
+  }
+
+  /** a write index as a signed position, or null when it is unknown: such a
+   * write does nothing (LRM 4.2.1). Far out of range stays out of range. */
+  private index(e: RtExpr): number | null {
+    const i = indexOf(e, this.ctx);
+    return i === null ? null : Number(i);
   }
 
   /**
@@ -394,19 +454,31 @@ export class Kernel {
     }
   }
 
-  writeMemory(mem: Memory, idx: number, value: number): void {
+  writeMemory(mem: Memory, idx: number, value: number | bigint): void {
     const i = idx - mem.base;
     if (i < 0 || i >= mem.size) return; // out-of-range writes ignored (see SEMANTICS.md)
-    const v = (value & maskOf(mem.width)) >>> 0;
-    if (mem.data[i] === v) return;
-    mem.data[i] = v;
+    if (mem.stride > 1) {
+      let v = BigInt(value) & maskB(mem.width);
+      let changed = false;
+      for (let k = i * mem.stride; k < (i + 1) * mem.stride; k++, v >>= 32n) {
+        const nv = low32(v);
+        if (mem.data[k] !== nv) changed = true;
+        mem.data[k] = nv;
+      }
+      if (!changed) return;
+    } else {
+      const v = ((typeof value === 'bigint' ? low32(value) : value) & maskOf(mem.width)) >>> 0;
+      if (mem.data[i] === v) return;
+      mem.data[i] = v;
+    }
     for (const l of mem.listeners) if (l.edge === null) this.enqueue(l.wake);
   }
 
   writeLValue(lv: RtLValue, value: number, xmask = 0): void {
     if (lv.mem) {
       const mem = this.M[lv.name];
-      const idx = this.eval((lv.sel as { idx: RtExpr }).idx);
+      const idx = this.index((lv.sel as { idx: RtExpr }).idx);
+      if (idx === null) return;
       this.writeMemory(mem, idx, value); // memories stay 2-state: x folds to 0
       return;
     }
@@ -415,9 +487,22 @@ export class Kernel {
       this.writeSignal(sig, value, xmask);
       return;
     }
-    const [lo, w] = this.selRange(lv.sel as never);
+    const range = this.selRange(lv.sel as never);
+    if (!range) return;
+    const [lo, w] = range;
+    this.writeSel(sig, lo, w, value, xmask);
+  }
+
+  /** write bits [lo, lo+w) of a signal, w <= 32 */
+  private writeSel(sig: Signal, lo: number, w: number, value: number, xmask: number): void {
+    if (lo < 0 || lo + w > sig.width) {
+      // partly or wholly outside the vector: only the bits inside are written
+      const x = BigInt(xmask >>> 0);
+      this.writeSlice(sig, BigInt(lo), w, { v: BigInt(value >>> 0) & ~x, x });
+      return;
+    }
     if (sig.wide) {
-      this.writeWide(sig, lo, w, value);
+      this.writeWide(sig, lo, w, value, xmask);
       return;
     }
     const m = maskOf(w);
@@ -436,21 +521,26 @@ export class Kernel {
     lsb?: RtExpr;
     base?: RtExpr;
     width?: RtExpr;
-  }): [number, number] {
-    if (sel.type === 'bit') return [this.eval(sel.idx!), 1];
+  }): [number, number] | null {
+    if (sel.type === 'bit') {
+      const i = this.index(sel.idx!);
+      return i === null ? null : [i, 1];
+    }
     if (sel.type === 'part') {
       const msb = this.eval(sel.msb!),
         lsb = this.eval(sel.lsb!);
       return [lsb, msb - lsb + 1];
     }
-    return [this.eval(sel.base!), evalConst(sel.width!, new Map())];
+    const lo = this.index(sel.base!);
+    return lo === null ? null : [lo, evalConst(sel.width!, new Map())];
   }
 
   /** NBA: RHS and target indices evaluate now, the write commits in the NBA region. */
   scheduleNBA(lv: RtLValue, value: number, xmask = 0): void {
     if (lv.mem) {
       const mem = this.M[lv.name];
-      const idx = this.eval((lv.sel as { idx: RtExpr }).idx);
+      const idx = this.index((lv.sel as { idx: RtExpr }).idx);
+      if (idx === null) return;
       this.nba.push(() => this.writeMemory(mem, idx, value));
       return;
     }
@@ -459,19 +549,10 @@ export class Kernel {
       this.nba.push(() => this.writeSignal(sig, value, xmask));
       return;
     }
-    const [lo, w] = this.selRange(lv.sel as never);
-    this.nba.push(() => {
-      if (sig.wide) {
-        this.writeWide(sig, lo, w, value);
-        return;
-      }
-      const m = maskOf(w);
-      this.writeSignal(
-        sig,
-        ((sig.value & ~(m << lo)) | ((value & m) << lo)) >>> 0,
-        ((sig.xmask & ~(m << lo)) | ((xmask & m) << lo)) >>> 0,
-      );
-    });
+    const range = this.selRange(lv.sel as never);
+    if (!range) return;
+    const [lo, w] = range;
+    this.nba.push(() => this.writeSel(sig, lo, w, value, xmask));
   }
 
   private recordChange(name: string, value: number, xmask: number): void {
@@ -538,8 +619,14 @@ export class Kernel {
         big: wide.big,
       };
     }
+    const w = exprWidth(e, this.ctx),
+      s = exprSigned(e, this.ctx);
+    if (w > 32) {
+      const r = evalBig(e, this.ctx);
+      return { v: low32(r.v), x: low32(r.x), w, s, big: r.v, ...(r.x ? { bigX: r.x } : {}) };
+    }
     const r = this.eval4(e);
-    return { v: r.v, x: r.x, w: exprWidth(e, this.ctx), s: exprSigned(e, this.ctx) };
+    return { v: r.v, x: r.x, w, s };
   }
 
   private formatArgs(args: (RtExpr | Str)[]): string {
@@ -596,7 +683,10 @@ export class Kernel {
       const changed =
         mon.lastVals === null ||
         trig.length !== mon.lastVals.length ||
-        trig.some((p, i) => p.v !== mon.lastVals![i].v || p.x !== mon.lastVals![i].x);
+        trig.some((p, i) => {
+          const q = mon.lastVals![i];
+          return p.v !== q.v || p.x !== q.x || p.big !== q.big || p.bigX !== q.bigX;
+        });
       if (changed) {
         mon.lastVals = trig;
         this.output.push(
@@ -649,16 +739,19 @@ export class Kernel {
         for (const st of s.stmts) yield* this.exec(st);
         break;
       case 'if': {
-        // an unknown condition executes the else branch (LRM: x/z is not true);
-        // a condition holding a 2^31+ decimal tests at its full width (F127)
-        const bt = bigLitTruthy(s.cond, this.ctx);
-        if (bt !== null ? bt : this.eval4(s.cond).v !== 0) yield* this.exec(s.then);
+        // an unknown condition executes the else branch (LRM: x/z is not true)
+        if (isTrue(s.cond, this.ctx)) yield* this.exec(s.then);
         else if (s.else) yield* this.exec(s.else);
         break;
       }
       case 'case': {
         const [cw, cs] = caseCtx(s, this.ctx);
-        const subj = this.eval4(s.subject, cw, cs);
+        const big = caseIsWide(s, this.ctx) ? evalBig(s.subject, this.ctx, cw, cs) : null;
+        const subj = big ? null : this.eval4(s.subject, cw, cs);
+        const hit = (e: RtExpr): boolean =>
+          big
+            ? caseMatchBig(s.kind, big, e, this.ctx, cw, cs)
+            : this.caseMatch(s.kind, subj!, e, cw, cs);
         let dflt: RtStmt | null = null;
         let matched = false;
         for (const item of s.items) {
@@ -666,7 +759,7 @@ export class Kernel {
             dflt = item.body;
             continue;
           }
-          if (item.exprs.some((e) => this.caseMatch(s.kind, subj, e, cw, cs))) {
+          if (item.exprs.some(hit)) {
             matched = true;
             yield* this.exec(item.body);
             break;
@@ -676,20 +769,11 @@ export class Kernel {
         break;
       }
       case 'for': {
-        const init = this.eval4(s.init.expr, ...this.assignCtx(s.init.lv as RtLValue, s.init.expr));
-        this.writeLValue(s.init.lv as RtLValue, init.v, init.x);
+        this.assign(s.init.lv as RtLValue, s.init.expr);
         let guard = 0;
-        const loops = (): boolean => {
-          const bt = bigLitTruthy(s.cond, this.ctx);
-          return bt !== null ? bt : this.eval4(s.cond).v !== 0;
-        };
-        while (loops()) {
+        while (isTrue(s.cond, this.ctx)) {
           yield* this.exec(s.body);
-          const step = this.eval4(
-            s.step.expr,
-            ...this.assignCtx(s.step.lv as RtLValue, s.step.expr),
-          );
-          this.writeLValue(s.step.lv as RtLValue, step.v, step.x);
+          this.assign(s.step.lv as RtLValue, s.step.expr);
           if (++guard > 1_000_000) throw new Error('for loop exceeded 1M iterations');
         }
         break;
@@ -701,24 +785,12 @@ export class Kernel {
       case 'syscall':
         this.handleSyscall(s.name, s.args as (RtExpr | Str)[]);
         break;
-      case 'nba': {
-        const r = this.eval4(s.expr, ...this.assignCtx(s.lv as RtLValue, s.expr));
-        const lv = s.lv as RtLValue;
-        const sig = !lv.sel && !lv.mem ? this.S[lv.name] : undefined;
-        if (sig && sig.wide) {
-          this.nba.push(() => this.wideWholeWrite(lv, s.expr, r.v));
-        } else {
-          this.scheduleNBA(lv, r.v, r.x);
-        }
+      case 'nba':
+        this.prepare(s.lv as RtLValue, s.expr)(true);
         break;
-      }
-      case 'ba': {
-        const r = this.eval4(s.expr, ...this.assignCtx(s.lv as RtLValue, s.expr));
-        if (!this.wideWholeWrite(s.lv as RtLValue, s.expr, r.v)) {
-          this.writeLValue(s.lv as RtLValue, r.v, r.x);
-        }
+      case 'ba':
+        this.assign(s.lv as RtLValue, s.expr);
         break;
-      }
       default:
         throw new Error('unsupported statement: ' + (s as { type?: string }).type);
     }
@@ -731,14 +803,6 @@ export class Kernel {
     cw?: number,
     cs?: boolean,
   ): boolean {
-    if (containsBigLit(item)) {
-      // a 2^31+ decimal item compares at its own width, so a 32-bit
-      // subject never aliases it; it has no x bits, so a subject with
-      // any x or z cannot case-equal it (F127)
-      if (subj.x) return false;
-      const r = bigLitCaseItemEq(subj.v, cw ?? 32, cs ?? false, item, this.ctx);
-      if (r !== null) return r;
-    }
     const it = this.eval4(item, cw, cs);
     // plain case is case equality (x must match x); casez/casex widen the
     // item's literal z (and x) bits into don't-cares
@@ -844,40 +908,33 @@ class NativeProcess implements Wakeable {
 /** Continuous assign: re-evaluate and drive on any read-set change. */
 class ContAssignProc implements Wakeable {
   queued = false;
-  private readonly cw: number;
-  private readonly cs: boolean;
 
   constructor(
     private kernel: Kernel,
     private lv: RtLValue,
     private expr: RtExpr,
-  ) {
-    [this.cw, this.cs] = kernel.assignCtx(lv, expr);
-  }
+  ) {}
 
   run(): void {
-    const r = this.kernel.eval4(this.expr, this.cw, this.cs);
-    if (!this.kernel.wideWholeWrite(this.lv, this.expr, r.v)) {
-      this.kernel.writeLValue(this.lv, r.v, r.x);
-    }
+    this.kernel.assign(this.lv, this.expr);
   }
 }
 
-/** does this expression contain an x/z literal anywhere? */
-function hasZLiteral(e: RtExpr): boolean {
+/** does this expression contain an x/z literal (or, with zOnly, a z) anywhere? */
+function hasZLiteral(e: RtExpr, zOnly = false): boolean {
   if (!e || typeof e !== 'object') return false;
-  if (e.type === 'num') return !!(e.zmask || e.xmask);
+  if (e.type === 'num') return !!(e.zmask || e.wideZ) || (!zOnly && !!(e.xmask || e.wideX));
   for (const k of ['l', 'r', 'e', 'c', 't', 'f', 'idx'] as const) {
     const sub = (e as unknown as Record<string, RtExpr>)[k];
-    if (sub && hasZLiteral(sub)) return true;
+    if (sub && hasZLiteral(sub, zOnly)) return true;
   }
-  if ('parts' in e && Array.isArray(e.parts)) return e.parts.some(hasZLiteral);
+  if ('parts' in e && Array.isArray(e.parts)) return e.parts.some((p) => hasZLiteral(p, zOnly));
   if ('args' in e && Array.isArray((e as { args?: RtExpr[] }).args))
-    return (e as { args: RtExpr[] }).args.some(hasZLiteral);
+    return (e as { args: RtExpr[] }).args.some((a) => hasZLiteral(a, zOnly));
   if ('sel' in e && e.sel) {
     const sel = e.sel as unknown as Record<string, RtExpr>;
     for (const k of ['idx', 'msb', 'lsb', 'base', 'width'])
-      if (sel[k] && hasZLiteral(sel[k])) return true;
+      if (sel[k] && hasZLiteral(sel[k], zOnly)) return true;
   }
   return false;
 }

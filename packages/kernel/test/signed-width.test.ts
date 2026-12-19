@@ -180,14 +180,14 @@ describe.skipIf(!hasIcarus())('context-determined widths match Icarus', () => {
   }
 });
 
-describe('wide memory words are refused (D-2026-12-17)', () => {
-  it('a 48-bit memory is an elaboration error, not a silent truncation', () => {
+describe('memory words', () => {
+  it('a 48-bit word keeps all 48 bits (refused until D22)', () => {
     const src = `
 module t;
   reg [47:0] code [0:1];
-  initial begin code[0] = 48'h100200000000; $finish; end
+  initial begin code[1] = 48'h100200000000; #1 $display("%h %h", code[1], code[1] >> 32); $finish; end
 endmodule`;
-    expect(() => runOurs(src)).toThrow(/wider than 32 bits/);
+    expect(runOurs(src)).toEqual(['100200000000 000000001002']);
   });
 
   it('32-bit memory words stay supported', () => {

@@ -8,6 +8,20 @@ import type {
   RtStmt,
   SignalTable,
 } from './types.js';
+import {
+  caseIsWide,
+  caseMatchBig,
+  evalBig,
+  hasWide,
+  indexOf,
+  insertPlanes,
+  isTrue,
+  low32,
+  maskB,
+  narrow,
+  signalPlanes,
+  slicePlanes,
+} from './wide.js';
 
 export function maskOf(w: number): number {
   return w >= 32 ? 0xffffffff : ((1 << w) - 1) >>> 0;
@@ -26,7 +40,7 @@ export function parity(v: number): number {
 
 /** read bits [lo, lo+w) from a wide signal's word array (w <= 32) */
 export function readWideBits(words: Uint32Array, lo: number, w: number): number {
-  if (lo < 0) return 0;
+  if (lo < 0 || lo >= words.length * 32) return 0;
   const wi = lo >>> 5,
     off = lo & 31;
   let v = (words[wi] ?? 0) >>> off;
@@ -53,6 +67,9 @@ export function writeWideBits(words: Uint32Array, lo: number, w: number, value: 
   }
   return changed;
 }
+
+/** the low 32 bits of v << w, for any w (JS shift counts wrap at 32) */
+const shl = (v: number, w: number): number => (w >= 32 ? 0 : (v << w) >>> 0);
 
 /** sign-extend a width-masked value to a JS signed 32-bit number */
 export function signExtend(v: number, w: number): number {
@@ -94,11 +111,12 @@ export function exprSigned(
  * Context-determined width calculus (IEEE 1364-2005 §5.4/5.5). Every operand
  * group — an assignment RHS together with its LHS width, both sides of a
  * comparison, a case subject with its items — evaluates at the group's width
- * W (the max of the self-determined widths involved, capped at 32) and the
- * group's signedness S (true only when every operand is signed). Leaves
+ * W (the max of the self-determined widths involved) and the group's
+ * signedness S (true only when every operand is signed). Leaves
  * extend from their declared width to W: sign-extended when S, zero-extended
  * otherwise. Self-determined boundaries (shift counts, concat parts, reduction
- * and logical operands, indices, conditions) start fresh groups.
+ * and logical operands, indices, conditions) start fresh groups. A group wider
+ * than 32 bits evaluates with BigInt planes in wide.ts.
  */
 
 type WidthCtx = { design: Design; LW?: Record<string, number> };
@@ -133,7 +151,7 @@ export function selfSigned(e: RtExpr, ctx: WidthCtx): boolean {
 }
 
 /** comparison operands form their own context: common width, common signedness */
-function cmpCtx(e: { l: RtExpr; r: RtExpr }, ctx: WidthCtx): [number, boolean] {
+export function cmpCtx(e: { l: RtExpr; r: RtExpr }, ctx: WidthCtx): [number, boolean] {
   let c = (e as Cached)._cc;
   if (!c) {
     c = [
@@ -242,12 +260,12 @@ export function zmaskOf(e: RtExpr, ctx: EvalCtx): number {
       return (z >>> base) & maskOf(w);
     }
     case 'cond':
-      return evalExpr(e.c, ctx) !== 0 ? zmaskOf(e.t, ctx) : zmaskOf(e.f, ctx);
+      return isTrue(e.c, ctx) ? zmaskOf(e.t, ctx) : zmaskOf(e.f, ctx);
     case 'concat': {
       let z = 0;
       for (const p of e.parts) {
         const w = exprWidth(p, ctx);
-        z = (((z << w) >>> 0) | zmaskOf(p, ctx)) >>> 0;
+        z = (shl(z, w) | zmaskOf(p, ctx)) >>> 0;
       }
       return z;
     }
@@ -266,6 +284,10 @@ export interface EvalCtx {
   LW?: Record<string, number>;
   /** local signedness: parameters are signed unless declared otherwise */
   LS?: Record<string, boolean>;
+  /** full values of function locals wider than 32 bits (L holds the low word) */
+  LBIG?: Record<string, bigint>;
+  /** elaboration-time constant evaluation: no design, names are parameters */
+  konst?: boolean;
   /** full words of locals wider than 32 bits (2^31+ parameters, F125) */
   LWIDE?: Record<string, number[]>;
 }
@@ -283,6 +305,7 @@ export function evalConst(
   wides?: Map<string, { words: number[]; width: number }>,
 ): number {
   const ctx: EvalCtx = {
+    konst: true,
     S: Object.create(null),
     M: Object.create(null),
     K: { time: 0, fn: {} },
@@ -293,6 +316,7 @@ export function evalConst(
       memories: new Map(),
       order: [],
       assigns: [],
+      inits: [],
       processes: [],
       functions: new Map(),
     },
@@ -358,6 +382,7 @@ function paramCtx(
   wides?: Map<string, { words: number[]; width: number }>,
 ): EvalCtx {
   return {
+    konst: true,
     S: Object.create(null),
     M: Object.create(null),
     K: { time: 0, fn: {} },
@@ -368,6 +393,7 @@ function paramCtx(
       memories: new Map(),
       order: [],
       assigns: [],
+      inits: [],
       processes: [],
       functions: new Map(),
     },
@@ -489,52 +515,12 @@ function rtWideLookup(ctx: EvalCtx): WideLookup {
 }
 
 /**
- * Evaluate an expression that holds a >32-bit decimal literal through the
- * wide path, at the larger of the context and the expression's own width,
+ * Evaluate a CONSTANT expression that holds a >32-bit decimal literal or
+ * parameter at elaboration through the wide path, at the larger of the context and the expression's own width,
  * as Icarus does (F113): the 33-bit literal widens the whole expression,
  * so 3000000000 > 5 is true and 3000000000 / 2 is 1500000000 even in a
  * 32-bit context. Returns null when the wide path cannot evaluate it.
  */
-/** the truth value of a condition holding a 2^31+ decimal, at its own
- * self-determined width: if (4294967296) is true (F127). null = no big
- * literal, or x/z in the way -- the caller uses its normal evaluation */
-export function bigLitTruthy(e: RtExpr, ctx: EvalCtx): boolean | null {
-  if (!containsBigLit(e) && !refsBigLocal(e, ctx)) return null;
-  const re = resolveOpaque(e, ctx);
-  if (re === null) return null;
-  const lk = rtWideLookup(ctx);
-  const w = wideSelfWidth(re, lk);
-  const sg = wideSigned(re, lk);
-  if (w === null || sg === null) return null;
-  const v = wideVal(re, BigInt(w), sg, lk);
-  return v === null ? null : v !== 0n;
-}
-
-/** does a case item holding a 2^31+ decimal match the already-evaluated
- * subject? The comparison runs at the larger of the two widths, so a
- * 32-bit subject never aliases a 33-bit item (F127). null = fall back */
-export function bigLitCaseItemEq(
-  sv: number,
-  sw: number,
-  ss: boolean,
-  item: RtExpr,
-  ctx: EvalCtx,
-): boolean | null {
-  const ri = resolveOpaque(item, ctx);
-  if (ri === null) return null;
-  const lk = rtWideLookup(ctx);
-  const iw = wideSelfWidth(ri, lk);
-  const isg = wideSigned(ri, lk);
-  if (iw === null || isg === null) return null;
-  const cw = BigInt(Math.max(iw, sw));
-  const cs = isg && ss;
-  let a = BigInt(sv >>> 0) & ((1n << BigInt(sw)) - 1n);
-  if (cs && BigInt(sw) < cw && (a >> BigInt(sw - 1)) & 1n)
-    a = (a - (1n << BigInt(sw))) & ((1n << cw) - 1n);
-  const b = wideVal(ri, cw, cs, lk);
-  return b === null ? null : a === b;
-}
-
 function tryBigLitWide(e: RtExpr, W: number, ctx: EvalCtx): number | null {
   const re = resolveOpaque(e, ctx);
   if (re === null) return null;
@@ -645,13 +631,15 @@ export function evalExpr(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): numb
     W = selfWidth(e, ctx);
     S = selfSigned(e, ctx);
   }
-  if (
-    (e.type === 'bin' || e.type === 'un' || e.type === 'cond') &&
-    (containsBigLit(e) || refsBigLocal(e, ctx))
-  ) {
-    const r = tryBigLitWide(e, W, ctx);
-    if (r !== null) return r;
-  }
+  if (ctx.konst) {
+    if (
+      (e.type === 'bin' || e.type === 'un' || e.type === 'cond') &&
+      (containsBigLit(e) || refsBigLocal(e, ctx))
+    ) {
+      const r = tryBigLitWide(e, W, ctx);
+      if (r !== null) return r;
+    }
+  } else if (W > 32 || hasWide(e, ctx)) return low32(evalBig(e, ctx, W, S).v);
   const sx = S === true;
   const m = maskOf(W);
   switch (e.type) {
@@ -665,13 +653,7 @@ export function evalExpr(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): numb
     case 'id': {
       if (ctx.L && e.name in ctx.L) return ext(ctx.L[e.name], ctx.LW?.[e.name] ?? 32, W, sx);
       const s = ctx.S[e.name];
-      if (s) {
-        if (s.wide)
-          throw new Error(
-            `signal ${e.name} is wider than 32 bits — only bit/part selects are supported (docs/SEMANTICS.md)`,
-          );
-        return ext(s.value, s.width, W, sx);
-      }
+      if (s) return ext(s.value, s.width, W, sx);
       throw new Error('unknown identifier: ' + e.name);
     }
     case 'sel': {
@@ -844,7 +826,9 @@ export function evalExpr(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): numb
 export function exprWidth(e: RtExpr, ctx: { design: Design; LW?: Record<string, number> }): number {
   switch (e.type) {
     case 'num':
-      return e.width;
+      // an unsized decimal of 2^31 or more is as wide as its value needs,
+      // plus a zero sign bit (F75); parameters apply their own rule
+      return (ctx as EvalCtx).konst ? e.width : ((e as { uwidth?: number }).uwidth ?? e.width);
     case 'id': {
       if (ctx.LW && e.name in ctx.LW) return ctx.LW[e.name];
       const s = ctx.design.signals.get(e.name);
@@ -898,19 +882,35 @@ export function caseMatches(
  * blocking assigns to locals, if/case/begin-end only.
  */
 export function makeInterpretedFn(fn: RtFunction, ctx: EvalCtx): (...args: number[]) => number {
-  return (...args: number[]) => {
-    const L: Record<string, number> = Object.create(null);
-    const LW: Record<string, number> = Object.create(null);
+  const big = makeWideFn(fn, ctx);
+  return (...args) => low32(big(...args.map((a) => BigInt((a ?? 0) >>> 0))));
+}
+
+/** the same, with arguments and result at their full widths */
+export function makeWideFn(fn: RtFunction, ctx: EvalCtx): (...args: bigint[]) => bigint {
+  return (...args) => {
+    const fctx: EvalCtx = {
+      ...ctx,
+      L: Object.create(null),
+      LW: Object.create(null),
+      LBIG: Object.create(null),
+    };
     fn.inputs.forEach((inp, i) => {
-      L[inp.name] = ((args[i] ?? 0) & maskOf(inp.width)) >>> 0;
-      LW[inp.name] = inp.width;
+      fctx.LW![inp.name] = inp.width;
+      setLocal(fctx, inp.name, args[i] ?? 0n);
     });
-    L[fn.name] = 0;
-    LW[fn.name] = fn.width;
-    const fctx: EvalCtx = { ...ctx, L, LW };
+    fctx.LW![fn.name] = fn.width;
+    setLocal(fctx, fn.name, 0n);
     execFnStmt(fn.body, fctx);
-    return L[fn.name];
+    return fctx.LBIG![fn.name] ?? BigInt(fctx.L![fn.name]);
   };
+}
+
+function setLocal(ctx: EvalCtx, name: string, v: bigint): void {
+  const w = ctx.LW![name];
+  v &= maskB(w);
+  ctx.L![name] = low32(v);
+  if (w > 32) ctx.LBIG![name] = v;
 }
 
 function execFnStmt(s: RtStmt, ctx: EvalCtx): void {
@@ -919,19 +919,23 @@ function execFnStmt(s: RtStmt, ctx: EvalCtx): void {
       for (const st of s.stmts) execFnStmt(st, ctx);
       break;
     case 'if':
-      if (evalExpr(s.cond, ctx) !== 0) execFnStmt(s.then, ctx);
+      if (isTrue(s.cond, ctx)) execFnStmt(s.then, ctx);
       else if (s.else) execFnStmt(s.else, ctx);
       break;
     case 'case': {
       const [cw, cs] = caseCtx(s, ctx);
-      const subj = evalExpr(s.subject, ctx, cw, cs);
+      const wide = caseIsWide(s, ctx);
+      const big = wide ? evalBig(s.subject, ctx, cw, cs) : null;
+      const subj = wide ? 0 : evalExpr(s.subject, ctx, cw, cs);
+      const hit = (e: RtExpr): boolean =>
+        big ? caseMatchBig(s.kind, big, e, ctx, cw, cs) : caseMatches(s.kind, subj, e, ctx, cw, cs);
       let dflt: RtStmt | null = null;
       for (const item of s.items) {
         if (item.exprs === null) {
           dflt = item.body;
           continue;
         }
-        if (item.exprs.some((e) => caseMatches(s.kind, subj, e, ctx, cw, cs))) {
+        if (item.exprs.some(hit)) {
           execFnStmt(item.body, ctx);
           return;
         }
@@ -945,7 +949,7 @@ function execFnStmt(s: RtStmt, ctx: EvalCtx): void {
     case 'for': {
       execFnAssign(s.init.lv, s.init.expr, ctx);
       let guard = 0;
-      while (evalExpr(s.cond, ctx) !== 0) {
+      while (isTrue(s.cond, ctx)) {
         execFnStmt(s.body, ctx);
         execFnAssign(s.step.lv, s.step.expr, ctx);
         if (++guard > 1_000_000) throw new Error('for loop exceeded 1M iterations');
@@ -963,6 +967,28 @@ function execFnStmt(s: RtStmt, ctx: EvalCtx): void {
   }
 }
 
+type FnSel = {
+  type: string;
+  idx?: RtExpr;
+  msb?: RtExpr;
+  lsb?: RtExpr;
+  base?: RtExpr;
+  width?: RtExpr;
+};
+
+/** a select's [low bit, width], the index at its full width; null when the
+ * index is unknown, and a write through it does nothing (LRM 4.2.1) */
+export function selBounds(sel: FnSel, ctx: EvalCtx): [bigint, number] | null {
+  const lo = indexOf(
+    sel.type === 'bit' ? sel.idx! : sel.type === 'part' ? sel.lsb! : sel.base!,
+    ctx,
+  );
+  if (lo === null) return null;
+  if (sel.type === 'bit') return [lo, 1];
+  if (sel.type === 'part') return [lo, Number(evalBig(sel.msb!, ctx).v - lo) + 1];
+  return [lo, evalConst(sel.width!, new Map())];
+}
+
 function execFnAssign(lv: { name: string; sel: unknown }, expr: RtExpr, ctx: EvalCtx): void {
   const L = ctx.L!,
     LW = ctx.LW!;
@@ -970,6 +996,15 @@ function execFnAssign(lv: { name: string; sel: unknown }, expr: RtExpr, ctx: Eva
   if (!(name in L)) throw new Error(`function assigns to non-local: ${name}`);
   const w = LW[name];
   const [aw, as_] = assignCtx(lv as { name: string; sel: unknown }, expr, ctx);
+  if (w > 32 || aw > 32 || hasWide(expr, ctx)) {
+    const r = evalBig(expr, ctx, aw, as_).v;
+    const at: [bigint, number] | null = lv.sel ? selBounds(lv.sel as FnSel, ctx) : [0n, w];
+    if (!at) return;
+    const [lo, sw] = at;
+    const cur = { v: ctx.LBIG?.[name] ?? BigInt(L[name]), x: 0n };
+    setLocal(ctx, name, insertPlanes(cur, w, lo, sw, { v: r, x: 0n }).v);
+    return;
+  }
   const v = evalExpr(expr, ctx, aw, as_) >>> 0;
   const sel = lv.sel as {
     type: string;
@@ -997,6 +1032,12 @@ function execFnAssign(lv: { name: string; sel: unknown }, expr: RtExpr, ctx: Eva
   }
 }
 
+/** an evaluated index as a signed position, as indexOf in wide.ts */
+function position(e: RtExpr, v: number, ctx: EvalCtx): number {
+  const w = selfWidth(e, ctx);
+  return w === 32 || selfSigned(e, ctx) ? signExtend(v, w) : v;
+}
+
 /** Four-state evaluation result: value bits at x positions are 0. */
 export interface VX {
   v: number;
@@ -1018,14 +1059,9 @@ export function eval4(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): VX {
     W = selfWidth(e, ctx);
     S = selfSigned(e, ctx);
   }
-  if (
-    (e.type === 'bin' || e.type === 'un' || e.type === 'cond') &&
-    (containsBigLit(e) || refsBigLocal(e, ctx))
-  ) {
-    // the lookup refuses x/z signals, so the fallback keeps x semantics
-    const r = tryBigLitWide(e, W, ctx);
-    if (r !== null) return { v: r, x: 0 };
-  }
+  if (ctx.konst) {
+    if (containsBigLit(e) || refsBigLocal(e, ctx)) return { v: evalExpr(e, ctx, W, S), x: 0 };
+  } else if (W > 32 || hasWide(e, ctx)) return narrow(evalBig(e, ctx, W, S), W);
   const sx = S === true;
   const m = maskOf(W);
   switch (e.type) {
@@ -1041,7 +1077,6 @@ export function eval4(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): VX {
         return ext4({ v: ctx.L[e.name], x: 0 }, ctx.LW?.[e.name] ?? 32, W, sx);
       const s = ctx.S[e.name];
       if (!s) throw new Error('unknown identifier: ' + e.name);
-      if (s.wide) return { v: evalExpr(e, ctx), x: 0 };
       return ext4({ v: s.value, x: ((s.xmask | s.zmask) & maskOf(s.width)) >>> 0 }, s.width, W, sx);
     }
     case 'sel': {
@@ -1050,10 +1085,20 @@ export function eval4(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): VX {
       const base4 = wide ? { v: 0, x: 0 } : eval4({ type: 'id', name: e.name }, ctx);
       const slice = (lo: VX, w: number): VX => {
         if (lo.x) return { v: 0, x: maskOf(w) }; // x index reads x (LRM)
-        if (wide) return { v: readWideBits(wide, lo.v, w), x: 0 };
+        // bits outside the vector read x (LRM 4.2.1)
+        const width = sig ? sig.width : (ctx.LW?.[e.name] ?? 32);
+        if (lo.v < 0 || lo.v + w > width) {
+          const r = wide ? signalPlanes(sig!) : { v: BigInt(base4.v), x: BigInt(base4.x) };
+          return narrow(slicePlanes(r, width, BigInt(lo.v), w), w);
+        }
+        if (wide) return { v: readWideBits(wide, lo.v, w), x: readWideBits(sig!.wideX!, lo.v, w) };
         return { v: (base4.v >>> lo.v) & maskOf(w), x: (base4.x >>> lo.v) & maskOf(w) };
       };
-      if (e.sel.type === 'bit') return slice(eval4(e.sel.idx, ctx), 1);
+      const at = (i: RtExpr): VX => {
+        const r = eval4(i, ctx);
+        return { v: position(i, r.v, ctx), x: r.x };
+      };
+      if (e.sel.type === 'bit') return slice(at(e.sel.idx), 1);
       if (e.sel.type === 'part') {
         const msb = eval4(e.sel.msb, ctx),
           lsb = eval4(e.sel.lsb, ctx);
@@ -1061,15 +1106,13 @@ export function eval4(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): VX {
         return slice(lsb, msb.v - lsb.v + 1);
       }
       const w = evalConst(e.sel.width, new Map());
-      const base = eval4(e.sel.base, ctx);
-      if (!wide && !base.x && base.v >= 32) return { v: 0, x: 0 }; // match evalExpr
-      return slice(base, w);
+      return slice(at(e.sel.base), w);
     }
     case 'memread': {
       const idx = eval4(e.idx, ctx);
       const mm = ctx.M[e.name];
       if (idx.x) return ext4({ v: 0, x: maskOf(mm.width) }, mm.width, W, sx);
-      const raw = ((mm.data[idx.v - mm.base] ?? 0) & maskOf(mm.width)) >>> 0; // memories 2-state
+      const raw = ((mm.data[position(e.idx, idx.v, ctx) - mm.base] ?? 0) & maskOf(mm.width)) >>> 0; // memories 2-state
       return ext4({ v: raw, x: 0 }, mm.width, W, sx);
     }
     case 'un': {
@@ -1201,8 +1244,12 @@ export function eval4(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): VX {
             if (r.v >= 32) return { v: 0, x: 0 };
             return { v: l.v >>> r.v, x: l.x >>> r.v };
           }
-          if (l.x) return { v: 0, x: m }; // unknown sign bit
-          return { v: ((signExtend(l.v, W) >> Math.min(31, r.v)) & m) >>> 0, x: 0 };
+          // an unknown sign bit shifts in as x, a known one as itself
+          const n = Math.min(31, r.v);
+          return {
+            v: ((signExtend(l.v, W) >> n) & m) >>> 0,
+            x: ((signExtend(l.x, W) >> n) & m) >>> 0,
+          };
         }
       }
       const l = eval4(e.l, ctx, W, S),
@@ -1338,8 +1385,7 @@ export function evalZ(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): { v: nu
     case 'sel':
       return { v: evalExpr(e, ctx), z: zmaskOf(e, ctx) };
     case 'cond': {
-      const c = evalExpr(e.c, ctx);
-      return evalZ(c !== 0 ? e.t : e.f, ctx, W, S);
+      return evalZ(isTrue(e.c, ctx) ? e.t : e.f, ctx, W, S);
     }
     case 'concat': {
       let v = 0,
@@ -1347,8 +1393,8 @@ export function evalZ(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): { v: nu
       for (const p of e.parts) {
         const w = selfWidth(p, ctx);
         const r = evalZ(p, ctx);
-        v = (((v << w) >>> 0) | (r.v & maskOf(w))) >>> 0;
-        z = (((z << w) >>> 0) | (r.z & maskOf(w))) >>> 0;
+        v = (shl(v, w) | (r.v & maskOf(w))) >>> 0;
+        z = (shl(z, w) | (r.z & maskOf(w))) >>> 0;
       }
       return { v, z };
     }
@@ -1400,6 +1446,8 @@ type WideNode = {
   unsized?: boolean;
   uwidth?: number;
   wideWords?: number[];
+  wideX?: number[];
+  wideZ?: number[];
   name?: string;
   op?: string;
   e?: RtExpr;
@@ -1526,7 +1574,7 @@ function wideVal(e: RtExpr, W: bigint, sgn: boolean, lookup?: WideLookup): bigin
       const f = (node as { fill?: string }).fill;
       if (f === '0') return 0n;
       if (f === '1') return (1n << W) - 1n;
-      if (node.xmask || node.zmask) return null;
+      if (node.xmask || node.zmask || node.wideX || node.wideZ) return null;
       const ow = BigInt(wideSelfWidth(e, lookup) ?? 32);
       let raw: bigint;
       if (node.wideWords) {
