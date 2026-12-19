@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+`@owaveform/grammar`, `kernel` and `synth` move to 0.2.0 with this work; it
+is not on npm yet.
+
 - **Arithmetic past 32 bits** (D22). Signals, memory words, function
   arguments and every operator work at any width, with x-propagation, checked
   bit for bit against Icarus by a new fuzzer mode. Wide signals are now
