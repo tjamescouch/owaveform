@@ -126,6 +126,28 @@ button.ghost:hover {
 #status.err {
   color: var(--pink);
 }
+/* on a wide screen the menu is simply part of the header, in reading order:
+   examples and cycles before RUN, the rest after it */
+#more {
+  display: contents;
+}
+header .first {
+  order: 1;
+}
+#run {
+  order: 2;
+}
+#more > button {
+  order: 3;
+}
+#status {
+  order: 4;
+}
+#tabs,
+#menuBtn,
+#touchBar {
+  display: none;
+}
 /* ---------- main split ---------- */
 main {
   flex: 1;
@@ -234,6 +256,9 @@ main {
   background: var(--panel);
   font-size: 12px;
 }
+#readout {
+  display: contents;
+}
 #measure .lbl {
   color: var(--faint);
   font-size: 10px;
@@ -278,7 +303,7 @@ main {
   will-change: transform;
 }
 .sigRow {
-  height: 28px;
+  height: var(--lane, 28px);
   display: flex;
   align-items: center;
   gap: 8px;
@@ -296,6 +321,7 @@ main {
   font-size: 10px;
 }
 .sigRow .val {
+  white-space: nowrap;
   margin-left: auto;
   color: var(--dim);
   cursor: pointer;
@@ -340,6 +366,12 @@ main {
     0 0 4px #000,
     0 0 8px #000;
 }
+/* a marker's letter, on the time ruler above its line */
+#labels .mkLbl {
+  top: 14px;
+  color: var(--pink);
+  font-weight: 700;
+}
 .ruleLbl {
   position: absolute;
   top: 2px;
@@ -363,91 +395,6 @@ main {
     transition: none !important;
   }
 }
-/* ---------- phones and narrow windows: stack the panes ---------- */
-@media (max-width: 760px) {
-  .tagline {
-    display: none;
-  }
-  header {
-    flex-wrap: wrap;
-    gap: 8px 10px;
-    padding: 8px 10px;
-  }
-  header button {
-    padding: 8px 12px; /* touch targets */
-  }
-  #status {
-    min-width: 0;
-    flex: 1 1 100%;
-    text-align: left;
-    order: 99;
-  }
-  #status:empty {
-    display: none;
-  }
-  #examples {
-    max-width: 34vw;
-  }
-  main {
-    flex-direction: column;
-  }
-  #editorPane {
-    width: 100% !important; /* the dragbar sets height here, not width */
-    max-width: none;
-    min-width: 0;
-    height: 42vh;
-    min-height: 120px;
-    max-height: 75vh;
-    border-right: none;
-    border-bottom: 1px solid var(--line);
-  }
-  .paneHead .k {
-    display: none;
-  }
-  #dragbar {
-    width: auto;
-    height: 18px;
-    cursor: row-resize;
-    position: relative;
-    border-bottom: 1px solid var(--line);
-    background: var(--panel);
-  }
-  #dragbar::after {
-    /* a visible grip, since on touch this is the resize handle */
-    content: '';
-    position: absolute;
-    left: 50%;
-    top: 50%;
-    width: 44px;
-    height: 4px;
-    border-radius: 2px;
-    background: var(--faint);
-    transform: translate(-50%, -50%);
-  }
-  #gutter {
-    width: 128px;
-  }
-  #measure {
-    gap: 10px;
-    padding: 6px 10px;
-    font-size: 11px;
-  }
-  #measure .hint {
-    display: none;
-  }
-  #tCursor,
-  #tMarker,
-  #tDelta {
-    min-width: 0;
-  }
-  #markerPanel {
-    right: 6px;
-    bottom: 6px;
-    max-width: 60vw;
-    overflow: auto;
-  }
-}
-
 /* ---------- phase 3: gutter tree, filter, markers ---------- */
 #gutterHead {
   padding: 4px 8px;
@@ -614,4 +561,277 @@ main {
 }
 #examples:focus-visible {
   outline: 1px solid var(--blue);
+}
+
+/* ---------- phones: one thing at a time ----------
+   Narrow, or a phone on its side. WAVE or CODE fills the screen, everything
+   used now and then is behind the menu, and the controls sit under the thumb.
+   main.ts holds the same query. */
+@media (max-width: 760px), (max-height: 500px) {
+  body {
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
+  }
+  header {
+    position: relative;
+    z-index: 5;
+    gap: 8px;
+    padding: 5px 8px;
+  }
+  .wordmark,
+  .tagline,
+  header #fit,
+  #dragbar,
+  #dragMode,
+  #measure .lbl,
+  #measure .hint,
+  #markerPanel,
+  .paneHead,
+  .spacer,
+  #measure .none,
+  .sigRow .w {
+    display: none;
+  }
+  button,
+  #examples,
+  input[type='number'] {
+    min-height: 36px;
+    touch-action: manipulation;
+  }
+  /* below 16px iOS zooms the whole page when a field takes focus */
+  select,
+  input {
+    font-size: 16px !important;
+  }
+  #tabs {
+    display: flex;
+    margin-right: auto;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    overflow: hidden;
+  }
+  #tabs button {
+    background: transparent;
+    color: var(--dim);
+    border-radius: 0;
+    font-weight: 500;
+  }
+  body[data-view='wave'] #tabs [data-view='wave'],
+  body[data-view='code'] #tabs [data-view='code'] {
+    background: var(--panel2);
+    color: var(--blue);
+  }
+  #menuBtn {
+    display: block;
+    order: 3;
+    padding: 6px 12px;
+  }
+  #more {
+    display: none;
+    position: absolute;
+    top: 100%;
+    right: 8px;
+    width: min(300px, calc(100vw - 16px));
+    padding: 12px;
+    gap: 10px;
+    flex-direction: column;
+    background: var(--panel2);
+    border: 1px solid var(--line);
+    border-radius: 0 0 8px 8px;
+    box-shadow: 0 8px 24px #000a;
+  }
+  #more.open {
+    display: flex;
+  }
+  #more .ctrl {
+    justify-content: space-between;
+  }
+  #more .ctrl > :last-child {
+    width: 180px;
+  }
+  /* the status says its piece and goes; trouble stays until it is tapped */
+  #status {
+    position: absolute;
+    top: calc(100% + 8px);
+    left: 50%;
+    transform: translateX(-50%);
+    width: max-content;
+    max-width: calc(100vw - 24px);
+    padding: 6px 12px;
+    text-align: center;
+    background: var(--panel2);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.2s;
+  }
+  #status.err[data-fresh],
+  #status[data-fresh] {
+    opacity: 1;
+  }
+  #status.err[data-fresh] {
+    pointer-events: auto;
+  }
+  /* the panel under the code already says it, with the line */
+  body:has(#parseErr.show) #status {
+    display: none;
+  }
+
+  body[data-view='wave'] #editorPane,
+  body[data-view='code'] #wavePane {
+    display: none;
+  }
+  #editorPane {
+    width: 100% !important;
+    max-width: none;
+    border: none;
+  }
+  #console {
+    max-height: 30vh;
+  }
+
+  #gutter {
+    width: 128px;
+  }
+  #gutterHead {
+    height: 33px; /* the ruler's height, whatever the font */
+  }
+  #sigFilter {
+    height: 24px;
+    padding: 0 8px;
+  }
+  #sigFilter::placeholder {
+    font-size: 10px;
+  }
+  #measure {
+    order: 1;
+    gap: 10px;
+    padding: 5px 8px calc(5px + env(safe-area-inset-bottom));
+    border: none;
+    border-top: 1px solid var(--line);
+    white-space: nowrap;
+  }
+  /* two lines: the time at the cursor, over its distance from the last marker (whose own
+     letter is on the ruler) */
+  #readout {
+    display: flex;
+    flex-direction: column;
+    line-height: 1.5;
+  }
+  #readout > span:has(#tMarker) {
+    display: none;
+  }
+  #tDelta::before {
+    content: '\394  ';
+    color: var(--faint);
+  }
+  #tCursor,
+  #tMarker,
+  #tDelta {
+    min-width: 0;
+  }
+  #touchBar {
+    display: flex;
+    gap: 6px;
+    margin-left: auto;
+    flex: none;
+  }
+  #touchBar button {
+    min-width: 40px;
+    min-height: 40px;
+    padding: 0 9px;
+    font-size: 11px;
+    font-weight: 500;
+    letter-spacing: 0.04em;
+    background: var(--panel2);
+    color: var(--ink);
+    border: 1px solid var(--line);
+  }
+  #touchBar [data-do='prev'],
+  #touchBar [data-do='next'] {
+    font-size: 20px;
+  }
+  #touchBar .leave {
+    display: none;
+  }
+
+  /* focus: the traces get the whole screen. Names float over them and let
+     fingers through; the controls shrink to one floating strip; both fade
+     while the view is moving */
+  body.focus header {
+    display: none;
+  }
+  body.focus #wavePane {
+    position: relative;
+  }
+  .overlay #canvasWrap {
+    width: 100%;
+  }
+  .overlay #gutter {
+    position: absolute;
+    inset: 0 auto 0 0;
+    z-index: 2;
+    width: auto;
+    max-width: 45vw;
+    border: none;
+    background: none;
+    pointer-events: none;
+    transition: opacity 0.15s;
+  }
+  .overlay #gutterHead {
+    display: none;
+  }
+  .overlay #gutterScroll {
+    position: relative; /* so the column is as wide as its longest name */
+    top: 33px;
+  }
+  .overlay .sigRow {
+    border: none;
+    width: max-content;
+    max-width: 100%;
+    padding-right: 4px;
+    background: linear-gradient(90deg, rgba(11, 14, 19, 0.92) 80%, transparent);
+  }
+  .overlay .sigRow.sel {
+    background: linear-gradient(90deg, rgba(29, 39, 61, 0.95) 80%, transparent);
+  }
+  .overlay .sigRow .dot {
+    display: none;
+  }
+  .overlay .sigRow .val {
+    margin-left: 0;
+    color: var(--ink);
+  }
+  body.focus #measure {
+    position: absolute;
+    z-index: 4;
+    right: 8px;
+    bottom: calc(8px + env(safe-area-inset-bottom));
+    max-width: calc(100% - 16px);
+    padding: 5px 5px 5px 12px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: rgba(16, 20, 27, 0.82);
+    transition: opacity 0.15s;
+  }
+  body.focus #measure [data-do='fit'],
+  body.focus #touchBar .enter {
+    display: none;
+  }
+  body.focus #touchBar .leave {
+    display: inline;
+  }
+  .overlay.moving #gutter {
+    opacity: 0.25;
+  }
+  body.focus #wavePane:has(.moving) #measure {
+    opacity: 0.25;
+  }
+}
+@supports (-webkit-touch-callout: none) {
+  @media (max-width: 760px), (max-height: 500px) {
+    #editor .cm-editor {
+      font-size: 16px; /* iOS only: the same zoom, for the editor */
+    }
+  }
 }

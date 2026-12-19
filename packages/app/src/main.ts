@@ -73,10 +73,73 @@ window.addEventListener('hashchange', () => {
   run();
 });
 
+let statusTimer: ReturnType<typeof setTimeout> | undefined;
 function setStatus(msg: string, cls?: string): void {
   statusEl.textContent = msg;
   statusEl.className = cls || '';
+  // phones show the status as a note over the page: good news goes by itself
+  statusEl.dataset.fresh = '';
+  clearTimeout(statusTimer);
+  if (cls !== 'err') statusTimer = setTimeout(() => delete statusEl.dataset.fresh, 2200);
 }
+statusEl.addEventListener('click', () => delete statusEl.dataset.fresh);
+
+/* ---------- phones: one thing at a time (style.css has the same query) ---------- */
+// jsdom (boot.test) has no matchMedia; a stub that never matches is fine there
+const phone =
+  typeof window.matchMedia === 'function'
+    ? window.matchMedia('(max-width: 760px), (max-height: 500px)')
+    : ({ matches: false } as MediaQueryList);
+waveView.stretchLanes = phone.matches;
+const moreEl = document.getElementById('more')!,
+  menuBtn = document.getElementById('menuBtn')!;
+
+function setMenu(open: boolean): void {
+  moreEl.classList.toggle('open', open);
+  menuBtn.setAttribute('aria-expanded', String(open));
+}
+
+/** Which pane fills a phone's screen. Wide screens show both regardless. */
+function setView(view: 'wave' | 'code'): void {
+  document.body.dataset.view = view;
+  document
+    .querySelectorAll('#tabs button')
+    .forEach((b) =>
+      b.setAttribute('aria-pressed', String((b as HTMLElement).dataset.view === view)),
+    );
+  if (view === 'code') setFocus(false);
+  waveView.resize();
+}
+
+/** Nothing on the screen but the waveform. */
+function setFocus(on: boolean): void {
+  if (on === document.body.classList.contains('focus')) return;
+  document.body.classList.toggle('focus', on);
+  setMenu(false);
+  waveView.setFocus(on);
+  // hides the browser's own bars where that is allowed (not on an iPhone)
+  if (on) document.documentElement.requestFullscreen?.().catch(() => {});
+  else if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+}
+
+document
+  .querySelectorAll('#tabs button')
+  .forEach((b) =>
+    b.addEventListener('click', () => setView((b as HTMLElement).dataset.view as 'wave' | 'code')),
+  );
+menuBtn.addEventListener('click', () => setMenu(!moreEl.classList.contains('open')));
+// a menu that did its job, or was tapped away from, closes
+moreEl.addEventListener('click', (e) => {
+  if ((e.target as HTMLElement).closest('button')) setMenu(false);
+});
+moreEl.addEventListener('change', () => setMenu(false));
+document.addEventListener('pointerdown', (e) => {
+  if (!(e.target as HTMLElement).closest('header')) setMenu(false);
+});
+waveView.onFocusToggle = () => setFocus(!document.body.classList.contains('focus'));
+document.addEventListener('fullscreenchange', () => {
+  if (!document.fullscreenElement) setFocus(false); // left with the system's back gesture
+});
 
 /* ---------- live lint ---------- */
 let lintTimer: ReturnType<typeof setTimeout> | undefined;
@@ -119,6 +182,7 @@ function run(): void {
       : '';
     errEl.textContent = 'parse error' + loc + '\n' + err.message;
     errEl.className = 'show';
+    setView('code'); // where the error is
     setStatus('PARSE ERROR', 'err');
     if (err.location) {
       editor.setDiagnostics([
@@ -157,6 +221,7 @@ function run(): void {
       width: design.signals.get(n)!.width,
       isClk: n === sim.clkName,
     }));
+    setView('wave');
     waveView.setData({ changes: sim.changes, steps: sim.steps, timeAxis: 'cycles' }, sigs);
     if (sim.output.length) {
       consoleEl.textContent = sim.output.join('\n');
@@ -179,6 +244,7 @@ function run(): void {
   } catch (err: any) {
     errEl.textContent = 'elaboration/simulation error:\n' + err.message;
     errEl.className = 'show';
+    setView('code');
     setStatus('SIM ERROR', 'err');
   }
 }
@@ -268,6 +334,7 @@ function displayVcd(name: string, doc: VcdDoc): void {
   if (doc.vars.length === 0) {
     errEl.textContent = `no $var declarations found in ${name}`;
     errEl.className = 'show';
+    setView('code');
     setStatus('VCD ERROR', 'err');
     return;
   }
@@ -276,6 +343,7 @@ function displayVcd(name: string, doc: VcdDoc): void {
     width: Math.min(v.width, 32),
     isClk: /(^|[._])(clk|clock)$/i.test(v.name),
   }));
+  setView('wave');
   waveView.setData({ changes: doc.changes, steps: doc.endTime + 1, timeAxis: 'time' }, sigs);
   const ts = doc.timescale ? ` @ ${doc.timescale.value}${doc.timescale.unit}` : '';
   const notes: string[] = [];
@@ -343,15 +411,8 @@ hooks.__owaveformSetSource = (text: string) => editor.setValue(text);
 hooks.__owaveformGetSource = () => editor.getValue();
 
 /* ---------- pane resize ---------- */
-// pointer events so the divider also drags on touch; below 760px the
-// panes stack (style.css) and the divider moves the editor's HEIGHT
 const dragbar = document.getElementById('dragbar')!,
   editorPane = document.getElementById('editorPane')!;
-// jsdom (boot.test) has no matchMedia; a stub that never stacks is fine there
-const stacked =
-  typeof window.matchMedia === 'function'
-    ? window.matchMedia('(max-width: 760px)')
-    : ({ matches: false } as MediaQueryList);
 let resizing = false;
 dragbar.addEventListener('pointerdown', (e) => {
   resizing = true;
@@ -368,22 +429,14 @@ dragbar.addEventListener('pointerup', (e) => {
 });
 dragbar.addEventListener('pointermove', (e) => {
   if (!resizing) return;
-  if (stacked.matches) {
-    const top = editorPane.getBoundingClientRect().top;
-    const h = Math.max(120, Math.min(window.innerHeight * 0.75, e.clientY - top));
-    editorPane.style.height = h + 'px';
-  } else {
-    editorPane.style.width = Math.max(260, Math.min(window.innerWidth * 0.6, e.clientX)) + 'px';
-  }
+  editorPane.style.width = Math.max(260, Math.min(window.innerWidth * 0.6, e.clientX)) + 'px';
   waveView.resize();
 });
-const onLayoutFlip = () => {
-  // a size set for one orientation is wrong for the other
-  editorPane.style.width = '';
-  editorPane.style.height = '';
+phone.addEventListener?.('change', () => {
+  if (!phone.matches) setFocus(false);
+  waveView.stretchLanes = phone.matches;
   waveView.resize();
-};
-if (stacked.addEventListener) stacked.addEventListener('change', onLayoutFlip);
+});
 window.addEventListener('resize', () => waveView.resize());
 
 /* ---------- PWA (offline shell) ---------- */

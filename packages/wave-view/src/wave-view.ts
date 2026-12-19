@@ -10,6 +10,10 @@
  * a Δ table, and keyboard: ←/→ pan, +/- zoom, n/p transition jump on the
  * selected signal, m marker, f fit.
  *
+ * Touch: a tap reads the values there and selects the lane, the cursor drags,
+ * one finger pans and two zoom; the buttons in #measure stand in for the keys.
+ * setFocus() floats the signal names over the traces so these get the width.
+ *
  * The component builds its own DOM inside the container; ids/classes are
  * styled by the app stylesheet.
  */
@@ -44,7 +48,8 @@ export interface WaveSession {
   colors: Record<string, number>;
   order: Record<string, number>;
   markers: { name: string; t: number }[];
-  view: { x0: number; pps: number; yOff: number };
+  /** fit: the view shows the whole run, and keeps doing so when resized */
+  view: { x0: number; pps: number; yOff: number; fit?: boolean };
   selected: string | null;
 }
 
@@ -64,6 +69,7 @@ const X_CSS = '#ff6b6b';
 export const PALETTE = [0x4fe3a3, 0x86aeff, 0xff5d7e, 0xc792ea, 0xffd166, 0x4dd0e1, 0xf78c6c];
 const MARKER_NAMES = 'ABCDEFGH';
 const LANE_PX = 28,
+  LANE_MAX_PX = 60,
   AMP = 0.62;
 /** header band above the lanes: matches #gutterHead height so gutter rows and
  * traces stay aligned; the time ruler renders in this strip */
@@ -84,7 +90,11 @@ export class WaveView {
   private selected: string | null = null;
   private markers: { name: string; t: number }[] = [];
 
-  private view = { x0: 0, pps: 24, yOff: 0 };
+  private view: WaveSession['view'] = { x0: 0, pps: 24, yOff: 0, fit: true };
+  private focused = false;
+  private lanePx = LANE_PX;
+  /** let a few signals grow to fill a tall screen (phones) */
+  stretchLanes = false;
   private cursorStep: number | null = null;
 
   // DOM
@@ -102,6 +112,8 @@ export class WaveView {
   private dragMode: 'pan' | 'zoom' = 'pan';
   /** notified after any user change to session state (markers, radix, …) */
   onSessionChange: (() => void) | null = null;
+  /** the focus button was pressed; the host hides its own chrome and calls setFocus */
+  onFocusToggle: (() => void) | null = null;
 
   // GL
   private renderer: THREE.WebGLRenderer;
@@ -135,9 +147,18 @@ export class WaveView {
           <button type="button" data-mode="pan" class="on" title="drag moves the view">PAN</button>
           <button type="button" data-mode="zoom" title="drag selects a range to zoom into (shift-drag: other mode)">ZOOM</button>
         </span>
-        <span><span class="lbl">CURSOR </span><span id="tCursor">—</span></span>
-        <span><span class="lbl">MARKER </span><span id="tMarker">—</span></span>
-        <span><span class="lbl">&Delta; </span><span id="tDelta">—</span></span>
+        <span id="readout">
+          <span><span class="lbl">CURSOR </span><span id="tCursor">—</span></span>
+          <span><span class="lbl">MARKER </span><span id="tMarker">—</span></span>
+          <span><span class="lbl">&Delta; </span><span id="tDelta">—</span></span>
+        </span>
+        <span id="touchBar">
+          <button type="button" data-do="prev" aria-label="Previous edge of the selected signal">&#8249;</button>
+          <button type="button" data-do="next" aria-label="Next edge of the selected signal">&#8250;</button>
+          <button type="button" data-do="mark" aria-label="Set or remove a marker at the cursor">MARK</button>
+          <button type="button" data-do="fit" aria-label="Fit the whole run">FIT</button>
+          <button type="button" data-do="focus" aria-label="Only the waveform" aria-pressed="false"><span class="enter">FOCUS</span><span class="leave">&#10005;</span></button>
+        </span>
         <span class="hint">wheel: zoom &middot; drag: pan/zoom &middot; click: marker &middot; n/p: next edge &middot; m: mark &middot; f: fit</span>
       </div>
       <div id="waveBody">
@@ -174,6 +195,19 @@ export class WaveView {
       }),
     );
 
+    const acts: Record<string, () => void> = {
+      prev: () => this.jumpEdge(-1),
+      next: () => this.jumpEdge(1),
+      mark: () => {
+        if (this.cursorStep != null) this.addMarkerAt(this.cursorStep);
+      },
+      fit: () => this.fit(),
+      focus: () => this.onFocusToggle?.(),
+    };
+    container
+      .querySelectorAll('#touchBar button')
+      .forEach((b) => b.addEventListener('click', acts[(b as HTMLElement).dataset.do!]));
+
     this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
     this.renderer.setClearColor(0x0b0e13, 1);
     this.wrap.insertBefore(this.renderer.domElement, this.labelsEl);
@@ -204,14 +238,58 @@ export class WaveView {
   fit(): void {
     if (!this.data) return;
     const { w } = this.canvasSize();
-    this.view.x0 = 0;
-    this.view.pps = Math.max(1e-6, (w - 10) / this.data.steps);
+    const left = this.namesWidth();
+    this.view.pps = Math.max(1e-6, (w - left - 10) / this.data.steps);
+    this.view.x0 = -left / this.view.pps;
     this.view.yOff = 0;
+    this.view.fit = true;
     this.applyView();
   }
 
+  /** The container changed size. A fitted view is fitted again. */
   resize(): void {
+    if (this.view.fit) {
+      const y = this.view.yOff;
+      this.fit();
+      this.view.yOff = y;
+    }
+    this.clampX();
+    this.view.yOff = this.clampY(this.view.yOff);
     this.applyView();
+  }
+
+  /** Let the names float over the traces instead of taking width from them.
+   * Nothing on screen moves: the canvas grows to the left, under the names. */
+  setFocus(on: boolean): void {
+    if (on === this.focused) return;
+    const before = this.wrap.getBoundingClientRect().left;
+    this.focused = on;
+    this.wrap.parentElement!.classList.toggle('overlay', on);
+    const btn = this.wrap.closest('#waveBody')!.parentElement!.querySelector('[data-do=focus]')!;
+    btn.setAttribute('aria-pressed', String(on));
+    this.view.x0 += (this.wrap.getBoundingClientRect().left - before) / this.view.pps;
+    this.resize();
+  }
+
+  private sizeLanes(h: number): void {
+    const room = (h - HEADER_PX - this.stripHeight()) / Math.max(1, this.rows.length);
+    const px = this.stretchLanes
+      ? Math.max(LANE_PX, Math.min(LANE_MAX_PX, Math.floor(room)))
+      : LANE_PX;
+    if (px === this.lanePx) return;
+    this.lanePx = px;
+    this.gutterScroll.style.setProperty('--lane', px + 'px');
+    this.view.yOff = this.clampY(this.view.yOff);
+  }
+
+  /** px at the bottom of the canvas that the floating controls cover */
+  private stripHeight(): number {
+    return this.focused ? 72 : 0;
+  }
+
+  /** px of the canvas that floating names cover */
+  private namesWidth(): number {
+    return this.focused ? this.gutterEl.offsetWidth : 0;
   }
 
   getSession(): WaveSession {
@@ -301,8 +379,8 @@ export class WaveView {
     const { w, h } = this.canvasSize();
     const viewW = w > 0 ? w / this.view.pps : data.steps;
     const ppsBucket = Math.round(Math.log2(this.view.pps) * 3);
-    const laneFirst = Math.max(0, Math.floor(this.view.yOff / LANE_PX));
-    const laneLast = Math.min(this.rows.length - 1, Math.ceil((this.view.yOff + h) / LANE_PX));
+    const laneFirst = Math.max(0, Math.floor(this.view.yOff / this.lanePx));
+    const laneLast = Math.min(this.rows.length - 1, Math.ceil((this.view.yOff + h) / this.lanePx));
     const b = this.built;
     const inside =
       b.rev === this.rev &&
@@ -441,6 +519,7 @@ export class WaveView {
 
   private applyView(): void {
     const { w, h } = this.canvasSize();
+    this.sizeLanes(h);
     if (w === 0 || h === 0) {
       // headless / zero-size: keep model state consistent, skip GL work
       this.updateLabels();
@@ -454,8 +533,8 @@ export class WaveView {
     const v = this.view;
     this.camera.left = v.x0;
     this.camera.right = v.x0 + w / v.pps;
-    this.camera.top = (HEADER_PX - v.yOff) / LANE_PX;
-    this.camera.bottom = this.camera.top - h / LANE_PX;
+    this.camera.top = (HEADER_PX - v.yOff) / this.lanePx;
+    this.camera.bottom = this.camera.top - h / this.lanePx;
     this.camera.updateProjectionMatrix();
     this.gutterScroll.style.transform = `translateY(${-v.yOff}px)`;
     this.renderer.render(this.scene, this.camera);
@@ -466,7 +545,7 @@ export class WaveView {
     return (s - this.view.x0) * this.view.pps;
   }
   private laneToPx(l: number): number {
-    return l * LANE_PX - this.view.yOff + HEADER_PX;
+    return l * this.lanePx - this.view.yOff + HEADER_PX;
   }
 
   private updateLabels(): void {
@@ -486,9 +565,16 @@ export class WaveView {
         d.textContent = this.axis === 'cycles' ? String((s / 2) | 0) : String(s);
         this.labelsEl.appendChild(d);
       }
+      for (const m of this.markers) {
+        const d = document.createElement('div');
+        d.className = 'ruleLbl mkLbl';
+        d.style.left = this.stepToPx(m.t) + 3 + 'px';
+        d.textContent = m.name;
+        this.labelsEl.appendChild(d);
+      }
       for (const lbl of this.builtLabels) {
         const yPix = this.laneToPx(lbl.lane + 0.5);
-        if (yPix < -LANE_PX || yPix > h + LANE_PX) continue;
+        if (yPix < -this.lanePx || yPix > h + this.lanePx) continue;
         const x0 = Math.max(this.stepToPx(lbl.a), 0),
           x1 = Math.min(this.stepToPx(lbl.b), w);
         if (x1 - x0 > 34 && used < 400) {
@@ -549,9 +635,7 @@ export class WaveView {
       (el.querySelector('.dot') as HTMLElement).style.background =
         '#' + this.sigColor(sig).toString(16).padStart(6, '0');
       el.addEventListener('click', () => {
-        this.selected = sig.name;
-        this.gutterScroll.querySelectorAll('.sigRow.sel').forEach((e) => e.classList.remove('sel'));
-        el.classList.add('sel');
+        this.select(sig.name);
         this.wrap.focus();
       });
       el.querySelector('.dot')!.addEventListener('click', (e) => {
@@ -584,6 +668,13 @@ export class WaveView {
       this.gutterScroll.appendChild(el);
     });
     this.refreshGutterValues();
+  }
+
+  private select(name: string): void {
+    this.selected = name;
+    this.gutterScroll
+      .querySelectorAll('.sigRow')
+      .forEach((e) => e.classList.toggle('sel', (e as HTMLElement).dataset.sig === name));
   }
 
   private reorder(from: string, before: string): void {
@@ -622,10 +713,14 @@ export class WaveView {
 
   private refreshMeasure(): void {
     const last = this.markers[this.markers.length - 1];
-    this.tCursorEl.textContent = this.cursorStep != null ? fmtT(this.cursorStep, this.axis) : '—';
-    this.tMarkerEl.textContent = last ? `${last.name}: ${fmtT(last.t, this.axis)}` : '—';
-    this.tDeltaEl.textContent =
-      this.cursorStep != null && last ? fmtDelta(this.cursorStep - last.t, this.axis) : '—';
+    const show = (el: HTMLElement, text: string | null) => {
+      el.textContent = text ?? '—';
+      el.classList.toggle('none', text === null);
+    };
+    const t = this.cursorStep;
+    show(this.tCursorEl, t != null ? fmtT(t, this.axis) : null);
+    show(this.tMarkerEl, last ? `${last.name}: ${fmtT(last.t, this.axis)}` : null);
+    show(this.tDeltaEl, t != null && last ? fmtDelta(t - last.t, this.axis) : null);
   }
 
   private refreshMarkerPanel(): void {
@@ -702,15 +797,21 @@ export class WaveView {
     // claiming the gesture
     this.wrap.style.touchAction = 'none';
     const pointers = new Map<number, { x: number; y: number }>();
-    let pinchDist = 0;
+    let pinchDist = 0,
+      pinchX = 0,
+      scrub = false; // a finger that came down on the cursor moves it
+    const GRAB = 22, // px either side of the cursor a finger can take hold of
+      SLOP = 8; // px a tapping finger may wander
+    const moving = (on: boolean) => this.wrap.parentElement!.classList.toggle('moving', on);
     this.wrap.addEventListener('pointerdown', (e) => {
       pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
       if (pointers.size === 2) {
         // the second finger ends the drag and starts the pinch
-        dragging = false;
+        dragging = scrub = false;
         this.dragSel.hidden = true;
         const [a, b] = [...pointers.values()];
         pinchDist = Math.hypot(a.x - b.x, a.y - b.y);
+        pinchX = (a.x + b.x) / 2;
         return;
       }
       dragging = true;
@@ -719,27 +820,36 @@ export class WaveView {
       dragY = e.clientY;
       // shift-drag temporarily uses the other mode
       zoomDrag = (this.dragMode === 'zoom') !== e.shiftKey;
+      const r = this.wrap.getBoundingClientRect();
+      scrub =
+        e.pointerType === 'touch' &&
+        this.cursorStep != null &&
+        Math.abs(this.stepToPx(this.cursorStep) - (e.clientX - r.left)) < GRAB;
       this.wrap.focus();
     });
     const release = (e: PointerEvent) => {
       pointers.delete(e.pointerId);
       if (pointers.size > 0) return; // a pinch finger lifted
-      if (dragging && this.data) {
+      moving(false);
+      if (dragging && this.data && e.type !== 'pointercancel') {
         if (!moved) {
-          this.addMarkerAt(this.snapStep(e.clientX));
-        } else if (zoomDrag) {
+          if (e.pointerType === 'touch') this.tapAt(e.clientX, e.clientY);
+          else this.addMarkerAt(this.snapStep(e.clientX));
+        } else if (zoomDrag && !scrub) {
           this.dragSel.hidden = true;
           const a = this.snapStep(Math.min(startX, e.clientX));
           const b = this.snapStep(Math.max(startX, e.clientX));
           if (b - a >= 1 && Math.abs(e.clientX - startX) > 5) {
             const { w } = this.canvasSize();
-            this.view.pps = Math.min(400, (w - 10) / (b - a));
-            this.view.x0 = a;
+            this.view.pps = Math.min(400, (w - this.namesWidth() - 10) / (b - a));
+            this.view.x0 = a - this.namesWidth() / this.view.pps;
+            this.view.fit = false;
             this.applyView();
           }
         }
       }
-      dragging = false;
+      this.dragSel.hidden = true;
+      dragging = scrub = false;
     };
     window.addEventListener('pointerup', release);
     window.addEventListener('pointercancel', release);
@@ -754,8 +864,15 @@ export class WaveView {
         const d = Math.hypot(a.x - b.x, a.y - b.y);
         if (this.data && pinchDist > 0 && d > 0) {
           const r = this.wrap.getBoundingClientRect();
-          const mx = (a.x + b.x) / 2 - r.left;
-          this.zoomAt(this.view.x0 + mx / this.view.pps, d / pinchDist, mx);
+          const mid = (a.x + b.x) / 2;
+          // what was under the fingers stays under them, so a pinch pans too
+          this.zoomAt(
+            this.view.x0 + (pinchX - r.left) / this.view.pps,
+            d / pinchDist,
+            mid - r.left,
+          );
+          pinchX = mid;
+          moving(true);
         }
         pinchDist = d;
         return;
@@ -763,8 +880,11 @@ export class WaveView {
       if (dragging) {
         const dx = e.clientX - dragX,
           dy = e.clientY - dragY;
-        if (Math.abs(dx) + Math.abs(dy) > 3) moved = true;
-        if (zoomDrag) {
+        if (!moved && Math.abs(dx) + Math.abs(dy) <= (e.pointerType === 'touch' ? SLOP : 3)) return;
+        moved = true;
+        if (scrub) {
+          this.setCursor(this.snapStep(e.clientX));
+        } else if (zoomDrag) {
           if (moved) {
             const r = this.wrap.getBoundingClientRect();
             const left = Math.min(startX, e.clientX) - r.left;
@@ -774,24 +894,22 @@ export class WaveView {
             this.dragSel.style.width = width + 'px';
           }
         } else {
-          this.view.x0 -= dx / this.view.pps;
+          this.panX(-dx / this.view.pps);
           this.view.yOff = this.clampY(this.view.yOff - dy);
           this.applyView();
+          if (e.pointerType === 'touch') moving(true);
         }
         dragX = e.clientX;
         dragY = e.clientY;
       }
     });
     this.wrap.addEventListener('pointermove', (e) => {
-      if (!this.data || pointers.size === 2) return;
-      this.cursorStep = this.snapStep(e.clientX);
-      this.positionCursor();
-      this.refreshMeasure();
-      this.refreshGutterValues();
-      this.refreshMarkerPanel();
-      this.renderer.render(this.scene, this.camera);
+      // a mouse carries the cursor with it; a finger puts it somewhere
+      if (!this.data || e.pointerType === 'touch') return;
+      this.setCursor(this.snapStep(e.clientX));
     });
-    this.wrap.addEventListener('pointerleave', () => {
+    this.wrap.addEventListener('pointerleave', (e) => {
+      if (e.pointerType === 'touch') return; // a lifted finger leaves the values up
       if (this.cursorLine) this.cursorLine.visible = false;
       this.cursorStep = null;
       this.refreshMeasure();
@@ -837,6 +955,59 @@ export class WaveView {
     this.gutterEl.addEventListener('pointercancel', gutterEnd);
   }
 
+  private setCursor(t: number): void {
+    this.cursorStep = t;
+    this.positionCursor();
+    this.refreshMeasure();
+    this.refreshGutterValues();
+    this.refreshMarkerPanel();
+    this.renderer.render(this.scene, this.camera);
+  }
+
+  /** A finger tap: read every value there, and select the lane under it. */
+  private tapAt(clientX: number, clientY: number): void {
+    const r = this.wrap.getBoundingClientRect();
+    const px = clientX - r.left;
+    const mark = this.markers.find((m) => Math.abs(this.stepToPx(m.t) - px) < 12);
+    const row = this.rows[Math.floor((clientY - r.top - HEADER_PX + this.view.yOff) / this.lanePx)];
+    if (row?.kind === 'signal') this.select(row.sig.name);
+    this.setCursor(mark ? mark.t : this.snapStep(clientX));
+  }
+
+  /** Put the cursor on the selected signal's next (1) or previous (-1) change. */
+  private jumpEdge(dir: 1 | -1): void {
+    if (!this.data) return;
+    const viewW = this.canvasSize().w / this.view.pps;
+    const left = this.view.x0 + this.namesWidth() / this.view.pps;
+    const sel = this.selected ?? visibleSignals(this.rows)[0]?.name;
+    if (!sel) return;
+    const list = this.data.changes.get(sel) ?? [];
+    const from = this.cursorStep ?? this.view.x0 + viewW / 2;
+    const t = dir > 0 ? nextChange(list, from) : prevChange(list, from);
+    if (t == null) return;
+    // keep the cursor on screen, and out from under the names
+    if (t < left || t > this.view.x0 + viewW) {
+      this.panX(t - viewW / 2 - this.view.x0);
+    }
+    this.applyView();
+    this.setCursor(t);
+  }
+
+  private panX(by: number): void {
+    this.view.x0 += by;
+    this.view.fit = false;
+    this.clampX();
+  }
+
+  /** Keep the run on screen: no panning, or rotating a phone, into nothing. */
+  private clampX(): void {
+    const { w } = this.canvasSize();
+    if (!this.data || w === 0) return;
+    const lo = -this.namesWidth() / this.view.pps;
+    const hi = this.data.steps - (w - 10) / this.view.pps;
+    this.view.x0 = Math.max(lo, Math.min(Math.max(lo, hi), this.view.x0));
+  }
+
   private zoomAt(worldX: number, f: number, anchorPx?: number): void {
     if (!this.data) return;
     const { w } = this.canvasSize();
@@ -844,6 +1015,8 @@ export class WaveView {
     const minPps = Math.min(0.4, (w / this.data.steps) * 0.9);
     this.view.pps = Math.max(minPps, Math.min(400, this.view.pps * f));
     this.view.x0 = worldX - mx / this.view.pps;
+    this.view.fit = false;
+    this.panX(0);
     this.applyView();
   }
 
@@ -855,19 +1028,19 @@ export class WaveView {
       const pan = viewW * (e.shiftKey ? 0.5 : 0.1);
       switch (e.key) {
         case 'ArrowLeft':
-          this.view.x0 -= pan;
+          this.panX(-pan);
           this.applyView();
           break;
         case 'ArrowRight':
-          this.view.x0 += pan;
+          this.panX(pan);
           this.applyView();
           break;
         case 'ArrowUp':
-          this.view.yOff = this.clampY(this.view.yOff - LANE_PX);
+          this.view.yOff = this.clampY(this.view.yOff - this.lanePx);
           this.applyView();
           break;
         case 'ArrowDown':
-          this.view.yOff = this.clampY(this.view.yOff + LANE_PX);
+          this.view.yOff = this.clampY(this.view.yOff + this.lanePx);
           this.applyView();
           break;
         case '+':
@@ -885,23 +1058,9 @@ export class WaveView {
           if (this.cursorStep != null) this.addMarkerAt(this.cursorStep);
           break;
         case 'n':
-        case 'p': {
-          const sel = this.selected ?? visibleSignals(this.rows)[0]?.name;
-          if (!sel) break;
-          const list = this.data.changes.get(sel);
-          const from = this.cursorStep ?? this.view.x0 + viewW / 2;
-          const t = e.key === 'n' ? nextChange(list ?? [], from) : prevChange(list ?? [], from);
-          if (t != null) {
-            this.cursorStep = t;
-            // keep the cursor on screen
-            if (t < this.view.x0 || t > this.view.x0 + viewW) this.view.x0 = t - viewW / 2;
-            this.positionCursor();
-            this.refreshMeasure();
-            this.refreshGutterValues();
-            this.applyView();
-          }
+        case 'p':
+          this.jumpEdge(e.key === 'n' ? 1 : -1);
           break;
-        }
         case 'Escape':
           this.selected = null;
           this.gutterScroll
@@ -934,6 +1093,9 @@ export class WaveView {
 
   private clampY(y: number): number {
     const { h } = this.canvasSize();
-    return Math.max(0, Math.min(Math.max(0, this.rows.length * LANE_PX + HEADER_PX - h), y));
+    return Math.max(
+      0,
+      Math.min(Math.max(0, this.rows.length * this.lanePx + HEADER_PX + this.stripHeight() - h), y),
+    );
   }
 }

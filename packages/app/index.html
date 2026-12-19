@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>WAVE/FORM — verilog logic analyzer</title>
     <link rel="manifest" href="manifest.webmanifest" />
     <meta name="theme-color" content="#0b0e13" />
@@ -19,21 +19,36 @@
         verilog subset &middot; peggy-generated parser &middot; three.js raster
       </div>
       <div class="spacer"></div>
-      <div class="ctrl">
-        <label for="examples">EXAMPLES</label>
-        <select id="examples" aria-label="Load example"></select>
-      </div>
-      <div class="ctrl">
-        <label for="cycles">CYCLES</label>
-        <input id="cycles" type="number" min="1" max="4000" value="96" />
+      <div id="tabs" role="group" aria-label="What fills the screen">
+        <button type="button" data-view="wave">WAVE</button>
+        <button type="button" data-view="code">CODE</button>
       </div>
       <button id="run" title="Ctrl+Enter">RUN</button>
-      <button id="fit" class="ghost">FIT</button>
-      <button id="openVcd" class="ghost" title="VCD or session .json — or drop on the waveform">
-        OPEN
+      <button
+        id="menuBtn"
+        class="ghost"
+        aria-label="More"
+        aria-expanded="false"
+        aria-controls="more"
+      >
+        &#8943;
       </button>
-      <button id="saveSession" class="ghost" title="download session sidecar JSON">SAVE</button>
-      <button id="share" class="ghost" title="copy URL with source embedded">SHARE</button>
+      <div id="more">
+        <div class="ctrl first">
+          <label for="examples">EXAMPLES</label>
+          <select id="examples" aria-label="Load example"></select>
+        </div>
+        <div class="ctrl first">
+          <label for="cycles">CYCLES</label>
+          <input id="cycles" type="number" min="1" max="4000" value="96" />
+        </div>
+        <button id="fit" class="ghost">FIT</button>
+        <button id="openVcd" class="ghost" title="VCD or session .json — or drop on the waveform">
+          OPEN
+        </button>
+        <button id="saveSession" class="ghost" title="download session sidecar JSON">SAVE</button>
+        <button id="share" class="ghost" title="copy URL with source embedded">SHARE</button>
+      </div>
       <input id="vcdFile" type="file" accept=".vcd,.dump,.json" hidden />
       <div id="status"></div>
     </header>

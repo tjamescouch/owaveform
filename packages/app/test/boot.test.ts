@@ -134,6 +134,44 @@ b101 "
     expect(document.getElementById('status')!.textContent).toBe('PARSE ERROR');
     expect(document.getElementById('parseErr')!.textContent).toMatch(/line 2/);
   });
+  it('shows the code pane on an error and the waveform on a good run (phones)', () => {
+    const src = document.getElementById('src') as HTMLTextAreaElement;
+    const run = document.getElementById('run') as HTMLButtonElement;
+    src.value = 'module broken(';
+    run.click();
+    expect(document.body.dataset.view).toBe('code');
+    src.value = 'module tiny(input clk); reg q; always @(posedge clk) q <= ~q; endmodule';
+    run.click();
+    expect(document.body.dataset.view).toBe('wave');
+    (document.querySelector('#tabs [data-view=code]') as HTMLElement).click();
+    expect(document.body.dataset.view).toBe('code');
+    (document.querySelector('#tabs [data-view=wave]') as HTMLElement).click();
+  });
+
+  it('focus hides everything but the waveform, and the code tab ends it', () => {
+    const button = document.querySelector('[data-do=focus]') as HTMLElement;
+    const overlay = () => document.getElementById('waveBody')!.classList.contains('overlay');
+    button.click();
+    expect(document.body.classList.contains('focus')).toBe(true);
+    expect(overlay()).toBe(true);
+    expect(button.getAttribute('aria-pressed')).toBe('true');
+    button.click();
+    expect(document.body.classList.contains('focus') || overlay()).toBe(false);
+    button.click();
+    (document.querySelector('#tabs [data-view=code]') as HTMLElement).click();
+    expect(document.body.classList.contains('focus') || overlay()).toBe(false);
+  });
+
+  it('closes the menu once something in it was used', () => {
+    const more = document.getElementById('more')!;
+    const menu = document.getElementById('menuBtn')!;
+    menu.click();
+    expect(more.classList.contains('open')).toBe(true);
+    document.getElementById('fit')!.click();
+    expect(more.classList.contains('open')).toBe(false);
+    expect(menu.getAttribute('aria-expanded')).toBe('false');
+  });
+
   // LAST: this one replaces the loaded design, so it runs after
   // every demo-inspecting test
   it('follows a share link into the open tab (hashchange reloads #src=)', async () => {

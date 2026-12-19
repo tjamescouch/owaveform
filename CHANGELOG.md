@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **The app works on a phone.** WAVE or CODE fills the screen and the rest is
+  behind a menu. FOCUS leaves only the traces: the names float over them, and
+  both the names and the controls fade while you pan. A tap reads the values
+  there and they stay; the cursor drags; buttons jump to the next edge and set
+  markers. A few signals grow to fill a tall screen, and a phone on its side
+  gets the same layout. On any screen a fitted view stays fitted when resized,
+  panning stops at the ends of the run, and markers are named on the ruler.
+
 `@owaveform/grammar`, `kernel` and `synth` move to 0.2.0 with this work; it
 is not on npm yet.
 
