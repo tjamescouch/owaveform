@@ -46,8 +46,13 @@ import { compileExpr, compileFunction } from './compile.js';
 import { collectReads } from './elaborate.js';
 
 const FINISH = Symbol('finish');
-/** Active-region thunk budget per time step (combinational loop guard). */
+/** Active-region thunk budget per time step (combinational loop guard):
+ * this floor, or this many evaluations per continuous assign if that is
+ * more. A loop-free design settles in at most as many evaluations per
+ * assign as there are paths to it, and deep gate networks glitch
+ * hundreds of times, so a fixed budget stops legal designs early (D21). */
 const ACTIVE_BUDGET = 100_000;
+const ACTIVE_BUDGET_PER_ASSIGN = 1_000;
 /** Delta cycle budget per time step. */
 const DELTA_BUDGET = 10_000;
 
@@ -63,6 +68,7 @@ export class Kernel {
   readonly changes = new Map<string, [number, number, number][]>();
   readonly output: string[] = [];
   readonly warnings: string[] = [];
+  private readonly activeBudget: number;
   finished = false;
 
   private active: Wakeable[] = [];
@@ -79,6 +85,7 @@ export class Kernel {
     readonly design: Design,
     opts: { interpret?: boolean } = {},
   ) {
+    this.activeBudget = Math.max(ACTIVE_BUDGET, ACTIVE_BUDGET_PER_ASSIGN * design.assigns.length);
     for (const [n, s] of design.signals) this.S[n] = s;
     for (const [n, m] of design.memories) this.M[n] = m;
     // seed t=0 entries so traces and VCD dumps are honest about initial x (D13)
@@ -560,14 +567,14 @@ export class Kernel {
           this.nba.length = 0;
           break;
         }
-        if (++ticks > ACTIVE_BUDGET) {
+        if (++ticks > this.activeBudget) {
           this.warnCombLoop();
           this.drainActive();
           break;
         }
       }
       if (this.finished) break;
-      if (this.nba.length && ticks <= ACTIVE_BUDGET) {
+      if (this.nba.length && ticks <= this.activeBudget) {
         const commits = this.nba;
         this.nba = [];
         for (const c of commits) c();

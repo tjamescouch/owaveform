@@ -8,11 +8,11 @@
 //
 //   emitMappedJson -- the same network as Yosys-format JSON over the
 //   ECP5 primitives nextpnr-ecp5 places (LUT4, TRELLIS_FF,
-//   MULT18X18D). The two
+//   MULT18X18D, DP16KD). The two
 //   backends are generated from one data structure, so what simulates is
 //   what gets placed; the primitive names and parameter spellings differ
 //   because the simulators and nextpnr each have their own (D18).
-import type { MappedFf, MappedNetlist } from './techmap.js';
+import type { MappedBram, MappedFf, MappedNetlist } from './techmap.js';
 
 /** Simulation models for the mapped primitives, appended to the emitted
  * structural Verilog. OWF_LUT4 ignores unused high inputs (they are tied
@@ -74,6 +74,37 @@ function freePrefix(base: string, names: Set<string>): string {
   }
 }
 
+/** One block RAM as its own module, contents included. A read that meets a
+ * write is undefined in the block, so the model returns every bit wrong:
+ * a mapping that relied on it would fail its simulation (D21). */
+function bramModule(name: string, b: MappedBram): string {
+  const aw = b.ra.length;
+  const words = 1 << aw;
+  const lines = [
+    `module ${name} (input CLK, input WE, input [${aw - 1}:0] WA, input [${b.unit - 1}:0] DI,`,
+    `  input RE, input [${aw - 1}:0] RA, output reg [${b.unit - 1}:0] DO);`,
+    `  parameter CLKINV = ${b.edge === 'negedge' ? 1 : 0};`,
+    `  reg [${b.unit - 1}:0] mem [0:${words - 1}];`,
+    `  wire ck = CLKINV ? ~CLK : CLK;`,
+    `  integer i;`,
+    `  initial begin`,
+    `    DO = 0;`,
+    `    for (i = 0; i < ${words}; i = i + 1) mem[i] = 0;`,
+  ];
+  b.init.forEach((v, i) => {
+    if (v) lines.push(`    mem[${i}] = ${b.unit}'d${v};`);
+  });
+  lines.push(
+    `  end`,
+    `  always @(posedge ck) begin`,
+    `    if (RE) DO <= (WE && WA == RA) ? ~mem[RA] : mem[RA];`,
+    `    if (WE) mem[WA] <= DI;`,
+    `  end`,
+    `endmodule`,
+  );
+  return lines.join('\n') + '\n';
+}
+
 export function emitMappedVerilog(m: MappedNetlist): string {
   const portNames = new Set(m.ports.map((p) => p.name));
   const bp = freePrefix('b', portNames);
@@ -82,6 +113,8 @@ export function emitMappedVerilog(m: MappedNetlist): string {
   const mulp = freePrefix('mul', portNames);
   const lowp = freePrefix('mlo', portNames);
   const highp = freePrefix('mhi', portNames);
+  const ramp = freePrefix('ram', portNames);
+  const rdp = freePrefix('rdo', portNames);
   const bitName = (id: number): string => {
     if (id === 0) return "1'b0";
     if (id === 1) return "1'b1";
@@ -109,6 +142,9 @@ export function emitMappedVerilog(m: MappedNetlist): string {
     if (f.arst) mark(f.arst.lsr);
   }
   for (const u of m.muls) [...u.a, ...u.b, ...u.p].forEach(mark);
+  for (const r of m.brams) {
+    [r.clk, r.we, r.re, ...r.wa, ...r.di, ...r.ra, ...r.do].forEach(mark);
+  }
   for (const bits of m.portBits.values()) bits.forEach(mark);
   for (const id of [...used].sort((x, y) => x - y)) lines.push(`  wire ${bp}${id};`);
 
@@ -167,8 +203,37 @@ export function emitMappedVerilog(m: MappedNetlist): string {
     );
   });
 
+  m.brams.forEach((r, k) => {
+    lines.push(`  wire [${r.unit - 1}:0] ${rdp}${k};`);
+    lines.push(
+      `  ${m.name}_bram${k} ${ramp}${k} (.CLK(${bitName(r.clk)}), .WE(${bitName(r.we)}), ` +
+        `.WA(${vec(r.wa)}), .DI(${vec(r.di)}), .RE(${bitName(r.re)}), .RA(${vec(r.ra)}), ` +
+        `.DO(${rdp}${k}));`,
+    );
+    r.do.forEach((id, i) => lines.push(`  assign ${bitName(id)} = ${rdp}${k}[${i}];`));
+  });
+
   lines.push('endmodule');
-  return lines.join('\n') + '\n';
+  const rams = m.brams.map((r, k) => '\n' + bramModule(`${m.name}_bram${k}`, r));
+  return lines.join('\n') + '\n' + rams.join('');
+}
+
+/** INITVAL_00..3F of a DP16KD: each 320-bit string (MSB first) holds
+ * sixteen 18-bit cells, every cell in the low bits of a 20-bit field. A
+ * 9-bit-wide port sees two words per cell, the even one low. */
+export function bramInit(r: MappedBram): Record<string, string> {
+  const out: Record<string, string> = {};
+  const cell = (i: number): number =>
+    r.unit === 18 ? (r.init[i] ?? 0) : (r.init[2 * i] ?? 0) + (r.init[2 * i + 1] ?? 0) * 512;
+  for (let row = 0; row < 64; row++) {
+    let bits = '';
+    for (let i = 15; i >= 0; i--)
+      bits += cell(row * 16 + i)
+        .toString(2)
+        .padStart(20, '0');
+    out[`INITVAL_${row.toString(16).toUpperCase().padStart(2, '0')}`] = bits;
+  }
+  return out;
 }
 
 /** Yosys-JSON over ECP5 primitives, for nextpnr-ecp5. Net numbering is the
@@ -255,6 +320,61 @@ export function emitMappedJson(m: MappedNetlist): string {
         REG_INPUTC_CLK: 'NONE',
         REG_PIPELINE_CLK: 'NONE',
         REG_OUTPUT_CLK: 'NONE',
+      },
+      port_directions: dirs,
+      connections: conn,
+    };
+  });
+
+  m.brams.forEach((r, k) => {
+    const conn: Record<string, JsonBit[]> = {
+      CLKA: [jb(r.clk)],
+      CLKB: [jb(r.clk)],
+      CEA: ['1'],
+      CEB: [jb(r.re)],
+      OCEA: ['1'],
+      OCEB: ['1'],
+      WEA: [jb(r.we)],
+      WEB: ['0'],
+      RSTA: ['0'],
+      RSTB: ['0'],
+    };
+    for (const p of ['A', 'B']) for (let i = 0; i < 3; i++) conn[`CS${p}${i}`] = ['0'];
+    // the address is left-justified in 14 bits; at 18 bits wide the two
+    // lowest pins of the write port are byte enables
+    const pins = (a: number[], low: JsonBit): JsonBit[] =>
+      r.unit === 18 ? [low, low, '0', '0', ...a.map(jb)] : ['0', '0', '0', ...a.map(jb)];
+    pins(r.wa, '1').forEach((b, i) => (conn[`ADA${i}`] = [b]));
+    pins(r.ra, '0').forEach((b, i) => (conn[`ADB${i}`] = [b]));
+    for (let i = 0; i < 18; i++) {
+      conn[`DIA${i}`] = [i < r.unit ? jb(r.di[i]) : '0'];
+      conn[`DIB${i}`] = ['0'];
+    }
+    const dirs: Record<string, string> = {};
+    for (const n of Object.keys(conn)) dirs[n] = 'input';
+    r.do.forEach((id, i) => {
+      conn[`DOB${i}`] = [jb(id)];
+      dirs[`DOB${i}`] = 'output';
+    });
+    const mux = r.edge === 'negedge';
+    cells[`ram${k}`] = {
+      hide_name: 1,
+      type: 'DP16KD',
+      parameters: {
+        DATA_WIDTH_A: r.unit,
+        DATA_WIDTH_B: r.unit,
+        REGMODE_A: 'NOREG',
+        REGMODE_B: 'NOREG',
+        RESETMODE: 'ASYNC',
+        ASYNC_RESET_RELEASE: 'ASYNC',
+        CSDECODE_A: '0b000',
+        CSDECODE_B: '0b000',
+        CLKAMUX: mux ? 'INV' : 'CLKA',
+        CLKBMUX: mux ? 'INV' : 'CLKB',
+        WRITEMODE_A: 'NORMAL',
+        WRITEMODE_B: 'NORMAL',
+        GSR: 'DISABLED',
+        ...bramInit(r),
       },
       port_directions: dirs,
       connections: conn,

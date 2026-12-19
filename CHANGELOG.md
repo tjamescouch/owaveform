@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Synthesis: block RAM** (D21). `techmap` maps memories whose reads are
+  registered to ECP5 DP16KD blocks, contents included, with the RTL's
+  read-old-word behaviour when a read meets a write. Asynchronous reads
+  and other shapes the block lacks are refused by name. `<<<` maps too.
+
+- **Kernel: the combinational-loop guard scales with the design** (D21),
+  so deep loop-free gate networks settle instead of stopping early with
+  wrong values and a warning.
+
 - **Synthesis: multiplier blocks** (D20). `techmap` maps multiplies to
   ECP5 MULT18X18D blocks in both backends: every signedness, mixed
   widths, and products that need several blocks. Small products and

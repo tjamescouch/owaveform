@@ -12,9 +12,21 @@
 // Multiplies worth a hard block map to MULT18X18D (D20); small ones and
 // sparse constants stay shift-and-add.
 //
-// Out of the subset, loudly: memories (DP16KD mapping is stage 4.5),
-// division and modulo. A design using them raises SynthError.
-import { SynthError, type Cell, type Dff, type Netlist, type PortDecl } from './ir.js';
+// Memories map to DP16KD block RAM (D21) when every read lands directly in
+// a register, which is the only read the block has. An asynchronous read
+// is refused by name: mapping it would silently add a cycle.
+//
+// Out of the subset, loudly: asynchronous memory reads, division and
+// modulo. A design using them raises SynthError.
+import {
+  SynthError,
+  type Cell,
+  type Dff,
+  type MemDecl,
+  type Netlist,
+  type PortDecl,
+} from './ir.js';
+import { cellIns } from './passes.js';
 
 /** Bit node ids: 0 and 1 are the constants; ids >= 2 are ports bits, flop
  * outputs, or LUT outputs. */
@@ -50,6 +62,28 @@ export interface MappedMul {
   p: BitId[];
 }
 
+/** one DP16KD with port A writing and port B reading, output register
+ * bypassed: 1024 words of 18 bits or 2048 of 9 */
+export interface MappedBram {
+  unit: 18 | 9;
+  clk: BitId;
+  edge: 'posedge' | 'negedge';
+  we: BitId;
+  wa: BitId[];
+  di: BitId[];
+  re: BitId;
+  ra: BitId[];
+  do: BitId[];
+  /** contents at configuration, one entry per word; unwritten words are 0 */
+  init: number[];
+}
+
+/** The D input of a register that reads memory: nested muxes over leaves.
+ * A leaf is the register itself (hold) or a memory read. */
+type ReadTree =
+  | { kind: 'mux'; sel: BitId; t: ReadTree; f: ReadTree }
+  | { kind: 'leaf'; bits: BitId[]; read?: { mem: string; addr: number; raw: BitId[] } };
+
 /** input width of a MULT18X18D */
 const MUL_W = 18;
 /** partial-product bits below which LUTs are the better home for a product */
@@ -69,6 +103,7 @@ export interface MappedNetlist {
   luts: Lut[];
   ffs: MappedFf[];
   muls: MappedMul[];
+  brams: MappedBram[];
   /** total bit ids allocated (ids 0 and 1 are constants) */
   nBits: number;
 }
@@ -81,6 +116,12 @@ class Mapper {
   luts: Lut[] = [];
   ffs: MappedFf[] = [];
   muls: MappedMul[] = [];
+  brams: MappedBram[] = [];
+  /** nets and wires whose value is an unregistered memory read -> memory */
+  private memNet = new Map<number, string>();
+  private memSig = new Map<string, string>();
+  private driver = new Map<number, Cell>();
+  private pending = new Map<string, { we: BitId; addr: BitId[]; data: BitId[] }>();
   /** structural CSE: one LUT per (init, inputs) */
   private cache = new Map<string, BitId>();
   private netBits = new Map<number, BitId[]>();
@@ -371,7 +412,26 @@ class Mapper {
     return this.extend(bits, width, signed && own.signed);
   }
 
+  private asyncRead(mem: string): SynthError {
+    return new SynthError(
+      `techmap: memory '${mem}' is read asynchronously (a read feeds logic or a port, not a ` +
+        `register); DP16KD reads are synchronous, and mapping this would add a cycle. ` +
+        `Register the read: q <= ${mem}[addr]`,
+    );
+  }
+
+  /** a net's bits, refusing one that carries an unregistered memory read */
+  private value(id: number): BitId[] {
+    const mem = this.memNet.get(id);
+    if (mem !== undefined) throw this.asyncRead(mem);
+    const bits = this.netBits.get(id);
+    if (!bits) throw new SynthError(`net n${id} used before it is driven`);
+    return bits;
+  }
+
   private signal(name: string): BitId[] {
+    const mem = this.memSig.get(name);
+    if (mem !== undefined) throw this.asyncRead(mem);
     const bits = this.sigBits.get(name);
     if (!bits) throw new SynthError(`signal '${name}' has no mapped bits`);
     return bits;
@@ -379,11 +439,6 @@ class Mapper {
 
   map(): MappedNetlist {
     const nl = this.nl;
-    if (nl.memories.length > 0 || nl.memWrites.length > 0)
-      throw new SynthError(
-        `techmap v1 does not map memories (design has ${nl.memories.length}); ` +
-          `block-RAM mapping is ROADMAP stage 4.5`,
-      );
     if (nl.externs.length > 0)
       throw new SynthError(`techmap: undriven signals ${nl.externs.map((x) => x.name).join(', ')}`);
 
@@ -414,6 +469,14 @@ class Mapper {
     }
 
     for (const c of nl.cells) {
+      this.driver.set(c.out, c);
+      const mem = this.readsMemory(c);
+      if (mem !== undefined) {
+        // resolved at the registers: dff() maps it or refuses
+        this.memNet.set(c.out, mem);
+        for (const w of wiresByDrive.get(c.out) ?? []) this.memSig.set(w.name, mem);
+        continue;
+      }
       const bits = this.cell(c);
       this.netBits.set(c.out, bits);
       for (const w of wiresByDrive.get(c.out) ?? []) {
@@ -422,7 +485,10 @@ class Mapper {
       }
     }
 
-    for (const d of nl.dffs) this.dff(d, ffQ.get(d.q)!);
+    for (const w of nl.memWrites) this.memWrite(w.mem);
+    for (const d of nl.dffs)
+      if (this.memNet.has(d.d)) this.memDff(d, ffQ.get(d.q)!);
+      else this.dff(d, ffQ.get(d.q)!);
 
     for (const p of nl.ports)
       if (p.dir === 'output') portBits.set(p.name, this.signal(p.name).slice(0, p.width));
@@ -434,8 +500,240 @@ class Mapper {
       luts: this.luts,
       ffs: this.ffs,
       muls: this.muls,
+      brams: this.brams,
       nBits: this.nBits,
     };
+  }
+
+  // ---- memories ----------------------------------------------------------
+
+  private readsMemory(c: Cell): string | undefined {
+    if (c.kind === 'memrd') return c.mem;
+    if (c.kind === 'sig' || c.kind === 'slice' || c.kind === 'bitsel') {
+      const mem = this.memSig.get(c.name);
+      if (mem !== undefined) return mem;
+    }
+    for (const n of cellIns(c)) {
+      const mem = this.memNet.get(n);
+      if (mem !== undefined) return mem;
+    }
+    return undefined;
+  }
+
+  private memory(name: string): { m: MemDecl; unit: 18 | 9; aw: number } {
+    const m = this.nl.memories.find((x) => x.name === name);
+    if (!m) throw new SynthError(`unknown memory '${name}'`);
+    if (m.size > 2048)
+      throw new SynthError(
+        `techmap: memory '${name}' has ${m.size} words; one DP16KD holds at most 2048 here, ` +
+          `and cascading blocks in depth is not supported`,
+      );
+    return m.size > 1024 ? { m, unit: 9, aw: 11 } : { m, unit: 18, aw: 10 };
+  }
+
+  /** word address of a memory access, and whether it misses the array */
+  private wordAddr(m: MemDecl, aw: number, net: number): { addr: BitId[]; miss: BitId } {
+    const bits = this.value(net);
+    const W = Math.max(bits.length, 32 - Math.clz32(m.base + m.size), aw) + 2;
+    const at = this.addVec(
+      this.extend(bits, W, this.netW(net).signed),
+      this.notVec(this.constVec(m.base, W)),
+      ONE,
+    ).sum;
+    return { addr: at.slice(0, aw), miss: this.not(this.ltu(at, this.constVec(m.size, W))) };
+  }
+
+  private flop(d: BitId, clk: BitId, edge: 'posedge' | 'negedge'): BitId {
+    const q = this.fresh();
+    this.ffs.push({ q, d, clk, edge });
+    return q;
+  }
+
+  private clockBit(name: string): BitId {
+    const c = this.signal(name);
+    if (c.length !== 1) throw new SynthError(`clock '${name}' is not 1 bit`);
+    return c[0];
+  }
+
+  /** The write port, held one cycle. A block's output is undefined when
+   * its two ports meet on one address, while the RTL read returns the old
+   * word. Writing a cycle late and forwarding the waiting write to a read
+   * that wants it gives exactly the RTL's contents. */
+  private memWrite(name: string): void {
+    if (this.pending.has(name)) return;
+    const writes = this.nl.memWrites.filter((w) => w.mem === name);
+    if (writes.length > 1)
+      throw new SynthError(
+        `techmap: memory '${name}' has ${writes.length} write statements, so ` +
+          `${writes.length} write ports; a DP16KD with a read port has one. Choose the ` +
+          `address and data in logic and write once`,
+      );
+    const w = writes[0];
+    const { m, aw } = this.memory(name);
+    const clk = this.clockBit(w.clk);
+    const { addr, miss } = this.wordAddr(m, aw, w.addr);
+    let we = this.and2(w.en === null ? ONE : this.nonzero(this.value(w.en)), this.not(miss));
+    if (w.arst) {
+      const r = this.nonzero(this.signal(w.arst.sig));
+      we = this.and2(we, w.arst.edge === 'negedge' ? r : this.not(r));
+    }
+    const data = this.extend(this.value(w.data), m.width, this.netW(w.data).signed);
+    const hold = (v: BitId[]): BitId[] => v.map((x) => this.flop(x, clk, w.edge));
+    this.pending.set(name, { we: hold([we])[0], addr: hold(addr), data: hold(data) });
+  }
+
+  private mapLeaves(t: ReadTree, f: (bits: BitId[]) => BitId[]): ReadTree {
+    return t.kind === 'leaf'
+      ? { ...t, bits: f(t.bits) }
+      : { ...t, t: this.mapLeaves(t.t, f), f: this.mapLeaves(t.f, f) };
+  }
+
+  /** the value of a net that depends on a memory read, as a ReadTree */
+  private readTree(net: number, q: string): ReadTree {
+    const mem = this.memNet.get(net);
+    if (mem === undefined) return { kind: 'leaf', bits: this.value(net) };
+    const c = this.driver.get(net)!;
+    const out = this.netW(net);
+    const ext = (n: number, width: number, signed: boolean): ReadTree =>
+      this.mapLeaves(this.readTree(n, q), (b) =>
+        this.extend(b, width, signed && this.netW(n).signed),
+      );
+    switch (c.kind) {
+      case 'memrd': {
+        // stand-ins for the block's outputs, to see where each one lands
+        const raw = Array.from({ length: this.memory(mem).m.width }, () => this.fresh());
+        const bits = this.extend(raw, out.width, out.signed);
+        return { kind: 'leaf', bits, read: { mem, addr: c.addr, raw } };
+      }
+      case 'cast':
+        return ext(c.a, out.width, true);
+      case 'sig':
+      case 'slice': {
+        const w = this.nl.wires.find((x) => x.name === c.name)!;
+        const whole = ext(w.drive, w.width, true);
+        return this.mapLeaves(whole, (b) =>
+          c.kind === 'sig'
+            ? this.extend(b, out.width, w.signed)
+            : this.extend(b.slice(c.lsb, c.msb + 1), out.width, false),
+        );
+      }
+      case 'mux': {
+        const t = this.netW(c.t);
+        const f = this.netW(c.f);
+        const W = Math.max(t.width, f.width, out.width);
+        const S = t.signed && f.signed;
+        const cut = (x: ReadTree): ReadTree => this.mapLeaves(x, (b) => b.slice(0, out.width));
+        const sel = this.nonzero(this.value(c.sel));
+        return { kind: 'mux', sel, t: cut(ext(c.t, W, S)), f: cut(ext(c.f, W, S)) };
+      }
+      default:
+        throw this.asyncRead(mem);
+    }
+  }
+
+  /** a register whose next value comes from a memory: the block's output */
+  private memDff(d: Dff, q: BitId[]): void {
+    const name = this.memNet.get(d.d)!;
+    const refuse = (why: string): SynthError =>
+      new SynthError(`techmap: register '${d.q}' reads memory '${name}' ${why}`);
+    if (d.arst)
+      throw refuse('and has an asynchronous reset, which the block output does not implement');
+    const { m, unit, aw } = this.memory(name);
+    const src = this.netW(d.d);
+    const tree = this.mapLeaves(this.readTree(d.d, d.q), (b) =>
+      this.extend(b, q.length, src.signed),
+    );
+
+    // q[i] takes read bit at[i], or 0 where it is null
+    let at: (number | null)[] | undefined;
+    const walk = (t: ReadTree): { en: BitId; miss: BitId; addr?: BitId[] } => {
+      if (t.kind === 'mux') {
+        const x = walk(t.t);
+        const y = walk(t.f);
+        return {
+          en: this.mux2(t.sel, x.en, y.en),
+          miss: !x.addr ? y.miss : !y.addr ? x.miss : this.mux2(t.sel, x.miss, y.miss),
+          addr:
+            x.addr && y.addr
+              ? x.addr.map((b, i) => this.mux2(t.sel, b, y.addr![i]))
+              : (x.addr ?? y.addr),
+        };
+      }
+      if (!t.read) {
+        if (t.bits.some((b, i) => b !== q[i]))
+          throw refuse(
+            'on some clocks and loads another value on others (a reset counts); the block ' +
+              'output can only load or hold',
+          );
+        return { en: ZERO, miss: ZERO };
+      }
+      const { mem, addr, raw } = t.read;
+      if (mem !== name) throw refuse(`and also memory '${mem}'; one register, one memory`);
+      const here = t.bits.map((b) => (b === ZERO ? null : raw.indexOf(b)));
+      if (at && at.some((x, i) => x !== here[i]))
+        throw refuse('with different bit alignments on different clocks');
+      at = here;
+      return { en: ONE, ...this.wordAddr(m, aw, addr) };
+    };
+    const { en, miss, addr } = walk(tree);
+
+    const clk = this.clockBit(d.clk);
+    const write = this.nl.memWrites.find((w) => w.mem === name);
+    if (write && (write.clk !== d.clk || write.edge !== d.edge))
+      throw refuse(`on ${d.edge} ${d.clk} but it is written on ${write.edge} ${write.clk}`);
+    const latch = (x: BitId): BitId => {
+      if (x === ZERO) return ZERO;
+      const held = this.fresh();
+      this.ffs.push({ q: held, d: this.mux2(en, x, held), clk, edge: d.edge });
+      return held;
+    };
+    // an access outside the array reads 0, as it does in the kernel
+    const missed = latch(miss);
+    const wait = this.pending.get(name);
+    const hit = wait ? latch(this.and2(wait.we, this.eq(wait.addr, addr!))) : ZERO;
+
+    const word: BitId[] = Array.from({ length: m.width }, () => this.fresh());
+    const direct = missed === ZERO && hit === ZERO;
+    const taken = new Set<number>();
+    q.forEach((out, i) => {
+      const k = at![i];
+      if (direct && k !== null && !taken.has(k)) {
+        word[k] = out; // the block drives the register's net itself
+        taken.add(k);
+        return;
+      }
+      // {miss, hit, forwarded, read} -> value
+      const ins = k === null ? [] : [word[k], hit === ZERO ? ZERO : latch(wait!.data[k]), hit];
+      let init = 0;
+      for (let row = 0; row < 16; row++) {
+        const pick = row & 4 ? (row >> 1) & 1 : row & 1;
+        if (!(row & 8) && k !== null && pick) init |= 1 << row;
+      }
+      this.luts.push({ init, ins: [...ins, ...Array(3 - ins.length).fill(ZERO), missed], out });
+    });
+
+    const contents = Array<number>(m.size).fill(0);
+    for (const w of m.init) {
+      const i = w.idx - m.base;
+      if (i >= 0 && i < m.size) contents[i] = w.value >>> 0;
+    }
+    const pad = (v: BitId[], n: number): BitId[] => v.concat(Array(n - v.length).fill(ZERO));
+    for (let lo = 0; lo < m.width; lo += unit) {
+      const bits = word.slice(lo, lo + unit);
+      while (bits.length < unit) bits.push(this.fresh());
+      this.brams.push({
+        unit,
+        clk,
+        edge: d.edge,
+        we: wait ? wait.we : ZERO,
+        wa: wait ? wait.addr : Array<BitId>(aw).fill(ZERO),
+        di: wait ? pad(wait.data.slice(lo, lo + unit), unit) : Array<BitId>(unit).fill(ZERO),
+        re: en,
+        ra: addr!,
+        do: bits,
+        init: contents.map((v) => Math.floor(v / 2 ** lo) % 2 ** unit),
+      });
+    }
   }
 
   private dff(d: Dff, q: BitId[]): void {
@@ -534,7 +832,7 @@ class Mapper {
       case 'bin':
         return this.binary(c, out);
       case 'memrd':
-        throw new SynthError('techmap v1 does not map memory read ports');
+        throw this.asyncRead(c.mem); // unreachable: map() sets these aside
     }
   }
 
@@ -630,7 +928,8 @@ class Mapper {
         const { A, B } = arith();
         return A.map((x, i) => this.xnor2(x, B[i])).slice(0, out.width);
       }
-      case '<<': {
+      case '<<':
+      case '<<<': {
         const W = Math.max(a.width, out.width);
         const A = this.ctxOperand(c.a, W, a.signed);
         return this.shift(A, this.netBits.get(c.b)!, true, ZERO).slice(0, out.width);

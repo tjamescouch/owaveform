@@ -74,10 +74,10 @@ Each stage is useful on its own; none requires the next.
    and in Icarus, and the diffuzz corpora hold as refinement (mapped
    flops power up at REGSET like a configured ECP5, so defined RTL bits
    must match exactly and x bits constrain nothing -- D18). Multiplies map
-   to MULT18X18D blocks _(stage 4.5, 2026-12-19, D20)_. Memories (DP16KD)
-   are the rest of stage 4.5: until they land, designs with memories reach
-   hardware through the yosys `synth_ecp5` flow, which the board Makefile
-   in sel2rtl drives.
+   to MULT18X18D blocks _(stage 4.5, 2026-12-19, D20)_. Registered
+   memory reads map to DP16KD _(stage 4.5, 2026-12-19, D21)_; asynchronous
+   reads are refused by name. sel2rtl's board Makefile still drives the
+   yosys `synth_ecp5` flow, because its top instantiates submodules.
 5. **Timing and resources in the viewer.** Static timing on the mapped
    netlist is graph traversal with cell delays. The browser feature nothing
    else offers: paste RTL, see LUT/FF/DSP counts and the critical path,

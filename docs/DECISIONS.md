@@ -360,8 +360,49 @@ corpora (181 designs mapped, 119 refused by name, 15 blocks). sel2rtl's
 blocks, agree with their own testbenches in Icarus, and place and route
 on the LFE5U-25F with nextpnr-ecp5.
 
-Known limit, in the kernel rather than the mapping: a large mapped
-network can glitch past the kernel's budget of 100,000 evaluations per
-time step. It then reports "combinational loop did not settle -- values
-may be wrong", and they are: `lms416` is right in Icarus and wrong in the
-kernel. Check `warnings` before believing a mapped simulation.
+A large mapped network used to glitch past the kernel's fixed budget of
+100,000 evaluations per time step and report "combinational loop did not
+settle" (`lms416` did). D21 scales that budget with the design.
+
+## D21 — Memories map to DP16KD, and the read must already be registered (2026-12-19)
+
+Each register loaded from a memory becomes one block RAM read port:
+`q <= mem[a]`, with any enable (the block's CE) and any choice of address.
+Memories up to 1024 words use the 18-bit-wide mode, up to 2048 the 9-bit
+one. Wider words take blocks side by side. Constant `initial` contents go
+into INITVAL.
+
+Refused by name, with the reason:
+
+- an asynchronous read (one that feeds logic or a port). The block has no
+  such read, and adding a register would change the design by a cycle;
+- a read register that also loads something else, a reset included;
+- more than one write statement per memory, since the block has one write
+  port left once the other port reads;
+- read and write on different clocks, and more than 2048 words.
+
+**Read meets write.** The RTL returns the old word. The block's two ports
+leave that case undefined (yosys emulates it for the same reason), so the
+write is held one cycle and forwarded to a read that wants it. The
+simulation model returns the complement of the right word on a collision,
+so a mapping that relied on the block there would fail. A test removes the
+forwarding and watches that happen.
+
+**Addresses outside the array** read 0 and write nothing, as in the
+kernel. Verilog leaves such reads x, so this is a refinement. It costs
+nothing when the address cannot leave the array.
+
+**The settle budget scales.** The kernel's combinational-loop guard is now
+the larger of 100,000 and 1,000 evaluations per continuous assign. Deep
+gate networks glitch hundreds of times per gate without being loops, and
+the old limit stopped them with wrong values and a warning.
+
+Evidence beyond the directed tests: sel2rtl's sequential transformer
+engine (five memories) maps to 9,011 LUTs, 11 DP16KD and 3 MULT18X18D.
+Icarus gives the RTL's output on all six samples of its testbench, the
+kernel on the first, and nextpnr-ecp5 places and routes it on the
+LFE5U-25F (out of context, since it has more pins than the package).
+
+Not covered: synthesis refuses a design that instantiates submodules with
+driven input ports, so the engine inside sel2rtl's UART board top still
+goes through yosys.

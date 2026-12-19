@@ -1,7 +1,7 @@
 // ROADMAP stage 4: synthesize -> optimize -> techmap -> emit structural
 // LUT4/FF Verilog must reproduce the original design's output bit-for-bit,
 // original testbench unchanged -- in our kernel, and in Icarus when it is
-// installed. Designs outside the v1 subset (memories, division) must
+// installed. Designs outside the subset (asynchronous memory reads, division) must
 // refuse loudly, never map silently wrong.
 import { describe, it, expect } from 'vitest';
 import { parse } from '@owaveform/grammar';
@@ -43,7 +43,7 @@ const outside = fixtures.filter((f) => !inSubset(f));
 
 describe('techmap: mapped network simulates bit-identically (kernel)', () => {
   it('covers a meaningful share of the fixture corpus', () => {
-    // memories and division sit outside v1; everything else must map
+    // asynchronous reads and division sit outside; everything else must map
     expect(subset.length).toBeGreaterThanOrEqual(Math.floor(fixtures.length / 2));
   });
 
