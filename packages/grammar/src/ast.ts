@@ -22,6 +22,7 @@ export interface Module {
 export interface HeaderParam {
   name: string;
   value: Expr;
+  signed?: boolean;
   /** a ranged parameter is unsigned and masked to its range (F13) */
   range: Range | null;
 }
@@ -128,6 +129,8 @@ export interface ParamDecl {
   kind: 'parameter' | 'localparam';
   range: Range | null;
   params: { name: string; value: Expr }[];
+  /** parameter signed [7:0] P = ... */
+  signed?: boolean;
 }
 
 export interface Decl {

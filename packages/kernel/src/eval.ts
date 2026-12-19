@@ -333,7 +333,7 @@ export function evalConst(
  * that keep their operands' carry: ?: branches, the bitwise ops, / and
  * %? Shifts, ~ and everything else cut the walk off (F38).
  */
-function carriesArith(e: RtExpr): boolean {
+export function carriesArith(e: RtExpr): boolean {
   if (e.type === 'bin') {
     if (['+', '-', '*'].includes(e.op)) return true;
     if (['|', '&', '^', '~^', '^~', '/', '%'].includes(e.op))

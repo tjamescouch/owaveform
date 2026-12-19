@@ -37,6 +37,9 @@ import {
   evalConstParamValue,
   evalWideConst,
   exprSigned,
+  exprWidth,
+  carriesArith,
+  signExtend,
   maskOf,
 } from './eval.js';
 
@@ -279,10 +282,17 @@ function instantiate(
     value: Expr;
     overridable: boolean;
     range: Range | null;
+    signed?: boolean;
     enum?: { width: number | null; signed: boolean };
   }[] = [];
   for (const p of mod.params)
-    defs.push({ name: p.name, value: p.value, overridable: true, range: p.range ?? null });
+    defs.push({
+      name: p.name,
+      value: p.value,
+      overridable: true,
+      range: p.range ?? null,
+      signed: p.signed,
+    });
   // SystemVerilog enums (stage 2): every member is a module constant --
   // localparam-like, never overridable. Members and parameters share one
   // declaration-ordered list, so a localparam may use a member declared
@@ -326,6 +336,7 @@ function instantiate(
           value: p.value,
           overridable: item.kind === 'parameter',
           range: item.range,
+          signed: item.signed,
         });
     } else if (item.type === 'typedef' && item.base.t === 'enum') {
       pushEnum(item.base);
@@ -346,10 +357,12 @@ function instantiate(
   }
   const psLW: Record<string, number> = {};
   const psLS: Record<string, boolean> = {};
+  const declaredSigned = new Set(defs.filter((d) => d.signed).map((d) => d.name));
   for (const d of defs) {
     orderedParams.push(d.name);
     const ov = resolvedOverrides.get(d.name);
-    // a ranged parameter is unsigned and masked to its range (F13); an
+    // a ranged parameter is unsigned unless declared signed, and masked to
+    // its range (F13); an
     // unranged one takes the signedness of its value -- the override's
     // own, when overridden (F14), else the declared default's (F9).
     // An enum member instead takes the width and sign of its BASE type:
@@ -369,8 +382,8 @@ function instantiate(
         : (d.enum?.width ?? 32);
     const sgn = d.enum
       ? d.enum.signed
-      : ranged
-        ? false
+      : ranged || d.signed
+        ? !!d.signed
         : ov != null
           ? ov.s
           : exprSigned(d.value as RtExpr, { design: EMPTY_DESIGN, LW: psLW, LS: psLS });
@@ -393,7 +406,7 @@ function instantiate(
     if (ranged) val = (val & maskOf(w)) >>> 0;
     const lk = (n: string) => {
       const wide = scope.pwide.get(n);
-      if (wide) return { words: wide.words, width: wide.width, signed: false };
+      if (wide) return { words: wide.words, width: wide.width, signed: declaredSigned.has(n) };
       if (scope.params.has(n))
         return {
           words: [scope.params.get(n)! >>> 0],
@@ -404,6 +417,14 @@ function instantiate(
     };
     let pw = w;
     let psgn = sgn;
+    const from = ov != null ? (ov.e ?? null) : d.value;
+    if (d.signed && !ranged && from && !carriesArith(from as RtExpr)) {
+      // `signed` with no range keeps the value's own width, so
+      // `localparam signed S = 8'hff` is -1 (LRM 12.2)
+      const design = EMPTY_DESIGN;
+      pw = Math.min(exprWidth(from as RtExpr, { design, LW: psLW }), 32);
+      val = signExtend((val & maskOf(pw)) >>> 0, pw) >>> 0;
+    }
     if (!ranged) {
       // an unsized parameter whose value holds a 2^31+ decimal keeps the
       // value's own width and sign, as Icarus does (F113): localparam

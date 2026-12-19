@@ -9,7 +9,8 @@
 
 - **Initializers**: `integer i = 0;` and `output reg q = 0` parse, and
   `reg x = y;` runs once instead of following `y`. `` `timescale `` no longer
-  needs the preprocessor, and binary `~^` parses.
+  needs the preprocessor, and binary `~^` parses. So do `parameter signed`
+  and `localparam signed`.
 
 - **Selects outside a vector** read x and write nothing instead of wrapping
   modulo 32; a signed index keeps its sign; a write through an unknown index

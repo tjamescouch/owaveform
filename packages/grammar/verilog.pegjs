@@ -91,7 +91,7 @@ ParamHeader
       let prev = head;
       for (const t of tail) {
         const p = t[3];
-        if (!p.kw && !p.range) p.range = prev.range;
+        if (!p.kw && !p.range && !p.signed) { p.range = prev.range; if (prev.signed) p.signed = true; }
         out.push(p);
         prev = p;
       }
@@ -99,8 +99,8 @@ ParamHeader
       return out; }
 
 HeaderParam
-  = kw:(PARAMETER __)? range:Range? _ name:Ident _ "=" _ e:Expr
-    { return { name, value: e, range: range || null, kw: !!kw }; }
+  = kw:(PARAMETER __)? sgn:(SIGNED __)? range:Range? _ name:Ident _ "=" _ e:Expr
+    { return { name, value: e, range: range || null, kw: !!kw, ...(sgn ? { signed: true } : {}) }; }
 
 PortList
   = "(" _ head:PortItem tail:(_ "," _ PortItem)* _ ")"
@@ -157,8 +157,8 @@ GenBody
 
 ParamItem
   = kind:(PARAMETER { return "parameter"; } / LOCALPARAM { return "localparam"; })
-    _ range:Range? _ head:ParamAssign tail:(_ "," _ ParamAssign)* _ ";"
-    { return { type: "paramdecl", kind, range, params: [head, ...tail.map(t => t[3])] }; }
+    _ sgn:(SIGNED __)? range:Range? _ head:ParamAssign tail:(_ "," _ ParamAssign)* _ ";"
+    { return { type: "paramdecl", kind, range, params: [head, ...tail.map(t => t[3])], ...(sgn ? { signed: true } : {}) }; }
 
 ParamAssign
   = name:Ident _ "=" _ e:Expr { return { name, value: e }; }

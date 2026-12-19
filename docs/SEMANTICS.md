@@ -225,7 +225,8 @@ part-selects and 2-D arrays, once listed here, are supported now.
 - Hierarchy is flattened; instance signals get dotted names (`u0.q`) in traces.
 - Parameters fold to 32-bit constants at elaboration; `localparam` is not
   overridable; positional overrides fill `parameter`s in declaration order.
-  A parameter's declared range sets its width and makes it unsigned, and
+  A parameter's declared range sets its width and makes it unsigned unless
+  it is declared `signed`, and
   that width is seen by constant expressions. A value or override
   evaluates in a 32-bit context when it has no declared range and a
   `+`, `-` or `*` carries to its top through `?:` branches, the bitwise

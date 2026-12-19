@@ -117,3 +117,22 @@ initial begin #1 c = 1; #1 $display("%0d", q); $finish; end endmodule`;
     expect(() => runOurs(src('input'))).toThrow(/only an output port/);
   });
 });
+
+describe('signed parameters', () => {
+  check(
+    'a ranged one sign-extends, at any width',
+    `localparam signed [7:0] P = 8'hf0; localparam [7:0] U = 8'hf0;
+     parameter signed [39:0] W = -5; localparam signed [63:0] H = 2147483648;
+     localparam signed S = 8'hff; localparam signed [47:0] D = W * 3; reg signed [15:0] a;`,
+    `a = 1; #1 $display("%0d %0d %0d %0d %0d %0d", a + P, a + U, a + W, H + a, S, D);`,
+    ['-15 241 -4 2147483649 -1 -15'],
+  );
+  it('in a module header, with an override', () => {
+    const src = `module m #(parameter signed [7:0] A = -1, B = -2)(output signed [15:0] y);
+assign y = A + B; endmodule
+module tb; wire signed [15:0] y, z; m u(.y(y)); m #(.B(-100)) v(.y(z));
+initial begin #1 $display("%0d %0d", y, z); $finish; end endmodule`;
+    expect(runOurs(src)).toEqual(['-3 -101']);
+    if (oracle) expect(runIcarus(src, '-g2012')).toEqual(['-3 -101']);
+  });
+});
