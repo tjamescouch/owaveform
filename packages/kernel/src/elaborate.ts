@@ -132,15 +132,32 @@ function flatName(path: string, name: string): string {
   return path ? path + '.' + name : name;
 }
 
+/** does the expression name a parameter whose value needed more than 32
+ * bits (scope.pbig)? Such a derived value must go the wide path too:
+ * localparam DIV = FREQ / BAUD with FREQ = 3000000000 (F125) */
+function refsBigParam(e: Expr, pbig: Set<string>): boolean {
+  if (pbig.size === 0) return false;
+  const node = e as unknown as Record<string, unknown>;
+  if (node.type === 'id') return pbig.has(node.name as string);
+  for (const k of ['l', 'r', 'e', 'c', 't', 'f', 'count']) {
+    const sub = node[k] as Expr | undefined;
+    if (sub && typeof sub === 'object' && 'type' in sub && refsBigParam(sub, pbig)) return true;
+  }
+  const parts = node.parts as Expr[] | undefined;
+  if (Array.isArray(parts)) return parts.some((x) => refsBigParam(x, pbig));
+  return false;
+}
+
 function paramRangeWidth(
   range: { msb: RtExpr; lsb: RtExpr },
   params: Map<string, number>,
   psigned: Map<string, boolean>,
   pwidth: Map<string, number>,
+  pwide?: Map<string, { words: number[]; width: number }>,
 ): number {
   // parameters accept ascending ranges: [0:7] is 8 bits (F22)
-  const a = evalConst(range.msb, params, psigned, undefined, undefined, pwidth);
-  const b = evalConst(range.lsb, params, psigned, undefined, undefined, pwidth);
+  const a = evalConst(range.msb, params, psigned, undefined, undefined, pwidth, pwide);
+  const b = evalConst(range.lsb, params, psigned, undefined, undefined, pwidth, pwide);
   return Math.abs(a - b) + 1;
 }
 
@@ -149,11 +166,12 @@ function rangeWidth(
   params: Map<string, number>,
   psigned?: Map<string, boolean>,
   pwidth?: Map<string, number>,
+  pwide?: Map<string, { words: number[]; width: number }>,
 ): number {
   if (!range) return 1;
   const w =
-    evalConst(range.msb, params, psigned, undefined, undefined, pwidth) -
-    evalConst(range.lsb, params, psigned, undefined, undefined, pwidth) +
+    evalConst(range.msb, params, psigned, undefined, undefined, pwidth, pwide) -
+    evalConst(range.lsb, params, psigned, undefined, undefined, pwidth, pwide) +
     1;
   if (w < 1) throw new Error('invalid range width: ' + w);
   if (w > 1024) throw new Error('signal widths > 1024 are not supported');
@@ -312,11 +330,14 @@ function instantiate(
     const ranged = d.range != null || (d.enum != null && d.enum.width != null);
     const w =
       d.range != null
-        ? Math.min(paramRangeWidth(d.range, scope.params, scope.psigned, scope.pwidth), 32)
+        ? Math.min(
+            paramRangeWidth(d.range, scope.params, scope.psigned, scope.pwidth, scope.pwide),
+            32,
+          )
         : (d.enum?.width ?? 32);
     const wFull =
       d.range != null
-        ? paramRangeWidth(d.range, scope.params, scope.psigned, scope.pwidth)
+        ? paramRangeWidth(d.range, scope.params, scope.psigned, scope.pwidth, scope.pwide)
         : (d.enum?.width ?? 32);
     const sgn = d.enum
       ? d.enum.signed
@@ -333,7 +354,14 @@ function instantiate(
     let val =
       ov != null
         ? (ov.e ? evalConstParamValue(ov.e, new Map(), undefined, undefined, dw) : ov.v) >>> 0
-        : evalConstParamValue(d.value, scope.params, scope.psigned, scope.pwidth, dw) >>> 0;
+        : evalConstParamValue(
+            d.value,
+            scope.params,
+            scope.psigned,
+            scope.pwidth,
+            dw,
+            scope.pwide,
+          ) >>> 0;
     if (ranged) val = (val & maskOf(w)) >>> 0;
     const lk = (n: string) => {
       const wide = scope.pwide.get(n);
@@ -354,8 +382,8 @@ function instantiate(
       // P = 3000000000 + 5 is the positive 3000000005, not a negative
       // 32-bit pattern, and P = 3000000000 * 5 keeps all 34 bits
       const src = ov != null ? (ov.e ?? null) : d.value;
-      if (src && containsBigLit(src as RtExpr)) {
-        const r = evalBigLitWide(src as RtExpr, lk);
+      if (src && (containsBigLit(src as RtExpr) || refsBigParam(src as Expr, scope.pbig))) {
+        const r = evalBigLitWide(src as RtExpr, lk, true);
         if (r) {
           const words: number[] = [];
           let b = r.big;
@@ -391,7 +419,14 @@ function instantiate(
   for (const item of mod.items) {
     if (item.type === 'genvar') for (const n of item.names) genvars.add(n);
   }
-  let items = expandGenerate(mod.items, scope.params, genvars, scope.psigned, scope.pwidth);
+  let items = expandGenerate(
+    mod.items,
+    scope.params,
+    genvars,
+    scope.psigned,
+    scope.pwidth,
+    scope.pwide,
+  );
 
   // SystemVerilog typedefs (stage 2): resolve `name_t x, y;` and inline
   // enum variables into plain declarations before the declaration pass.
@@ -450,7 +485,7 @@ function instantiate(
         p.name,
         eff.dir,
         eff.kind,
-        rangeWidth(eff.range, scope.params, scope.psigned, scope.pwidth),
+        rangeWidth(eff.range, scope.params, scope.psigned, scope.pwidth, scope.pwide),
         !!eff.signed,
       );
     else declare(p.name, null, null, 1);
@@ -458,7 +493,9 @@ function instantiate(
   for (const item of items) {
     if (item.type !== 'decl') continue;
     const isInteger = item.kind === 'integer' || item.kind === 'int';
-    const w = isInteger ? 32 : rangeWidth(item.range, scope.params, scope.psigned, scope.pwidth);
+    const w = isInteger
+      ? 32
+      : rangeWidth(item.range, scope.params, scope.psigned, scope.pwidth, scope.pwide);
     const kind = isInteger ? 'reg' : (item.kind as 'wire' | 'reg' | 'logic' | 'bit' | null);
     const twoState = item.kind === 'int';
     item.names.forEach((n, i) => {
@@ -474,6 +511,7 @@ function instantiate(
             undefined,
             undefined,
             scope.pwidth,
+            scope.pwide,
           ),
           b0 = evalConst(
             mdim[0].lsb,
@@ -482,6 +520,7 @@ function instantiate(
             undefined,
             undefined,
             scope.pwidth,
+            scope.pwide,
           );
         const a1 = evalConst(
             mdim[1].msb,
@@ -490,6 +529,7 @@ function instantiate(
             undefined,
             undefined,
             scope.pwidth,
+            scope.pwide,
           ),
           b1 = evalConst(
             mdim[1].lsb,
@@ -498,6 +538,7 @@ function instantiate(
             undefined,
             undefined,
             scope.pwidth,
+            scope.pwide,
           );
         const base0 = Math.min(a0, b0),
           size0 = Math.abs(a0 - b0) + 1;
@@ -529,8 +570,17 @@ function instantiate(
             undefined,
             undefined,
             scope.pwidth,
+            scope.pwide,
           ),
-          b = evalConst(dim.lsb, scope.params, scope.psigned, undefined, undefined, scope.pwidth);
+          b = evalConst(
+            dim.lsb,
+            scope.params,
+            scope.psigned,
+            undefined,
+            undefined,
+            scope.pwidth,
+            scope.pwide,
+          );
         const base = Math.min(a, b),
           size = Math.abs(a - b) + 1;
         const flat = flatName(path, n);
@@ -1263,6 +1313,7 @@ function expandGenerate(
   genvars: Set<string>,
   psigned: Map<string, boolean>,
   pwidth?: Map<string, number>,
+  pwide?: Map<string, { words: number[]; width: number }>,
 ): Item[] {
   const out: Item[] = [];
   const evalGenExpr = (e: Expr, env: Map<string, number>): number => {
@@ -1272,7 +1323,7 @@ function expandGenerate(
       merged.set(k, v);
       sgn.set(k, true); // genvars are integers: signed (F15)
     }
-    return evalConst(e, merged, sgn, undefined, undefined, pwidth);
+    return evalConst(e, merged, sgn, undefined, undefined, pwidth, pwide);
   };
   const expandBody = (body: GenBody, env: Map<string, number>, prefix: string): void => {
     const nextPrefix = body.label ? (prefix ? `${prefix}.${body.label}` : body.label) : prefix;

@@ -115,6 +115,13 @@ class Builder {
         if (f === '0' || f === '1') return this.constN(f === '1' ? maskOf(W) : 0, W, sx);
         if (e.xmask || e.zmask)
           throw new SynthError(`literal with x/z digits is not synthesizable`);
+        // an unsized decimal of 2^31 or more needs 33+ bits; cutting it to
+        // 32 would synthesize wrong logic for signed comparisons (F126)
+        const uw = (e as { uwidth?: number }).uwidth;
+        if ((uw != null && uw > 32) || (e as { wideWords?: unknown }).wideWords != null)
+          throw new SynthError(
+            `unsized decimal of 2^31 or more is not synthesizable — size the literal (e.g. 33'd3000000000)`,
+          );
         let v = (e.value & maskOf(e.width)) >>> 0;
         if (sx && e.width < W && e.width < 32) v = (signExtend(v, e.width) & maskOf(W)) >>> 0;
         return this.constN(v, W, sx);

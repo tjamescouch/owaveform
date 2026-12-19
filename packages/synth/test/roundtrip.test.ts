@@ -65,6 +65,15 @@ describe('outside the subset fails loudly, never silently', () => {
     );
   });
 
+  it('rejects an unsized decimal of 2^31 or more (F126)', () => {
+    // cut to 32 bits it would synthesize wrong logic for signed compares:
+    // s < 3000000000 must be true for every 32-bit signed s
+    expect(
+      synth(`module t(s, y); input signed [31:0] s; output y;
+        assign y = s < 3000000000; endmodule`),
+    ).toThrowError(/unsized decimal of 2\^31 or more is not synthesizable/);
+  });
+
   it('rejects blocking assignment in an edge process', () => {
     expect(
       synth(`module t(clk, y); input clk; output [7:0] y; reg [7:0] y;

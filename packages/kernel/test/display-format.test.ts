@@ -75,6 +75,41 @@ const CASES: Record<string, string> = {
       end
     endmodule
   `,
+
+  'a width with a leading zero pads with zeros, after any sign (F112)': `
+    module tb;
+      reg [3:0] a;
+      reg signed [31:0] n;
+      initial begin
+        a = 7; n = -7;
+        $display("%02h|%04d|%05d|%08b|%3d", a, a, n, a, a);
+        $finish;
+      end
+    endmodule
+  `,
+
+  '%% is one token and prints a single percent (F112)': `
+    module tb;
+      initial begin
+        $display("100%% done %0d%%", 8'd42);
+        $finish;
+      end
+    endmodule
+  `,
+
+  'arguments the format string does not use print after it (F112)': `
+    module tb;
+      reg [3:0] a;
+      integer k;
+      initial begin
+        a = 7; k = 42;
+        $display("v=", a);
+        $display("v=", k);
+        $display("a=%0d", a, k);
+        $finish;
+      end
+    endmodule
+  `,
 };
 
 describe.skipIf(!hasIcarus())('differential: $display formatting vs Icarus', () => {

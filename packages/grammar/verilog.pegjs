@@ -99,9 +99,17 @@ PortList
   / "(" _ ")" { return []; }
 
 PortItem
-  = dir:Direction __ kind:NetKind? _ sgn:(SIGNED __)? range:Range? _ name:Ident
+  = dir:Direction __ kind:PortNetKind? _ sgn:(SIGNED __)? range:Range? _ name:Ident
     { return { type: "ansi", dir, kind: kind || null, signed: !!sgn, range, name }; }
   / name:Ident { return { type: "plain", name }; }
+
+// bit and logic are not reserved words, so a port may be NAMED bit or
+// logic: they read as a type only when a range, signed, or a name
+// follows (F128); wire and reg are reserved and always a kind
+PortNetKind
+  = WIRE { return "wire"; }
+  / REG { return "reg"; }
+  / k:(LOGIC { return "logic"; } / BIT { return "bit"; }) _ &(SIGNED / "[" / [a-zA-Z_]) { return k; }
 
 Direction = INPUT { return "input"; } / OUTPUT { return "output"; } / INOUT { return "inout"; }
 NetKind

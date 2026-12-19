@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- **Review fixes F124–F129, F112, F126**: a function the compiler
+  refuses (2^31+ decimal) falls back to the interpreter instead of
+  stopping `simulate()` in the constructor (F124); values DERIVED from
+  a 2^31+ parameter stay wide — derived localparams (`DIV =
+  FREQ/BAUD`), generate conditions, signal ranges, instance overrides
+  reaching child-derived params, and memory reads beside a big decimal
+  (F125); the wide path now also covers `if`/`for` conditions,
+  `&&`/`||`, reductions, `===`/`!==`, case items, part selects and
+  function results, and `%h` of a negated big decimal wraps at the
+  operand's own width (`-3000000000` prints `14d2fa200`) (F127); a port
+  may be NAMED `bit` or `logic` — the word reads as a type only when a
+  range, `signed` or a name follows (F128); a clocked process's own
+  blocking writes no longer re-wake it, so `always @(posedge a)` that
+  clears and re-raises `a` runs once, as in Icarus (F129, the F117 rule
+  applied to every process); `$display` zero-pads widths with a leading
+  zero (`%05d` of -7 is `-0007`), treats `%%` as one token, and prints
+  arguments the format string does not use, each as a bare `%d` (F112);
+  synthesis REFUSES a 2^31+ unsized decimal instead of cutting it to 32
+  bits, which would make wrong logic for signed compares (F126). All
+  pinned against Icarus 12; 400 fresh diffuzz cases agree.
+
 - **Review fixes F117–F121, F113**: a combinational block that reads
   back its own blocking writes now settles at the updated value and
   stays wakeable after a loop-guard trip (F117, with a new diffuzz

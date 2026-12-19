@@ -159,8 +159,10 @@ export interface DisplayArg {
  */
 export function formatDisplay(fmt: string, args: (DisplayArg | number)[]): string {
   let i = 0;
-  return fmt
-    .replace(/%(\d*)([dhxbocst])/gi, (_m, width: string, conv: string) => {
+  const out = fmt
+    .replace(/%(?:%|(\d*)([dhxbocst]))/gi, (_m, width: string | undefined, conv?: string) => {
+      if (conv === undefined) return '%'; // %% is one token (F112)
+      width = width ?? '';
       const raw = args[i++] ?? 0;
       const a: DisplayArg = typeof raw === 'number' ? { v: raw, x: 0, w: 32 } : raw;
       const c = conv.toLowerCase();
@@ -253,11 +255,23 @@ export function formatDisplay(fmt: string, args: (DisplayArg | number)[]): strin
         }
       }
       const n = Number(width);
-      if (width && !minimal && n > s.length) s = ' '.repeat(n - s.length) + s;
+      if (width && !minimal && n > s.length) {
+        // a width with a leading zero pads with zeros, after the sign of
+        // a negative decimal: %05d of -7 is -0007 (F112, Icarus-matched)
+        if (width.length > 1 && width[0] === '0') {
+          if (s[0] === '-') s = '-' + '0'.repeat(n - s.length) + s.slice(1);
+          else s = '0'.repeat(n - s.length) + s;
+        } else s = ' '.repeat(n - s.length) + s;
+      }
       return s;
     })
     .replace(/\\n/g, '\n')
     .replace(/\\t/g, '\t');
+  // arguments the format string does not use print after it, each as a
+  // bare %d: $display("v=", a) is "v= 7" (F112, Icarus-matched)
+  let extra = '';
+  for (; i < args.length; i++) extra += formatDisplay('%d', [args[i]]);
+  return out + extra;
 }
 
 /** Value type used by Str arguments in syscalls. */

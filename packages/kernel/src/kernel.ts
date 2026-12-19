@@ -22,7 +22,10 @@ import {
 } from './types.js';
 import {
   assignCtx,
+  bigLitCaseItemEq,
+  bigLitTruthy,
   caseCtx,
+  containsBigLit,
   eval4,
   evalConst,
   evalBigLitSelf,
@@ -82,9 +85,18 @@ export class Kernel {
     for (const s of design.signals.values()) this.recordChange(s.name, s.value, s.xmask);
     this.ctx = { S: this.S, M: this.M, K: this.K, design };
     for (const [n, fn] of design.functions) {
-      this.K.fn[n] = opts.interpret
-        ? makeInterpretedFn(fn, this.ctx)
-        : compileFunction(fn, design)(this.S, this.M, this.K);
+      if (opts.interpret) {
+        this.K.fn[n] = makeInterpretedFn(fn, this.ctx);
+      } else {
+        // a function the compiler refuses (an unsized decimal of 2^31 or
+        // more, F124) falls back to the interpreted reference instead of
+        // stopping the whole simulation in the constructor
+        try {
+          this.K.fn[n] = compileFunction(fn, design)(this.S, this.M, this.K);
+        } catch {
+          this.K.fn[n] = makeInterpretedFn(fn, this.ctx);
+        }
+      }
     }
     if (opts.interpret) {
       this.evalE = (e) => evalExpr(e, this.ctx);
@@ -226,10 +238,10 @@ export class Kernel {
    * while it runs, so in Verilog it never sees its own changes (F117).
    * Everything else — other blocks, continuous assigns — wakes as usual.
    */
-  runningComb: Wakeable | null = null;
+  runningProc: Wakeable | null = null;
 
   enqueue(w: Wakeable): void {
-    if (w.queued || w === this.runningComb) return;
+    if (w.queued || w === this.runningProc) return;
     w.queued = true;
     this.active.push(w);
   }
@@ -629,11 +641,14 @@ export class Kernel {
       case 'block':
         for (const st of s.stmts) yield* this.exec(st);
         break;
-      case 'if':
-        // an unknown condition executes the else branch (LRM: x/z is not true)
-        if (this.eval4(s.cond).v !== 0) yield* this.exec(s.then);
+      case 'if': {
+        // an unknown condition executes the else branch (LRM: x/z is not true);
+        // a condition holding a 2^31+ decimal tests at its full width (F127)
+        const bt = bigLitTruthy(s.cond, this.ctx);
+        if (bt !== null ? bt : this.eval4(s.cond).v !== 0) yield* this.exec(s.then);
         else if (s.else) yield* this.exec(s.else);
         break;
+      }
       case 'case': {
         const [cw, cs] = caseCtx(s, this.ctx);
         const subj = this.eval4(s.subject, cw, cs);
@@ -657,7 +672,11 @@ export class Kernel {
         const init = this.eval4(s.init.expr, ...this.assignCtx(s.init.lv as RtLValue, s.init.expr));
         this.writeLValue(s.init.lv as RtLValue, init.v, init.x);
         let guard = 0;
-        while (this.eval4(s.cond).v !== 0) {
+        const loops = (): boolean => {
+          const bt = bigLitTruthy(s.cond, this.ctx);
+          return bt !== null ? bt : this.eval4(s.cond).v !== 0;
+        };
+        while (loops()) {
           yield* this.exec(s.body);
           const step = this.eval4(
             s.step.expr,
@@ -705,6 +724,14 @@ export class Kernel {
     cw?: number,
     cs?: boolean,
   ): boolean {
+    if (containsBigLit(item)) {
+      // a 2^31+ decimal item compares at its own width, so a 32-bit
+      // subject never aliases it; it has no x bits, so a subject with
+      // any x or z cannot case-equal it (F127)
+      if (subj.x) return false;
+      const r = bigLitCaseItemEq(subj.v, cw ?? 32, cs ?? false, item, this.ctx);
+      if (r !== null) return r;
+    }
     const it = this.eval4(item, cw, cs);
     // plain case is case equality (x must match x); casez/casex widen the
     // item's literal z (and x) bits into don't-cares
@@ -737,18 +764,7 @@ class Process implements Wakeable {
   run(): void {
     if (this.gen) return; // suspended at a # delay: triggers are ignored (LRM)
     this.gen = this.makeGen();
-    if (this.def.kind === 'comb') {
-      // a comb block runs to completion synchronously (# is refused in it);
-      // mark it as the running comb so its own writes do not re-wake it (F117)
-      this.kernel.runningComb = this;
-      try {
-        this.resume();
-      } finally {
-        this.kernel.runningComb = null;
-      }
-    } else {
-      this.resume();
-    }
+    this.resume();
   }
 
   private makeGen(): Generator<number, void> {
@@ -762,6 +778,13 @@ class Process implements Wakeable {
   }
 
   private resume(): void {
+    // while a process executes it is not waiting at its sensitivity list,
+    // so events made by its own blocking writes must not re-wake it:
+    // F117 for combinational blocks, F129 for clocked ones. The marker
+    // also covers a continuation after a # delay, which enters here
+    // directly without run().
+    const prev = this.kernel.runningProc;
+    this.kernel.runningProc = this;
     try {
       const r = this.gen!.next();
       if (r.done) {
@@ -777,6 +800,8 @@ class Process implements Wakeable {
     } catch (err) {
       this.gen = null;
       if (err !== FINISH) throw err;
+    } finally {
+      this.kernel.runningProc = prev;
     }
   }
 }

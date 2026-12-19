@@ -266,6 +266,8 @@ export interface EvalCtx {
   LW?: Record<string, number>;
   /** local signedness: parameters are signed unless declared otherwise */
   LS?: Record<string, boolean>;
+  /** full words of locals wider than 32 bits (2^31+ parameters, F125) */
+  LWIDE?: Record<string, number[]>;
 }
 
 /** Constant expression evaluation during elaboration: ids resolve via
@@ -278,6 +280,7 @@ export function evalConst(
   W?: number,
   S?: boolean,
   widths?: Map<string, number>,
+  wides?: Map<string, { words: number[]; width: number }>,
 ): number {
   const ctx: EvalCtx = {
     S: Object.create(null),
@@ -296,6 +299,7 @@ export function evalConst(
     L: Object.fromEntries(params),
     LW: Object.fromEntries([...params.keys()].map((k) => [k, widths?.get(k) ?? 32])),
     LS: signed ? Object.fromEntries(signed) : {},
+    LWIDE: wides ? Object.fromEntries([...wides].map(([k, v]) => [k, v.words])) : undefined,
   };
   return evalExpr(e, ctx, W, S);
 }
@@ -332,8 +336,9 @@ export function evalConstParamValue(
   signed?: Map<string, boolean>,
   widths?: Map<string, number>,
   declWidth?: number,
+  wides?: Map<string, { words: number[]; width: number }>,
 ): number {
-  const ctx = paramCtx(params, signed, widths);
+  const ctx = paramCtx(params, signed, widths, wides);
   // The 32-bit carry context applies only to a parameter without a range
   // (F42): Icarus evaluates a ranged parameter at the larger of the
   // declared width and the expression's own width, so a / or % after a
@@ -350,6 +355,7 @@ function paramCtx(
   params: Map<string, number>,
   signed?: Map<string, boolean>,
   widths?: Map<string, number>,
+  wides?: Map<string, { words: number[]; width: number }>,
 ): EvalCtx {
   return {
     S: Object.create(null),
@@ -368,6 +374,7 @@ function paramCtx(
     L: Object.fromEntries(params),
     LW: Object.fromEntries([...params.keys()].map((k) => [k, widths?.get(k) ?? 32])),
     LS: signed ? Object.fromEntries(signed) : {},
+    LWIDE: wides ? Object.fromEntries([...wides].map(([k, v]) => [k, v.words])) : undefined,
   };
 }
 
@@ -398,12 +405,82 @@ function containsBigLit(e: RtExpr): boolean {
   return found;
 }
 
+/** does the expression read a LOCAL wider than 32 bits (a 2^31+ parameter
+ * carried into this context, F125)? ctx-dependent, so never cached */
+function refsBigLocal(e: RtExpr, ctx: EvalCtx): boolean {
+  if (e.type === 'id') {
+    const n = (e as { name: string }).name;
+    return !!ctx.L && n in ctx.L && (ctx.LW?.[n] ?? 32) > 32;
+  }
+  for (const k of ['l', 'r', 'e', 'c', 't', 'f'] as const) {
+    const sub = (e as unknown as Record<string, RtExpr | undefined>)[k];
+    if (sub && typeof sub === 'object' && 'type' in sub && refsBigLocal(sub, ctx)) return true;
+  }
+  if ('parts' in e && Array.isArray((e as { parts?: RtExpr[] }).parts))
+    return (e as { parts: RtExpr[] }).parts.some((x) => refsBigLocal(x, ctx));
+  return false;
+}
+
+/** the node types the wide calculus can walk; anything else -- a part
+ * select, a memory read, a function call -- is resolved in place to a
+ * literal of its self width and sign, so (a[7:0] * 3000000000) and
+ * m[1] < 3000000000 take the wide path too (F125, F127). null = an x or
+ * z appeared, so the caller falls back to the 32-bit evaluators. */
+const WIDE_TYPES = new Set(['num', 'id', 'un', 'bin', 'cond', 'concat', 'repl']);
+function resolveOpaque(e: RtExpr, ctx: EvalCtx): RtExpr | null {
+  if (!WIDE_TYPES.has(e.type)) {
+    const r = eval4(e, ctx);
+    if (r.x) return null;
+    return {
+      type: 'num',
+      value: r.v >>> 0,
+      width: selfWidth(e, ctx),
+      signed: selfSigned(e, ctx),
+    } as unknown as RtExpr;
+  }
+  let changed = false;
+  const copy: Record<string, unknown> = { ...(e as unknown as object) };
+  for (const k of ['l', 'r', 'e', 'c', 't', 'f'] as const) {
+    const sub = (e as unknown as Record<string, RtExpr | undefined>)[k];
+    if (sub && typeof sub === 'object' && 'type' in sub) {
+      const rs = resolveOpaque(sub, ctx);
+      if (rs === null) return null;
+      if (rs !== sub) {
+        copy[k] = rs;
+        changed = true;
+      }
+    }
+  }
+  const parts = (e as { parts?: RtExpr[] }).parts;
+  if (Array.isArray(parts)) {
+    const np: RtExpr[] = [];
+    for (const x of parts) {
+      const rx = resolveOpaque(x, ctx);
+      if (rx === null) return null;
+      np.push(rx);
+    }
+    if (np.some((x, i) => x !== parts[i])) {
+      copy.parts = np;
+      changed = true;
+    }
+  }
+  // the per-node caches are non-enumerable, so the spread copy above
+  // carries none of them over to the rebuilt node
+  return changed ? (copy as unknown as RtExpr) : e;
+}
+
 /** a WideLookup over live signals and locals, for the F113 runtime path;
  * x or z anywhere makes it refuse, so the caller falls back */
 function rtWideLookup(ctx: EvalCtx): WideLookup {
   return (n) => {
-    if (ctx.L && n in ctx.L)
-      return { words: [ctx.L[n] >>> 0], width: ctx.LW?.[n] ?? 32, signed: !!ctx.LS?.[n] };
+    if (ctx.L && n in ctx.L) {
+      const lw = ctx.LW?.[n] ?? 32;
+      const words = ctx.LWIDE?.[n];
+      if (words) return { words, width: lw, signed: !!ctx.LS?.[n] };
+      // a wide local without its words cannot be read truncated (F125)
+      if (lw > 32) return null;
+      return { words: [ctx.L[n] >>> 0], width: lw, signed: !!ctx.LS?.[n] };
+    }
     const s = ctx.S[n];
     if (!s || s.xmask || s.zmask) return null;
     if (s.wide) return { words: Array.from(s.wide), width: s.width, signed: s.signed };
@@ -418,13 +495,55 @@ function rtWideLookup(ctx: EvalCtx): WideLookup {
  * so 3000000000 > 5 is true and 3000000000 / 2 is 1500000000 even in a
  * 32-bit context. Returns null when the wide path cannot evaluate it.
  */
-function tryBigLitWide(e: RtExpr, W: number, ctx: EvalCtx): number | null {
+/** the truth value of a condition holding a 2^31+ decimal, at its own
+ * self-determined width: if (4294967296) is true (F127). null = no big
+ * literal, or x/z in the way -- the caller uses its normal evaluation */
+export function bigLitTruthy(e: RtExpr, ctx: EvalCtx): boolean | null {
+  if (!containsBigLit(e) && !refsBigLocal(e, ctx)) return null;
+  const re = resolveOpaque(e, ctx);
+  if (re === null) return null;
   const lk = rtWideLookup(ctx);
-  const sgn = wideSigned(e, lk);
+  const w = wideSelfWidth(re, lk);
+  const sg = wideSigned(re, lk);
+  if (w === null || sg === null) return null;
+  const v = wideVal(re, BigInt(w), sg, lk);
+  return v === null ? null : v !== 0n;
+}
+
+/** does a case item holding a 2^31+ decimal match the already-evaluated
+ * subject? The comparison runs at the larger of the two widths, so a
+ * 32-bit subject never aliases a 33-bit item (F127). null = fall back */
+export function bigLitCaseItemEq(
+  sv: number,
+  sw: number,
+  ss: boolean,
+  item: RtExpr,
+  ctx: EvalCtx,
+): boolean | null {
+  const ri = resolveOpaque(item, ctx);
+  if (ri === null) return null;
+  const lk = rtWideLookup(ctx);
+  const iw = wideSelfWidth(ri, lk);
+  const isg = wideSigned(ri, lk);
+  if (iw === null || isg === null) return null;
+  const cw = BigInt(Math.max(iw, sw));
+  const cs = isg && ss;
+  let a = BigInt(sv >>> 0) & ((1n << BigInt(sw)) - 1n);
+  if (cs && BigInt(sw) < cw && (a >> BigInt(sw - 1)) & 1n)
+    a = (a - (1n << BigInt(sw))) & ((1n << cw) - 1n);
+  const b = wideVal(ri, cw, cs, lk);
+  return b === null ? null : a === b;
+}
+
+function tryBigLitWide(e: RtExpr, W: number, ctx: EvalCtx): number | null {
+  const re = resolveOpaque(e, ctx);
+  if (re === null) return null;
+  const lk = rtWideLookup(ctx);
+  const sgn = wideSigned(re, lk);
   if (sgn === null) return null;
-  const self = wideSelfWidth(e, lk);
+  const self = wideSelfWidth(re, lk);
   if (self === null) return null;
-  const v = wideVal(e, BigInt(Math.max(W, self)), sgn, lk);
+  const v = wideVal(re, BigInt(Math.max(W, self)), sgn, lk);
   if (v === null) return null;
   return Number(v & ((1n << BigInt(W)) - 1n)) >>> 0;
 }
@@ -445,11 +564,14 @@ function wideValueWidth(e: RtExpr, lookup?: WideLookup): number | null {
     case 'repl':
       return wideSelfWidth(e, lookup);
     case 'un': {
+      if (['!', '&', '|', '^', '~&', '~|', '~^', '^~'].includes(node.op!)) return 1;
+      // negation wraps at the operand's self width, as Icarus prints it:
+      // %h of -3000000000 is the 33-bit pattern 14d2fa200 (F127)
       const c = wideValueWidth(node.e!, lookup);
-      return c === null ? null : node.op === '-' ? cap(c + 1) : c;
+      return c;
     }
     case 'bin': {
-      if (CMP_OPS.has(node.op!)) return 1;
+      if (CMP_OPS.has(node.op!) || node.op === '&&' || node.op === '||') return 1;
       const l = wideValueWidth(node.l!, lookup);
       if (l === null) return null;
       // a logical right shift works on the operand's self-width pattern:
@@ -487,15 +609,21 @@ export function evalBigLitSelf(
   e: RtExpr,
   ctx: EvalCtx,
 ): { big: bigint; w: number; s: boolean } | null {
-  return evalBigLitWide(e, rtWideLookup(ctx));
+  if (!containsBigLit(e) && !refsBigLocal(e, ctx)) return null;
+  const re = resolveOpaque(e, ctx);
+  if (re === null) return null;
+  return evalBigLitWide(re, rtWideLookup(ctx), true);
 }
 
-/** the same, over an explicit lookup — for parameter values at elaboration */
+/** the same, over an explicit lookup — for parameter values at elaboration.
+ * force skips the literal scan, for an expression whose bigness comes from
+ * a name (a 2^31+ parameter, F125) rather than a literal of its own */
 export function evalBigLitWide(
   e: RtExpr,
   lk?: WideLookup,
+  force = false,
 ): { big: bigint; w: number; s: boolean } | null {
-  if (!containsBigLit(e)) return null;
+  if (!force && !containsBigLit(e)) return null;
   const sgn = wideSigned(e, lk);
   if (sgn === null) return null;
   const self = wideSelfWidth(e, lk);
@@ -517,7 +645,10 @@ export function evalExpr(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): numb
     W = selfWidth(e, ctx);
     S = selfSigned(e, ctx);
   }
-  if ((e.type === 'bin' || e.type === 'un' || e.type === 'cond') && containsBigLit(e)) {
+  if (
+    (e.type === 'bin' || e.type === 'un' || e.type === 'cond') &&
+    (containsBigLit(e) || refsBigLocal(e, ctx))
+  ) {
     const r = tryBigLitWide(e, W, ctx);
     if (r !== null) return r;
   }
@@ -887,7 +1018,10 @@ export function eval4(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): VX {
     W = selfWidth(e, ctx);
     S = selfSigned(e, ctx);
   }
-  if ((e.type === 'bin' || e.type === 'un' || e.type === 'cond') && containsBigLit(e)) {
+  if (
+    (e.type === 'bin' || e.type === 'un' || e.type === 'cond') &&
+    (containsBigLit(e) || refsBigLocal(e, ctx))
+  ) {
     // the lookup refuses x/z signals, so the fallback keeps x semantics
     const r = tryBigLitWide(e, W, ctx);
     if (r !== null) return { v: r, x: 0 };
@@ -1293,13 +1427,14 @@ function wideSigned(e: RtExpr, lookup?: WideLookup): boolean | null {
       return r ? r.signed : null;
     }
     case 'un':
+      if (['!', '&', '|', '^', '~&', '~|', '~^', '^~'].includes(node.op!)) return false; // 1 unsigned bit
       return node.op === '~' || node.op === '-' || node.op === '+'
         ? wideSigned(node.e!, lookup)
         : null;
     case 'bin': {
       if (node.op === '<<' || node.op === '>>' || node.op === '>>>')
         return wideSigned(node.l!, lookup);
-      if (CMP_OPS.has(node.op!)) return false; // a comparison result is 1 unsigned bit
+      if (CMP_OPS.has(node.op!) || node.op === '&&' || node.op === '||') return false;
       const l = wideSigned(node.l!, lookup);
       const r = wideSigned(node.r!, lookup);
       return l === null || r === null ? null : l && r;
@@ -1317,7 +1452,7 @@ function wideSigned(e: RtExpr, lookup?: WideLookup): boolean | null {
   }
 }
 
-const CMP_OPS = new Set(['<', '>', '<=', '>=', '==', '!=']);
+const CMP_OPS = new Set(['<', '>', '<=', '>=', '==', '!=', '===', '!==']);
 
 /** the self-determined width of a constant expression (for concatenation
  * elements, which do not take the outer context's width) */
@@ -1337,13 +1472,14 @@ function wideSelfWidth(e: RtExpr, lookup?: WideLookup): number | null {
       return r ? r.width : null;
     }
     case 'un':
+      if (['!', '&', '|', '^', '~&', '~|', '~^', '^~'].includes(node.op!)) return 1; // reductions and ! are 1 bit
       return node.op === '~' || node.op === '-' || node.op === '+'
         ? wideSelfWidth(node.e!, lookup)
         : null;
     case 'bin': {
       if (node.op === '<<' || node.op === '>>' || node.op === '>>>')
         return wideSelfWidth(node.l!, lookup);
-      if (CMP_OPS.has(node.op!)) return 1; // a comparison result is 1 bit
+      if (CMP_OPS.has(node.op!) || node.op === '&&' || node.op === '||') return 1;
       const l = wideSelfWidth(node.l!, lookup);
       const r = wideSelfWidth(node.r!, lookup);
       return l === null || r === null ? null : Math.max(l, r);
@@ -1418,6 +1554,27 @@ function wideVal(e: RtExpr, W: bigint, sgn: boolean, lookup?: WideLookup): bigin
       return raw;
     }
     case 'un': {
+      if (['!', '&', '|', '^', '~&', '~|', '~^', '^~'].includes(node.op!)) {
+        // reductions and ! take their operand self-determined (F127)
+        const ow = wideSelfWidth(node.e!, lookup);
+        const os = wideSigned(node.e!, lookup);
+        if (ow === null || os === null) return null;
+        const v = wideVal(node.e!, BigInt(ow), os, lookup);
+        if (v === null) return null;
+        const full = (1n << BigInt(ow)) - 1n;
+        let b: boolean;
+        if (node.op === '!') b = v === 0n;
+        else if (node.op === '&') b = v === full;
+        else if (node.op === '~&') b = v !== full;
+        else if (node.op === '|') b = v !== 0n;
+        else if (node.op === '~|') b = v === 0n;
+        else {
+          let parity = 0n;
+          for (let t = v; t > 0n; t >>= 1n) parity ^= t & 1n;
+          b = node.op === '^' ? parity === 1n : parity === 0n;
+        }
+        return b ? 1n : 0n;
+      }
       const v = wideVal(node.e!, W, sgn, lookup);
       if (v === null) return null;
       if (node.op === '~') return maskW(~v, W);
@@ -1426,6 +1583,21 @@ function wideVal(e: RtExpr, W: bigint, sgn: boolean, lookup?: WideLookup): bigin
       return null;
     }
     case 'bin': {
+      if (node.op === '&&' || node.op === '||') {
+        // logical operands are self-determined truth values (F127)
+        const truth = (x: RtExpr): boolean | null => {
+          const xw = wideSelfWidth(x, lookup);
+          const xs = wideSigned(x, lookup);
+          if (xw === null || xs === null) return null;
+          const xv = wideVal(x, BigInt(xw), xs, lookup);
+          return xv === null ? null : xv !== 0n;
+        };
+        const a = truth(node.l!);
+        if (a === null) return null;
+        const b = truth(node.r!);
+        if (b === null) return null;
+        return (node.op === '&&' ? a && b : a || b) ? 1n : 0n;
+      }
       if (node.op === '<<' || node.op === '>>' || node.op === '>>>') {
         const l = wideVal(node.l!, W, sgn, lookup);
         // the count is self-determined (F52): 4-bit 15+1 shifts by 0
@@ -1465,6 +1637,7 @@ function wideVal(e: RtExpr, W: bigint, sgn: boolean, lookup?: WideLookup): bigin
           case '>=':
             return a >= b ? 1n : 0n;
           case '==':
+          case '===': // the wide path never sees x/z, where === is ==
             return a === b ? 1n : 0n;
           default:
             return a !== b ? 1n : 0n;

@@ -101,10 +101,14 @@ settle…`) and moves on instead of hanging.
 ## System tasks
 
 - `$display`/`$write` support `%d %h %x %b %o %c %s %t`, optional field
-  widths (`%3d`), `%0` for minimal width, and `\n`/`\t`. Padding is
+  widths (`%3d`), `%0` for minimal width, `%%` for a literal percent,
+  and `\n`/`\t`. Padding is
   Icarus-matched: bare `%d` space-pads to the operand's maximal decimal
   width, `%h`/`%b`/`%o` zero-pad to the operand width, `%0…` strips to
-  minimal. `%d`/`%0d` of a signed operand prints signed decimal
+  minimal, and a width with a leading zero (`%04d`, `%02h`) pads with
+  zeros, after the sign of a negative decimal (`%05d` of -7 is
+  `-0007`). Arguments the format string does not use print after it,
+  each as a bare `%d` (F112). `%d`/`%0d` of a signed operand prints signed decimal
   (Icarus-matched). **`%t` stays minimal** (raw ticks, no `$timeformat`
   padding — deviation). String literals as `$display` arguments are still
   rejected by the grammar (`display-format.test.ts` holds all of this to
@@ -174,9 +178,13 @@ FSMs and case qualifiers):
   Verilog-2001/2005 (`reg [1:0] priority;` parses and runs). The
   keyword reading wins wherever both could apply, so this accepts a
   superset of both standards — Icarus in SV mode would reject
-  `reg unique;`, we do not.
-- **Combinational self-triggering** (F117): a comb block's own
-  blocking writes do not re-wake it while it runs — the block is not
+  `reg unique;`, we do not. A PORT may be named `bit` or `logic`
+  (`module m(input bit, output y)`): the word reads as a type only
+  when a range, `signed`, or a name follows (F128).
+- **Process self-triggering** (F117, F129): a process's own
+  blocking writes do not re-wake it while it runs — clocked blocks
+  included (`always @(posedge a)` that clears and re-raises `a` runs
+  once, as in Icarus), and continuations after a `#` delay — the block is not
   waiting at its `@(*)` during execution, so in Verilog it never sees
   its own changes. The default-then-update idiom
   (`z = 0; z = z | a;`) settles at the updated value; the loop budget
@@ -316,10 +324,20 @@ P = 3000000000 + 5` is the positive 3000000005). When a signal in
   folds context-dependently in Icarus (one subexpression, three
   contexts, three answers when probed); owaveform cuts it at the
   context width like every other operator. Sized multiplies agree
-  everywhere tested. A constant form outside this list (a reduction,
-  division by zero) and any non-constant right-hand side without a
-  2^31+ decimal evaluate at 32 bits and zero-extend. Traces and the
-  viewer carry the low 32 bits.
+  everywhere tested. The wide path also covers (F125, F127): values
+  DERIVED from a 2^31+ parameter (`localparam DIV = FREQ / BAUD`,
+  generate conditions, signal ranges, instance overrides reaching
+  child-derived params); `if`/`for` conditions, `&&`/`||`, reductions,
+  `===`/`!==` and case items (a 32-bit subject never aliases a 33-bit
+  item); part selects, memory reads and function results beside a 2^31+
+  decimal (resolved in place at their self width); and `%h` of a
+  negated 2^31+ decimal, which wraps at the operand's own width
+  (`-3000000000` prints `14d2fa200`). Division by zero evaluates at 32
+  bits and zero-extends; a function whose body holds a 2^31+ decimal
+  runs interpreted instead of compiled (F124). Synthesis REFUSES a
+  2^31+ unsized decimal (`SynthError`, F126): cut to 32 bits it would
+  make wrong logic for signed compares; size the literal instead.
+  Traces and the viewer carry the low 32 bits.
 - **Indexed part-selects** `[base +: w]` / `[base -: w]`: width constant, base may
   be dynamic (reads, blocking/non-blocking writes, functions).
 - **Tristate (Z-plane lite)**: whole-signal continuous assigns evaluate a (value,
