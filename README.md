@@ -36,20 +36,26 @@ pasted straight into the editor — output matches Icarus Verilog exactly._
   `logic`, `always_ff`/`always_comb`/`always_latch`, `bit`/`int`, fill
   literals (`s == '1` at `s`'s own width) — every deviation from IEEE 1364
   documented in [SEMANTICS.md](docs/SEMANTICS.md)
-- **Icarus Verilog as the oracle**: a 500-seed differential fuzz corpus
-  (plain, x, signed and SystemVerilog modes) and per-feature diff tests run
-  in CI; 500 random cases fuzz nightly
+- **Icarus Verilog 13.0 as the oracle**: a 600-seed differential fuzz corpus
+  (plain, x, signed, wide, and SystemVerilog modes), parameter/mixed fuzzers,
+  and per-feature diff tests run in CI; date-seeded random suites fuzz nightly
+- **Multi-file projects**: open local folders, `.zip` archives, or multi-file
+  bundles via `IMPORT ▾` (or drag and drop), switch top/testbench roots, and
+  compile 50-module / 3,000+-signal hierarchies in under a second
 - **Viewer built for scale**: windowed LOD rendering (1M transitions / 500
-  signals under a 16ms frame budget), hierarchy tree with search, five radices,
-  named markers with a Δ table, keyboard navigation, PAN/ZOOM drag modes
+  signals under a 16ms frame budget), `WAVE` / `CODE` / `SPLIT` views,
+  hierarchy tree with search, five radices, named markers with a Δ table,
+  keyboard navigation, ZOOM/PAN drag modes, and `ps`/`ns`/`us` timing axes
 - **VCD in and out**: streaming quirk-tolerant reader (drag a Verilator/Icarus
   dump onto the wave pane) and writer
-- **Synthesis with receipts**: RTL → word netlist → optimize → LUT4 + flops,
-  two backends from one mapped network, and every step must simulate
-  bit-identically against the original in our kernel _and_ in Icarus —
-  the netlist is checked the same way the simulator was built
-- **Shareable**: session sidecar JSON, `#src=` URLs with the design compressed
-  into the fragment, offline-capable PWA, dependency-free single-file build
+- **Synthesis, STA & gate-delay glitches**: RTL → word netlist → optimize →
+  ECP5 `LUT4` / `TRELLIS_FF` / `MULT18X18D` / `DP16KD`, live $f_{\max}$ and
+  critical-path slack next to the waveforms, and an optional picosecond
+  `GATE TIMING` simulator that surfaces combinational bounces and setup/hold
+  `X`-injection
+- **Shareable**: `#src=` single-file and `#proj=` multi-file URLs (with
+  automatic `.owave-project.json` bundle fallback past 8,192 chars), session
+  sidecar JSON, offline-capable PWA, dependency-free single-file build
 
 ## Synthesis: the netlist you can check
 
@@ -112,14 +118,15 @@ The packages on npm need no flag.
 
 ## Packages
 
-| Package                | What it is                                                |
-| ---------------------- | --------------------------------------------------------- |
-| `@owaveform/grammar`   | peggy grammar, preprocessor, and AST types for the subset |
-| `@owaveform/kernel`    | event-driven simulation kernel (no DOM)                   |
-| `@owaveform/synth`     | word netlist, optimize passes, LUT4 techmap, two backends |
-| `@owaveform/vcd`       | streaming VCD reader/writer                               |
-| `@owaveform/wave-view` | three.js waveform viewer component, framework-free        |
-| `@owaveform/app`       | the web app, a thin shell over the packages               |
+| Package                | What it is                                                          |
+| ---------------------- | ------------------------------------------------------------------- |
+| `@owaveform/grammar`   | peggy grammar, preprocessor, and AST types for the subset           |
+| `@owaveform/kernel`    | event-driven 4-state simulation kernel (no DOM)                     |
+| `@owaveform/project`   | multi-file project compiler, manifest/auto-discovery, bundles & CLI |
+| `@owaveform/synth`     | word netlist, optimize passes, ECP5 techmap, STA & timed gate sim   |
+| `@owaveform/vcd`       | streaming VCD reader/writer                                         |
+| `@owaveform/wave-view` | three.js waveform viewer component, framework-free                  |
+| `@owaveform/app`       | the web app, a thin shell over the packages                         |
 
 The supported language subset and every deliberate deviation from IEEE 1364 are
 documented in [SEMANTICS.md](docs/SEMANTICS.md). Architecture decisions live in

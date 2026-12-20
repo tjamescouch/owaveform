@@ -484,3 +484,50 @@ We choose **Option A**. Working agreement 2 makes Icarus's default mode the
 oracle, every existing differential suite and frozen corpus runs without
 `-gstrict-expr-width`, and Option B would reverse the semantics behind F66,
 F75, F113, F125, F127, and F132.
+
+## D25 — Multi-file projects, pure-TS ZIP import, and pruned #proj= bundles (2026-12-20)
+
+Real coursework and FPGA designs live across folders of `.v`/`.sv` sources and
+`.vh`/`.svh` headers rather than one editor buffer. `@owaveform/project`
+compiles multi-file projects from either an explicit `owaveform.json` manifest
+(`top`, `files`, `includeDirs`, `defines`) or plain-folder auto-discovery,
+resolving scoped `` `include `` directives and macro state across files without
+touching `@owaveform/kernel`'s single-AST elaborator contract.
+
+- **Sharing**: `createProjectBundle` prunes unreachable files from the active
+  top/testbench closure and hashes every kept file with SHA-256. Projects whose
+  compressed `#proj=` URL fits within `8,192` characters copy straight to the
+  clipboard; larger projects download a self-verifying `.owave-project.json`
+  bundle (`verifyProjectBundle` flags edits or truncation on load).
+- **Browser & Node 20 portability**: `@owaveform/app` reads folders via the
+  File System Access API (`webkitdirectory` and drag-and-drop fallbacks) and
+  extracts `.zip` archives in memory with a pure-TypeScript RFC 1951
+  `deflate-raw` fallback where `DecompressionStream('deflate-raw')` is absent.
+- **Speed budget**: a 50-module, 3,105-signal multi-file fixture elaborates and
+  initializes `t=0` in ~81 ms cold / ~62 ms warm locally, enforced under a
+  `1,000 ms` local budget (`2,500 ms` on CI) in `pnpm bench` and Vitest.
+
+## D26 — Static timing analysis and 4-state picosecond inertial gate-timing simulation (2026-12-20)
+
+Zero-delay RTL simulation matches Icarus cycle-for-cycle, which intentionally
+hides two hardware realities: combinational hazard/carry-ripple bouncing
+between clock edges, and `[t_setup, t_hold]` violations when a path exceeds the
+clock period. Stage 5 (`ROADMAP.md`) adds both on top of `MappedNetlist`
+without altering default RTL simulation:
+
+- **Static Timing Analysis (`analyzeTiming`)**: checks combinational cycles and
+  runs two topological delay passes over `ECP5_TIMING_MODEL` (representative
+  ECP5-6 cell delays plus base + per-fanout routing delays): all startpoints
+  for overall `in2reg`/`in2out` paths, and register/BRAM startpoints only for
+  exact synchronous `reg2reg` $f_{\max}$, named RTL `TimingHop[]` critical
+  paths, and min-delay hold slack.
+- **4-state picosecond gate simulator (`simulateTimedMapped`)**: min-heap event
+  queue at `1 ps` resolution. `evalLut4State` evaluates every `LUT4` truth
+  table under exact Kleene dominance (`0 & X = 0`, `1 | X = 1`, `1 ^ X = X`) so
+  `X` neither vanishes nor over-pessimizes masked inputs. Combinational `LUT4`
+  and `MULT18X18D` outputs use **inertial** scheduling (pulses narrower than
+  cell + wire delay cancel; wider staggered arrivals propagate as visible bus
+  bounces), while `TRELLIS_FF` and `DP16KD` monitor `[t_clk - t_su, t_clk + t_h)`
+  and inject `X` onto the violating output when a data/address/enable bit
+  transitions inside the forbidden window. Analog transmission-line ringing
+  (SPICE/IBIS) is out of scope by design.
