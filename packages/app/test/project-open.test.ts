@@ -7,7 +7,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { deflateRawSync } from 'node:zlib';
 import { simulateProject } from '@owaveform/project';
-import { readZipArchive, ZipError } from '../src/zip.js';
+import { inflateRawFallback, readZipArchive } from '../src/zip.js';
 import { loadProjectFromFileList, loadProjectFromZip } from '../src/project-loader.js';
 
 interface ZipEntrySpec {
@@ -171,9 +171,18 @@ describe('ZIP security and archive limits', () => {
     expect(unpacked.files.get('inc/defs.vh')).toBe(MULTI_FILE_PROJECT['inc/defs.vh']);
   });
 
+  it('inflates raw deflate via pure-TS RFC 1951 fallback and enforces maxBytes', () => {
+    const text = 'module m(input clk);\n'.repeat(40) + 'endmodule\n';
+    const raw = new TextEncoder().encode(text);
+    const deflated = new Uint8Array(deflateRawSync(raw));
+    const out = inflateRawFallback(deflated, raw.length + 16, 'm.v');
+    expect(new TextDecoder().decode(out)).toBe(text);
+    expect(() => inflateRawFallback(deflated, 16, 'm.v')).toThrow(/uncompressed size limit/i);
+  });
+
   it('rejects ZIP paths that escape the project directory', async () => {
     const escapeZip = makeZip([{ name: '../evil.v', content: 'module evil; endmodule' }]);
-    await expect(readZipArchive(escapeZip)).rejects.toThrow(ZipError);
+    await expect(readZipArchive(escapeZip)).rejects.toThrow(/escapes/i);
 
     const nestedEscape = makeZip([{ name: 'a/../../evil.v', content: 'module evil; endmodule' }]);
     await expect(readZipArchive(nestedEscape)).rejects.toThrow(/escapes/i);

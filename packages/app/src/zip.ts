@@ -45,18 +45,236 @@ function findEocd(view: DataView): number {
   });
 }
 
+const LEN_BASE = [
+  3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+  163, 195, 227, 258,
+];
+const LEN_EXTRA = [
+  0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+const DIST_BASE = [
+  1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049,
+  3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+const DIST_EXTRA = [
+  0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+];
+const CL_ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+interface HuffmanTable {
+  maxBits: number;
+  /** Map from `(len << 16) | code` -> symbol */
+  codes: Map<number, number>;
+}
+
+function buildHuffman(lengths: number[]): HuffmanTable {
+  let maxBits = 0;
+  const blCount = new Int32Array(16);
+  for (const len of lengths) {
+    if (len > 0) {
+      blCount[len]++;
+      if (len > maxBits) maxBits = len;
+    }
+  }
+  const nextCode = new Int32Array(16);
+  let code = 0;
+  for (let bits = 1; bits <= maxBits; bits++) {
+    code = (code + blCount[bits - 1]) << 1;
+    nextCode[bits] = code;
+  }
+  const codes = new Map<number, number>();
+  for (let sym = 0; sym < lengths.length; sym++) {
+    const len = lengths[sym];
+    if (len > 0) {
+      codes.set((len << 16) | nextCode[len]++, sym);
+    }
+  }
+  return { maxBits, codes };
+}
+
+const FIXED_LIT = (() => {
+  const lens = new Array<number>(288);
+  for (let i = 0; i <= 143; i++) lens[i] = 8;
+  for (let i = 144; i <= 255; i++) lens[i] = 9;
+  for (let i = 256; i <= 279; i++) lens[i] = 7;
+  for (let i = 280; i <= 287; i++) lens[i] = 8;
+  return buildHuffman(lens);
+})();
+
+const FIXED_DIST = buildHuffman(new Array<number>(32).fill(5));
+
+/**
+ * Pure-TS RFC 1951 raw DEFLATE decompressor with strict output bound.
+ * Used when `DecompressionStream('deflate-raw')` is unavailable (e.g. Node 20).
+ */
+export function inflateRawFallback(
+  compressed: Uint8Array,
+  maxBytes: number,
+  entryName: string,
+): Uint8Array {
+  let bytePos = 0;
+  let bitBuf = 0;
+  let bitCnt = 0;
+
+  const readBits = (n: number): number => {
+    while (bitCnt < n) {
+      if (bytePos >= compressed.byteLength) {
+        throw new ProjectError(`zip entry "${entryName}": unexpected end of deflate stream`, {
+          code: 'INVALID_MANIFEST',
+        });
+      }
+      bitBuf |= compressed[bytePos++] << bitCnt;
+      bitCnt += 8;
+    }
+    const val = bitBuf & ((1 << n) - 1);
+    bitBuf >>>= n;
+    bitCnt -= n;
+    return val;
+  };
+
+  const alignByte = (): void => {
+    bitBuf = 0;
+    bitCnt = 0;
+  };
+
+  const decodeSym = (table: HuffmanTable): number => {
+    let code = 0;
+    for (let len = 1; len <= table.maxBits; len++) {
+      code = (code << 1) | readBits(1);
+      const sym = table.codes.get((len << 16) | code);
+      if (sym !== undefined) return sym;
+    }
+    throw new ProjectError(`zip entry "${entryName}": invalid Huffman code in deflate stream`, {
+      code: 'INVALID_MANIFEST',
+    });
+  };
+
+  const out: number[] = [];
+  const checkBound = (add: number): void => {
+    if (out.length + add > maxBytes) {
+      throw new ProjectError(
+        `zip entry "${entryName}" exceeds uncompressed size limit (${maxBytes} bytes)`,
+        { code: 'INVALID_MANIFEST' },
+      );
+    }
+  };
+
+  let bfinal = 0;
+  while (!bfinal) {
+    bfinal = readBits(1);
+    const btype = readBits(2);
+    if (btype === 0) {
+      alignByte();
+      if (bytePos + 4 > compressed.byteLength) {
+        throw new ProjectError(`zip entry "${entryName}": truncated stored deflate block`, {
+          code: 'INVALID_MANIFEST',
+        });
+      }
+      const len = compressed[bytePos] | (compressed[bytePos + 1] << 8);
+      const nlen = compressed[bytePos + 2] | (compressed[bytePos + 3] << 8);
+      bytePos += 4;
+      if ((len ^ 0xffff) !== nlen || bytePos + len > compressed.byteLength) {
+        throw new ProjectError(`zip entry "${entryName}": corrupt stored deflate block`, {
+          code: 'INVALID_MANIFEST',
+        });
+      }
+      checkBound(len);
+      for (let i = 0; i < len; i++) out.push(compressed[bytePos++]);
+    } else if (btype === 1 || btype === 2) {
+      let litTable = FIXED_LIT;
+      let distTable = FIXED_DIST;
+      if (btype === 2) {
+        const hlit = readBits(5) + 257;
+        const hdist = readBits(5) + 1;
+        const hclen = readBits(4) + 4;
+        const clLens = new Array<number>(19).fill(0);
+        for (let i = 0; i < hclen; i++) clLens[CL_ORDER[i]] = readBits(3);
+        const clTable = buildHuffman(clLens);
+
+        const total = hlit + hdist;
+        const allLens: number[] = [];
+        while (allLens.length < total) {
+          const sym = decodeSym(clTable);
+          if (sym < 16) {
+            allLens.push(sym);
+          } else if (sym === 16) {
+            if (allLens.length === 0) {
+              throw new ProjectError(`zip entry "${entryName}": invalid repeat in deflate header`, {
+                code: 'INVALID_MANIFEST',
+              });
+            }
+            const rep = readBits(2) + 3;
+            const prev = allLens[allLens.length - 1];
+            for (let k = 0; k < rep; k++) allLens.push(prev);
+          } else if (sym === 17) {
+            const rep = readBits(3) + 3;
+            for (let k = 0; k < rep; k++) allLens.push(0);
+          } else {
+            const rep = readBits(7) + 11;
+            for (let k = 0; k < rep; k++) allLens.push(0);
+          }
+        }
+        litTable = buildHuffman(allLens.slice(0, hlit));
+        distTable = buildHuffman(allLens.slice(hlit, total));
+      }
+
+      for (;;) {
+        const sym = decodeSym(litTable);
+        if (sym < 256) {
+          checkBound(1);
+          out.push(sym);
+        } else if (sym === 256) {
+          break;
+        } else {
+          const li = sym - 257;
+          if (li >= LEN_BASE.length) {
+            throw new ProjectError(`zip entry "${entryName}": invalid deflate length symbol`, {
+              code: 'INVALID_MANIFEST',
+            });
+          }
+          const length = LEN_BASE[li] + (LEN_EXTRA[li] ? readBits(LEN_EXTRA[li]) : 0);
+          const di = decodeSym(distTable);
+          if (di >= DIST_BASE.length) {
+            throw new ProjectError(`zip entry "${entryName}": invalid deflate distance symbol`, {
+              code: 'INVALID_MANIFEST',
+            });
+          }
+          const dist = DIST_BASE[di] + (DIST_EXTRA[di] ? readBits(DIST_EXTRA[di]) : 0);
+          if (dist > out.length) {
+            throw new ProjectError(`zip entry "${entryName}": invalid deflate back-reference`, {
+              code: 'INVALID_MANIFEST',
+            });
+          }
+          checkBound(length);
+          for (let k = 0; k < length; k++) {
+            out.push(out[out.length - dist]);
+          }
+        }
+      }
+    } else {
+      throw new ProjectError(`zip entry "${entryName}": invalid deflate block type 3`, {
+        code: 'INVALID_MANIFEST',
+      });
+    }
+  }
+
+  return new Uint8Array(out);
+}
+
 async function inflateRawBounded(
   compressed: Uint8Array,
   maxBytes: number,
   entryName: string,
 ): Promise<Uint8Array> {
   if (typeof DecompressionStream === 'undefined') {
-    throw new ProjectError(
-      `cannot decompress deflate zip entry "${entryName}": DecompressionStream is unavailable in this browser`,
-      { code: 'INVALID_MANIFEST' },
-    );
+    return inflateRawFallback(compressed, maxBytes, entryName);
   }
-  const ds = new DecompressionStream('deflate-raw');
+  let ds: DecompressionStream;
+  try {
+    ds = new DecompressionStream('deflate-raw');
+  } catch {
+    return inflateRawFallback(compressed, maxBytes, entryName);
+  }
   const writer = ds.writable.getWriter();
   const writePromise = writer
     .write(compressed as BufferSource)
