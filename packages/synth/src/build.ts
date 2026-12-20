@@ -170,6 +170,26 @@ class Builder {
         return this.ext(this.sig(e.name), W, sx);
       case 'sel': {
         if (e.sel.type === 'bit') {
+          // Constant bit-selects lower to static `slice` cells so bit/slice-driven
+          // ripple vectors resolve per-bit dependencies cleanly (F218).
+          if (collectReads(e.sel.idx, this.design, new Set()).size === 0) {
+            let idx: number | null = null;
+            try {
+              const iw = selfWidth(e.sel.idx, ctx);
+              const is_ = selfSigned(e.sel.idx, ctx);
+              const raw = evalInContext(e.sel.idx as Expr, iw, is_, new Map());
+              const signedIdx = is_ || iw >= 32 ? BigInt.asIntN(iw, raw) : raw;
+              idx = Number(signedIdx);
+            } catch {
+              idx = null;
+            }
+            const sig = this.design.signals.get(e.name);
+            if (idx !== null && sig && idx >= 0 && idx < sig.width) {
+              const out = this.net(1, false);
+              this.cells.push({ kind: 'slice', name: e.name, msb: idx, lsb: idx, out });
+              return this.ext(out, W, sx);
+            }
+          }
           const out = this.net(1, false);
           this.cells.push({ kind: 'bitsel', name: e.name, idx: this.expr(e.sel.idx), out });
           return this.ext(out, W, sx);
@@ -224,8 +244,8 @@ class Builder {
           });
           return this.ext(out, W, sx);
         }
-        if (['<<', '<<<', '>>', '>>>'].includes(e.op)) {
-          // the count is self-determined; the value operand carries the context
+        if (['<<', '<<<', '>>', '>>>', '**'].includes(e.op)) {
+          // shift counts and ** exponents are self-determined (LRM Table 5-22, F205)
           const out = this.net(W, sx);
           this.cells.push({
             kind: 'bin',
@@ -462,10 +482,20 @@ function execEdge(b: Builder, proc: ProcDef): void {
         throw new SynthError(`blocking assignment to '${s.lv.name}' in an edge process (stage 3)`);
       case 'for':
         throw new SynthError('for loop in an edge process (stage 3)');
+      case 'while':
+        throw new SynthError('while loop in an edge process (stage 3)');
+      case 'repeat':
+        throw new SynthError('repeat loop in an edge process (stage 3)');
+      case 'taskcall':
+        throw new SynthError(`task call '${s.name}' in an edge process (stage 3)`);
       case 'delay':
         throw new SynthError('delay in an edge process (testbench construct)');
       case 'syscall':
         throw new SynthError(`$${s.name} in an edge process (testbench construct)`);
+      default:
+        throw new SynthError(
+          `unsupported statement '${(s as { type?: string }).type}' in an edge process`,
+        );
     }
   };
 
@@ -579,7 +609,13 @@ function isTopPort(name: string): boolean {
 /** Topologically order cells across both direct net edges and named-wire
  * `drive` edges so forward wire reads and parent/child port connections visit
  * drivers before consumers, while catching combinational wire loops. */
-function topoSortCells(cells: Cell[], netCount: number, wires: Map<string, number>): Cell[] {
+function topoSortCells(
+  cells: Cell[],
+  netCount: number,
+  wires: Map<string, number>,
+  netTrail: ReadonlyMap<number, string>,
+  unsplitSelfSlice: ReadonlySet<string>,
+): Cell[] {
   const prod = new Map<number, Cell>();
   for (const c of cells) prod.set(c.out, c);
   const state = new Uint8Array(netCount); // 0 = unvisited, 1 = visiting, 2 = done
@@ -587,8 +623,16 @@ function topoSortCells(cells: Cell[], netCount: number, wires: Map<string, numbe
 
   const visit = (netId: number, trail?: string): void => {
     if (state[netId] === 2) return;
+    const hereTrail = netTrail.get(netId) ?? trail;
     if (state[netId] === 1) {
-      throw new SynthError(`combinational loop detected${trail ? ` through '${trail}'` : ''}`);
+      if (hereTrail && unsplitSelfSlice.has(hereTrail)) {
+        throw new SynthError(
+          `cross-bit dependence through non-bitwise whole-vector assignment to '${hereTrail}' is not supported`,
+        );
+      }
+      throw new SynthError(
+        `combinational loop detected${hereTrail ? ` through '${hereTrail}'` : ''}`,
+      );
     }
     const c = prod.get(netId);
     if (!c) {
@@ -600,7 +644,7 @@ function topoSortCells(cells: Cell[], netCount: number, wires: Map<string, numbe
       const drv = wires.get(c.name);
       if (drv !== undefined) visit(drv, c.name);
     }
-    for (const inp of cellIns(c)) visit(inp, trail);
+    for (const inp of cellIns(c)) visit(inp, hereTrail);
     state[netId] = 2;
     ordered.push(c);
   };
@@ -613,6 +657,8 @@ export function synthesize(design: Design): Netlist {
   const b = new Builder(design);
   const roms = new Map<string, { idx: number; value: number }[]>();
   const wires = new Map<string, number>();
+  const synthWireMeta = new Map<string, { width: number; signed: boolean }>();
+  let helperSeq = 0;
 
   for (const [name, s] of design.signals) {
     if (s.dir === 'inout') throw new SynthError(`inout port '${name}' (tristate, stage 3+)`);
@@ -621,6 +667,17 @@ export function synthesize(design: Design): Netlist {
     const [first] = design.aliases.keys();
     throw new SynthError(`inout port '${first}' (tristate, stage 3+)`);
   }
+
+  const allocHelperWire = (netId: number): string => {
+    let name: string;
+    do {
+      name = `__owf_pw_${helperSeq++}`;
+    } while (design.signals.has(name) || wires.has(name));
+    const n = b.nets[netId];
+    synthWireMeta.set(name, { width: n.width, signed: n.signed });
+    wires.set(name, netId);
+    return name;
+  };
 
   const drive = (name: string, net: number): void => {
     const s = design.signals.get(name);
@@ -702,6 +759,236 @@ export function synthesize(design: Design): Netlist {
     drive(a.lv.name, b.expr(a.expr, ...assignCtx(a.lv, a.expr, b.wctx)));
   }
 
+  for (const p of design.processes) {
+    if (p.kind === 'edge') execEdge(b, p);
+    else if (p.kind === 'comb') {
+      const { lv, expr } = combTarget(p);
+      drive(lv.name, b.expr(expr, ...assignCtx(lv, expr, b.wctx)));
+    } else if (p.kind === 'initial') romInit(design, p.body, roms);
+    else throw new SynthError('free-running process (testbench construct)');
+  }
+
+  // F218: decompose whole-vector assignments that read slices of themselves
+  // (e.g. Gray-to-binary `assign b = g ^ {1'b0, b[7:1]};`) into per-bit partial
+  // slices when the self-dependent spine is bitwise/concat/mux.
+  const prodByOut = new Map<number, Cell>();
+  for (const c of b.cells) prodByOut.set(c.out, c);
+
+  const unsplitSelfSlice = new Set<string>();
+  for (const [name, rootNet] of [...wires.entries()]) {
+    const sig = design.signals.get(name);
+    if (!sig || sig.width <= 1 || partialWires.has(name)) continue;
+
+    // Check which nets in `rootNet`'s local cell cone read `name` (via slice or whole/bitsel).
+    const depMemo = new Map<number, 'none' | 'slice' | 'whole'>();
+    const classifyDep = (netId: number): 'none' | 'slice' | 'whole' => {
+      const hit = depMemo.get(netId);
+      if (hit !== undefined) return hit;
+      const c = prodByOut.get(netId);
+      if (!c) {
+        depMemo.set(netId, 'none');
+        return 'none';
+      }
+      if ((c.kind === 'sig' || c.kind === 'bitsel') && c.name === name) {
+        depMemo.set(netId, 'whole');
+        return 'whole';
+      }
+      if (c.kind === 'slice' && c.name === name) {
+        depMemo.set(netId, 'slice');
+        return 'slice';
+      }
+      let res: 'none' | 'slice' | 'whole' = 'none';
+      for (const inp of cellIns(c)) {
+        const d = classifyDep(inp);
+        if (d === 'whole') {
+          res = 'whole';
+          break;
+        }
+        if (d === 'slice') res = 'slice';
+      }
+      depMemo.set(netId, res);
+      return res;
+    };
+
+    if (classifyDep(rootNet) !== 'slice') continue;
+
+    const helperByNet = new Map<number, string>();
+    const bitMemo = new Map<string, number | null>();
+    const extractBit = (netId: number, bit: number): number | null => {
+      const key = `${netId}:${bit}`;
+      if (bitMemo.has(key)) return bitMemo.get(key)!;
+      const netInfo = b.nets[netId];
+      if (bit >= netInfo.width) {
+        const res = netInfo.signed ? extractBit(netId, netInfo.width - 1) : b.constN(0, 1, false);
+        bitMemo.set(key, res);
+        return res;
+      }
+      if (classifyDep(netId) === 'none') {
+        if (netInfo.width === 1 && bit === 0) {
+          bitMemo.set(key, netId);
+          return netId;
+        }
+        const c0 = prodByOut.get(netId);
+        if (c0?.kind === 'const') {
+          const bv = c0.bigValue ?? BigInt(c0.value >>> 0);
+          const res = b.constN(Number((bv >> BigInt(bit)) & 1n), 1, false);
+          bitMemo.set(key, res);
+          return res;
+        }
+        if (c0?.kind === 'sig') {
+          const s0 = design.signals.get(c0.name);
+          const sw = s0?.width ?? netInfo.width;
+          if (bit >= sw) {
+            const res = s0?.signed ? extractBit(netId, sw - 1) : b.constN(0, 1, false);
+            bitMemo.set(key, res);
+            return res;
+          }
+          const out = b.net(1, false);
+          const sc: Cell = { kind: 'slice', name: c0.name, msb: bit, lsb: bit, out };
+          b.cells.push(sc);
+          prodByOut.set(out, sc);
+          bitMemo.set(key, out);
+          return out;
+        }
+        if (c0?.kind === 'slice') {
+          const w0 = c0.msb - c0.lsb + 1;
+          if (bit >= w0) {
+            const res = b.constN(0, 1, false);
+            bitMemo.set(key, res);
+            return res;
+          }
+          const out = b.net(1, false);
+          const sc: Cell = {
+            kind: 'slice',
+            name: c0.name,
+            msb: c0.lsb + bit,
+            lsb: c0.lsb + bit,
+            out,
+          };
+          b.cells.push(sc);
+          prodByOut.set(out, sc);
+          bitMemo.set(key, out);
+          return out;
+        }
+        let hName = helperByNet.get(netId);
+        if (!hName) {
+          hName = allocHelperWire(netId);
+          helperByNet.set(netId, hName);
+        }
+        const out = b.net(1, false);
+        const sc: Cell = { kind: 'slice', name: hName, msb: bit, lsb: bit, out };
+        b.cells.push(sc);
+        prodByOut.set(out, sc);
+        bitMemo.set(key, out);
+        return out;
+      }
+
+      const c = prodByOut.get(netId);
+      if (!c) {
+        bitMemo.set(key, null);
+        return null;
+      }
+      let res: number | null = null;
+      switch (c.kind) {
+        case 'slice': {
+          const idx = c.lsb + bit;
+          if (idx <= c.msb) {
+            const out = b.net(1, false);
+            const sc: Cell = { kind: 'slice', name: c.name, msb: idx, lsb: idx, out };
+            b.cells.push(sc);
+            prodByOut.set(out, sc);
+            res = out;
+          } else {
+            res = b.constN(0, 1, false);
+          }
+          break;
+        }
+        case 'cast':
+          res = extractBit(c.a, bit);
+          break;
+        case 'concat': {
+          let offset = 0;
+          for (let i = c.parts.length - 1; i >= 0; i--) {
+            const p = c.parts[i];
+            if (bit < offset + p.width) {
+              res = extractBit(p.net, bit - offset);
+              break;
+            }
+            offset += p.width;
+          }
+          if (res === null && bit >= offset) res = b.constN(0, 1, false);
+          break;
+        }
+        case 'repl':
+          res =
+            bit < c.count * c.partWidth
+              ? extractBit(c.part, bit % c.partWidth)
+              : b.constN(0, 1, false);
+          break;
+        case 'un':
+          if (c.op === '~') {
+            const sub = extractBit(c.a, bit);
+            if (sub !== null) {
+              const out = b.net(1, false);
+              const uc: Cell = { kind: 'un', op: '~', a: sub, out };
+              b.cells.push(uc);
+              prodByOut.set(out, uc);
+              res = out;
+            }
+          }
+          break;
+        case 'bin':
+          if (['&', '|', '^', '~^', '^~'].includes(c.op)) {
+            const la = extractBit(c.a, bit);
+            const rb = extractBit(c.b, bit);
+            if (la !== null && rb !== null) {
+              const out = b.net(1, false);
+              const bc: Cell = { kind: 'bin', op: c.op, a: la, b: rb, out };
+              b.cells.push(bc);
+              prodByOut.set(out, bc);
+              res = out;
+            }
+          }
+          break;
+        case 'mux':
+          if (classifyDep(c.sel) === 'none') {
+            const tb = extractBit(c.t, bit);
+            const fb = extractBit(c.f, bit);
+            if (tb !== null && fb !== null) {
+              res = b.mux(c.sel, tb, fb, 1, false);
+              const mc = b.cells[b.cells.length - 1];
+              if (mc) prodByOut.set(mc.out, mc);
+            }
+          }
+          break;
+      }
+      bitMemo.set(key, res);
+      return res;
+    };
+
+    const bitSlices: PartialSlice[] = [];
+    let ok = true;
+    for (let bit = 0; bit < sig.width; bit++) {
+      const bn = extractBit(rootNet, bit);
+      if (bn === null) {
+        ok = false;
+        break;
+      }
+      bitSlices.push({ lsb: bit, msb: bit, net: bn });
+    }
+    if (ok) {
+      wires.delete(name);
+      partialWires.set(name, bitSlices);
+    } else {
+      unsplitSelfSlice.add(name);
+    }
+  }
+
+  // Validate coverage/non-overlap of all slice-assigned wires first, then
+  // route `slice` reads on `partialWires` directly to the underlying slice
+  // drivers so acyclic cross-bit ripple chains (`c[0] -> fa -> c[1] -> ...`)
+  // do not create false whole-vector loops (F218).
+  const validatedPartials = new Map<string, PartialSlice[]>();
   for (const [name, slices] of partialWires) {
     const s = design.signals.get(name)!;
     if (wires.has(name)) throw new SynthError(`'${name}' has two combinational drivers`);
@@ -719,7 +1006,70 @@ export function synthesize(design: Design): Netlist {
         );
       }
     }
-    const sorted = [...slices].sort((x, y) => y.msb - x.msb);
+    validatedPartials.set(
+      name,
+      [...slices].sort((x, y) => y.msb - x.msb),
+    );
+  }
+
+  const sliceHelperWire = new Map<PartialSlice, string>();
+  const resolvePartialRange = (name: string, msb: number, lsb: number): number => {
+    const sorted = validatedPartials.get(name)!;
+    const parts: { net: number; width: number }[] = [];
+    for (const sl of sorted) {
+      if (sl.msb < lsb || sl.lsb > msb) continue;
+      const lo = Math.max(lsb, sl.lsb);
+      const hi = Math.min(msb, sl.msb);
+      const w = hi - lo + 1;
+      if (lo === sl.lsb && hi === sl.msb) {
+        parts.push({ net: sl.net, width: w });
+      } else {
+        let hName = sliceHelperWire.get(sl);
+        if (!hName) {
+          hName = allocHelperWire(sl.net);
+          sliceHelperWire.set(sl, hName);
+        }
+        const out = b.net(w, false);
+        b.cells.push({
+          kind: 'slice',
+          name: hName,
+          msb: hi - sl.lsb,
+          lsb: lo - sl.lsb,
+          out,
+        });
+        parts.push({ net: out, width: w });
+      }
+    }
+    if (parts.length === 1) {
+      const p = parts[0];
+      return b.ext(p.net, p.width, false);
+    }
+    const totalW = parts.reduce((acc, p) => acc + p.width, 0);
+    const out = b.net(totalW, false);
+    b.cells.push({ kind: 'concat', parts, out });
+    return out;
+  };
+
+  const netTrail = new Map<number, string>();
+  if (validatedPartials.size > 0) {
+    const cellCount = b.cells.length;
+    for (let i = 0; i < cellCount; i++) {
+      const c = b.cells[i];
+      if (c.kind === 'slice' && validatedPartials.has(c.name)) {
+        const sig = design.signals.get(c.name)!;
+        const hi = Math.min(c.msb, sig.width - 1);
+        const lo = Math.max(c.lsb, 0);
+        if (hi >= lo) {
+          const resolved = resolvePartialRange(c.name, hi, lo);
+          netTrail.set(c.out, c.name);
+          b.cells[i] = { kind: 'cast', a: resolved, out: c.out };
+        }
+      }
+    }
+  }
+
+  for (const [name, sorted] of validatedPartials) {
+    const s = design.signals.get(name)!;
     if (sorted.length === 1 && sorted[0].lsb === 0 && sorted[0].msb === s.width - 1) {
       drive(name, sorted[0].net);
     } else {
@@ -729,19 +1079,11 @@ export function synthesize(design: Design): Netlist {
       drive(name, out);
     }
   }
-  for (const p of design.processes) {
-    if (p.kind === 'edge') execEdge(b, p);
-    else if (p.kind === 'comb') {
-      const { lv, expr } = combTarget(p);
-      drive(lv.name, b.expr(expr, ...assignCtx(lv, expr, b.wctx)));
-    } else if (p.kind === 'initial') romInit(design, p.body, roms);
-    else throw new SynthError('free-running process (testbench construct)');
-  }
 
   for (const f of b.dffs)
     if (wires.has(f.q)) throw new SynthError(`'${f.q}' has both a comb driver and a flop`);
 
-  const orderedCells = topoSortCells(b.cells, b.nets.length, wires);
+  const orderedCells = topoSortCells(b.cells, b.nets.length, wires, netTrail, unsplitSelfSlice);
 
   // signals read by cells but never driven, flopped, or declared as top-level
   // ports still need declarations in the emitted module (F5)
@@ -780,7 +1122,7 @@ export function synthesize(design: Design): Netlist {
     name: design.name,
     ports,
     wires: [...wires].map(([name, net]) => {
-      const s = design.signals.get(name)!;
+      const s = design.signals.get(name) ?? synthWireMeta.get(name)!;
       return { name, width: s.width, signed: s.signed, drive: net };
     }),
     regs: b.dffs.map((f) => {
