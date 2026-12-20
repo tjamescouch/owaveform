@@ -267,7 +267,7 @@ export function formatDisplay(fmt: string, args: (DisplayArg | number)[]): strin
             else s = String(neg ? a.big - (1n << BigInt(a.w)) : a.big);
             if (c === 'd' && !minimal && !width) {
               const max = a.s ? -(1n << BigInt(a.w - 1)) : (1n << BigInt(a.w)) - 1n;
-              const padTo = String(max).length;
+              const padTo = a.w === 1 ? 1 : String(max).length;
               if (s.length < padTo) s = ' '.repeat(padTo - s.length) + s;
             }
             break;

@@ -11,8 +11,10 @@ import type {
 } from './types.js';
 import { evalPow2, evalPow4 } from './ops.js';
 import {
+  constSignedValue,
   evalConstant,
   EXPAND,
+  isPure2StateConst,
   LOSSLESS,
   SIZED,
   sizeConst,
@@ -202,47 +204,93 @@ export type WidthCtx = {
   LS?: Record<string, boolean>;
 };
 
+interface SysCastBase {
+  innerW: number;
+  innerS: boolean;
+  castW: number;
+  lossless: boolean;
+}
+
 interface Cached {
   _sw?: number;
   _ss?: boolean;
   _cc?: [number, boolean];
+  _cl?: boolean;
+  _cls?: boolean;
+  _sz?: (ConstSize | undefined)[];
+  _sc?: SysCastBase;
 }
 
 function stash<K extends keyof Cached>(o: object, key: K, value: Cached[K]): void {
   (o as Cached)[key] = value;
 }
 
-export function exprCarriesLossless(e: RtExpr): boolean {
+export function exprCarriesLossless(e: RtExpr, throughRightShift = false): boolean {
+  const cacheKey = throughRightShift ? '_cls' : '_cl';
+  const hit = (e as Cached)[cacheKey];
+  if (hit !== undefined) return hit;
+  let res: boolean;
   switch (e.type) {
     case 'num': {
-      if (e.fill) return false;
-      if (e.fromConst) return !!e.unsized;
-      if (!e.unsized) return false;
-      if (!e.based || e.based === 10) {
-        return !!e.wideWords || e.value >>> 0 >= 0x40000000;
+      if (e.fill) {
+        res = false;
+        break;
       }
-      return (e.basedWidth ?? e.uwidth ?? 32) >= 32;
+      if (e.fromConst) {
+        res = !!e.unsized;
+        break;
+      }
+      if (!e.unsized) {
+        res = false;
+        break;
+      }
+      if (!e.based || e.based === 10) {
+        res = !!e.wideWords || e.value >>> 0 >= 0x40000000;
+        break;
+      }
+      res = (e.basedWidth ?? e.uwidth ?? 32) >= 32;
+      break;
     }
     case 'un':
-      return exprCarriesLossless(e.e);
+      res = exprCarriesLossless(e.e, throughRightShift);
+      break;
     case 'bin':
-      if (e.op === '&&' || e.op === '||' || e.op === '>>' || e.op === '>>>' || CMP_OPS.has(e.op)) {
-        return false;
+      if (
+        e.op === '&&' ||
+        e.op === '||' ||
+        CMP_OPS.has(e.op) ||
+        (!throughRightShift && (e.op === '>>' || e.op === '>>>'))
+      ) {
+        res = false;
+      } else if (
+        e.op === '<<' ||
+        e.op === '<<<' ||
+        e.op === '>>' ||
+        e.op === '>>>' ||
+        e.op === '**'
+      ) {
+        res = exprCarriesLossless(e.l, throughRightShift);
+      } else {
+        res =
+          exprCarriesLossless(e.l, throughRightShift) ||
+          exprCarriesLossless(e.r, throughRightShift);
       }
-      if (e.op === '<<' || e.op === '<<<' || e.op === '**') {
-        return exprCarriesLossless(e.l);
-      }
-      return exprCarriesLossless(e.l) || exprCarriesLossless(e.r);
+      break;
     case 'cond':
-      return exprCarriesLossless(e.t) || exprCarriesLossless(e.f);
+      res =
+        exprCarriesLossless(e.t, throughRightShift) || exprCarriesLossless(e.f, throughRightShift);
+      break;
     case 'sys':
-      if ((e.name === 'signed' || e.name === 'unsigned') && e.args?.length === 1) {
-        return exprCarriesLossless(e.args[0]);
-      }
-      return false;
+      res =
+        (e.name === 'signed' || e.name === 'unsigned') && e.args?.length === 1
+          ? exprCarriesLossless(e.args[0], throughRightShift)
+          : false;
+      break;
     default:
-      return false;
+      res = false;
   }
+  stash(e, cacheKey, res);
+  return res;
 }
 
 function tryConstShiftCount(e: RtExpr): number | null {
@@ -251,14 +299,46 @@ function tryConstShiftCount(e: RtExpr): number | null {
   }
   try {
     const c = evalConstant(e as Expr);
-    if (c.bits <= 65_536n) return Number(c.bits);
+    if (!c.xbits && c.bits <= 65_536n) return Number(c.bits);
   } catch {
     // runtime shift count: no static width expansion
   }
   return null;
 }
 
+function tryConstPowerExp(e: RtExpr): number | null {
+  try {
+    const c = evalConstant(e as Expr);
+    if (c.xbits) return null;
+    const v = c.signed ? constSignedValue(c) : c.bits;
+    if (v <= 0n) return 0;
+    if (v <= 65_536n) return Number(v);
+  } catch {
+    // runtime exponent: no static width expansion
+  }
+  return null;
+}
+
 export function exprSize(e: RtExpr, mode: ConstMode, ctx: WidthCtx): ConstSize {
+  if (!ctx.LW) {
+    const slots = (e as Cached)._sz;
+    if (slots) {
+      const hit = slots[mode];
+      if (hit !== undefined) return hit;
+    }
+    const res = exprSizeUncached(e, mode, ctx);
+    let target = (e as Cached)._sz;
+    if (!target) {
+      target = [undefined, undefined, undefined, undefined, undefined];
+      stash(e, '_sz', target);
+    }
+    target[mode] = res;
+    return res;
+  }
+  return exprSizeUncached(e, mode, ctx);
+}
+
+function exprSizeUncached(e: RtExpr, mode: ConstMode, ctx: WidthCtx): ConstSize {
   switch (e.type) {
     case 'num': {
       // Fast paths for sized literals and small unsized plain decimals (< 2^30)
@@ -304,12 +384,9 @@ export function exprSize(e: RtExpr, mode: ConstMode, ctx: WidthCtx): ConstSize {
     }
     case 'sys': {
       if ((e.name === 'signed' || e.name === 'unsigned') && e.args?.length === 1) {
-        const hasLossless = exprCarriesLossless(e.args[0]);
-        const inner = exprSize(e.args[0], hasLossless ? EXPAND : SIZED, ctx);
-        const lossless = inner.mode >= LOSSLESS || hasLossless;
-        const w = lossless ? Math.max(inner.width, 32) : inner.width;
-        const nextMode = lossless ? (Math.max(mode, LOSSLESS) as ConstMode) : mode;
-        return { width: w, signed: e.name === 'signed', mode: nextMode };
+        const c = exprSysCastSize(e.name, e.args[0], ctx);
+        const nextMode = c.lossless ? (Math.max(mode, LOSSLESS) as ConstMode) : mode;
+        return { width: c.castW, signed: c.outS, mode: nextMode };
       }
       return { width: 32, signed: false, mode };
     }
@@ -329,8 +406,8 @@ export function exprSize(e: RtExpr, mode: ConstMode, ctx: WidthCtx): ConstSize {
         const subMode =
           (mode >= EXPAND || mode === SIZED) &&
           e.l.type === 'bin' &&
-          ['<<', '<<<', '>>', '>>>'].includes(e.l.op) &&
-          exprCarriesLossless(e.l)
+          ['<<', '<<<', '>>', '>>>', '**'].includes(e.l.op) &&
+          exprCarriesLossless(e.l, true)
             ? EXPAND
             : SIZED;
         const ls = exprSize(e.l, subMode, ctx);
@@ -339,7 +416,7 @@ export function exprSize(e: RtExpr, mode: ConstMode, ctx: WidthCtx): ConstSize {
         const nextMode: ConstMode =
           ls.mode === UPSIZE && ls.width < 32
             ? UPSIZE
-            : mode === SIZED && ls.mode >= LOSSLESS
+            : mode === SIZED && ls.mode >= EXPAND
               ? EXPAND
               : ls.mode >= UNSIZED
                 ? (Math.max(mode, UNSIZED) as ConstMode)
@@ -354,15 +431,15 @@ export function exprSize(e: RtExpr, mode: ConstMode, ctx: WidthCtx): ConstSize {
       if (e.op === '>>' || e.op === '>>>') {
         const subMode =
           e.l.type === 'bin' &&
-          ['<<', '<<<', '>>', '>>>'].includes(e.l.op) &&
-          exprCarriesLossless(e.l)
+          ['<<', '<<<', '>>', '>>>', '**'].includes(e.l.op) &&
+          exprCarriesLossless(e.l, true)
             ? EXPAND
             : SIZED;
         const ls = exprSize(e.l, subMode, ctx);
         let nextMode: ConstMode =
           ls.mode === UPSIZE && ls.width < 32
             ? UPSIZE
-            : mode === SIZED && ls.mode >= LOSSLESS
+            : mode === SIZED && ls.mode >= EXPAND
               ? EXPAND
               : ls.mode >= UNSIZED
                 ? (Math.max(mode, UNSIZED) as ConstMode)
@@ -371,15 +448,47 @@ export function exprSize(e: RtExpr, mode: ConstMode, ctx: WidthCtx): ConstSize {
         return { width: ls.width, signed: ls.signed, mode: nextMode };
       }
       if (e.op === '**') {
-        const ls = exprSize(e.l, mode, ctx);
-        return { width: ls.width, signed: ls.signed, mode: ls.mode };
+        if (isPure2StateConst(e as Expr)) {
+          return sizeConst(e as Expr, mode);
+        }
+        const subMode =
+          (mode >= EXPAND || mode === SIZED) &&
+          e.l.type === 'bin' &&
+          ['<<', '<<<', '>>', '>>>', '**'].includes(e.l.op) &&
+          exprCarriesLossless(e.l, true)
+            ? EXPAND
+            : SIZED;
+        const ls = exprSize(e.l, subMode, ctx);
+        const isSizedNumLiteral = e.l.type === 'num' && !e.l.unsized && !e.l.fromConst && !e.l.fill;
+        const expandPow =
+          (mode >= EXPAND && !isSizedNumLiteral) || (mode === SIZED && ls.mode >= LOSSLESS);
+        if (!expandPow) {
+          const nextMode = (
+            ls.mode === UPSIZE && ls.width < 32 ? UPSIZE : Math.max(mode, Math.min(ls.mode, EXPAND))
+          ) as ConstMode;
+          return { width: ls.width, signed: ls.signed, mode: nextMode };
+        }
+        const exp = tryConstPowerExp(e.r);
+        if (exp === null || exp <= 0) {
+          const nextMode = (
+            ls.mode >= LOSSLESS
+              ? Math.max(mode, ls.mode)
+              : Math.max(mode, Math.min(ls.mode, EXPAND))
+          ) as ConstMode;
+          return { width: ls.width, signed: ls.signed, mode: nextMode };
+        }
+        const w = Math.min(ls.width * exp, 65_536);
+        const nextMode = (
+          ls.mode >= LOSSLESS ? Math.max(mode, ls.mode) : Math.max(mode, EXPAND)
+        ) as ConstMode;
+        return { width: w, signed: ls.signed, mode: nextMode };
       }
       const r1 = exprSize(e.r, mode, ctx);
       const beforeL = r1.mode;
       const l = exprSize(e.l, r1.mode, ctx);
       let r = r1;
       let m = l.mode;
-      if (beforeL < LOSSLESS && m >= LOSSLESS) {
+      if ((beforeL < EXPAND && m >= EXPAND) || (beforeL < LOSSLESS && m >= LOSSLESS)) {
         r = exprSize(e.r, m, ctx);
         m = Math.max(m, r.mode) as ConstMode;
       }
@@ -401,7 +510,7 @@ export function exprSize(e: RtExpr, mode: ConstMode, ctx: WidthCtx): ConstSize {
       const f = exprSize(e.f, t1.mode, ctx);
       let t = t1;
       let m = f.mode;
-      if (beforeF < LOSSLESS && m >= LOSSLESS) {
+      if ((beforeF < EXPAND && m >= EXPAND) || (beforeF < LOSSLESS && m >= LOSSLESS)) {
         t = exprSize(e.t, m, ctx);
         m = Math.max(m, t.mode) as ConstMode;
       }
@@ -432,18 +541,23 @@ function finalExprWidth(e: RtExpr, sz: ConstSize): number {
   return sz.mode === UPSIZE && !isOneBitBooleanExpr(e) ? Math.max(sz.width, 32) : sz.width;
 }
 
-/** Inner and outer sizing of a `$signed(arg)` / `$unsigned(arg)` cast. */
+/** Inner and outer sizing of a `$signed(arg)` / `$unsigned(arg)` cast (memoized for F178). */
 export function exprSysCastSize(
   name: 'signed' | 'unsigned',
   arg: RtExpr,
   ctx: WidthCtx,
 ): { innerW: number; innerS: boolean; castW: number; outS: boolean; lossless: boolean } {
-  const hasLossless = exprCarriesLossless(arg);
-  const sz = exprSize(arg, hasLossless ? EXPAND : SIZED, ctx);
-  const innerW = finalExprWidth(arg, sz);
-  const lossless = sz.mode >= LOSSLESS || hasLossless;
-  const castW = lossless ? Math.max(innerW, 32) : innerW;
-  return { innerW, innerS: sz.signed, castW, outS: name === 'signed', lossless };
+  let base = !ctx.LW ? (arg as Cached)._sc : undefined;
+  if (!base) {
+    const hasLossless = exprCarriesLossless(arg, true);
+    const sz = exprSize(arg, hasLossless ? EXPAND : SIZED, ctx);
+    const innerW = finalExprWidth(arg, sz);
+    const lossless = sz.mode >= LOSSLESS || hasLossless;
+    const castW = lossless ? Math.max(innerW, 32) : innerW;
+    base = { innerW, innerS: sz.signed, castW, lossless };
+    if (!ctx.LW) stash(arg, '_sc', base);
+  }
+  return { ...base, outS: name === 'signed' };
 }
 
 /** Width and signedness of a runtime `$display` / `$monitor` argument. */
@@ -460,7 +574,7 @@ function sizeOperandGroup(exprs: readonly RtExpr[], ctx: WidthCtx): [number, boo
     cm = Math.max(cm, s.mode) as ConstMode;
     return s;
   });
-  if (cm >= LOSSLESS) {
+  if (cm >= EXPAND) {
     sizes = exprs.map((x) => {
       const s = exprSize(x, cm, ctx);
       cm = Math.max(cm, s.mode) as ConstMode;
@@ -825,8 +939,7 @@ export function evalExpr(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): numb
     case 'sys':
       if ((e.name === 'signed' || e.name === 'unsigned') && e.args?.length === 1) {
         const c = exprSysCastSize(e.name, e.args[0], ctx);
-        let v = evalExpr(e.args[0], ctx, c.innerW, c.innerS);
-        if (c.lossless && c.innerW < 32) v = ext(v, c.innerW, 32, c.innerS);
+        const v = evalExpr(e.args[0], ctx, c.castW, c.innerS);
         return ext(v, c.castW, W, c.outS && sx);
       }
       if (e.name === 'time') return ctx.K.time >>> 0;
@@ -1368,8 +1481,7 @@ export function eval4(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): VX {
     case 'sys':
       if ((e.name === 'signed' || e.name === 'unsigned') && e.args?.length === 1) {
         const c = exprSysCastSize(e.name, e.args[0], ctx);
-        let r = eval4(e.args[0], ctx, c.innerW, c.innerS);
-        if (c.lossless && c.innerW < 32) r = ext4(r, c.innerW, 32, c.innerS);
+        const r = eval4(e.args[0], ctx, c.castW, c.innerS);
         return ext4(r, c.castW, W, c.outS && sx);
       }
       return { v: evalExpr(e, ctx), x: 0 };

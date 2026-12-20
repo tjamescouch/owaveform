@@ -180,7 +180,20 @@ export function evalBig(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): VXB {
           (e.wideZ ? wordsToBig(e.wideZ) : BigInt((e.zmask ?? 0) >>> 0))) &
         maskB(w);
       const v = e.wideWords ? wordsToBig(e.wideWords) : BigInt(e.value >>> 0);
-      return extB({ v: v & maskB(w) & ~x, x }, w, W, numSignExtends(e, sx));
+      const r = extB({ v: v & maskB(w) & ~x, x }, w, W, numSignExtends(e, sx));
+      // IEEE 1364-2005 §3.5.1: an unsized based literal whose leading digit is
+      // x or z pads with x or z across wider contexts regardless of signedness (F170).
+      if (
+        e.unsized &&
+        !e.fromConst &&
+        e.based &&
+        e.based !== 10 &&
+        W > w &&
+        (x & (1n << BigInt(w - 1))) !== 0n
+      ) {
+        return { v: r.v, x: r.x | (maskB(W) ^ maskB(w)) };
+      }
+      return r;
     }
     case 'id':
       return extB(readId(e.name, ctx), selfWidth(e, ctx), W, sx);
@@ -251,8 +264,7 @@ export function evalBig(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): VXB {
     case 'sys': {
       if ((e.name === 'signed' || e.name === 'unsigned') && e.args?.length === 1) {
         const c = exprSysCastSize(e.name, e.args[0], ctx);
-        let r = evalBig(e.args[0], ctx, c.innerW, c.innerS);
-        if (c.lossless && c.innerW < 32) r = extB(r, c.innerW, 32, c.innerS);
+        const r = evalBig(e.args[0], ctx, c.castW, c.innerS);
         return extB(r, c.castW, W, c.outS && sx);
       }
       const r = eval4(e, ctx);
@@ -330,8 +342,22 @@ export function caseMatchBig(
     const n = item as typeof item & { fill?: string; wideX?: number[]; wideZ?: number[] };
     const plane = (words: number[] | undefined, mask: number | undefined): bigint =>
       words ? wordsToBig(words) : BigInt((mask ?? 0) >>> 0);
-    if (n.fill === 'z' || (kind === 'casex' && n.fill === 'x')) dc = maskB(cw);
-    else dc = plane(n.wideZ, n.zmask) | (kind === 'casex' ? plane(n.wideX, n.xmask) : 0n);
+    if (n.fill === 'z' || (kind === 'casex' && n.fill === 'x')) {
+      dc = maskB(cw);
+    } else {
+      let zPlane = plane(n.wideZ, n.zmask);
+      let xPlane = plane(n.wideX, n.xmask);
+      if (n.unsized && !n.fromConst && n.based && n.based !== 10) {
+        const ownW = Math.max(32, n.basedWidth ?? n.uwidth ?? 32);
+        if (cw > ownW) {
+          const top = 1n << BigInt(ownW - 1);
+          const pad = maskB(cw) ^ maskB(ownW);
+          if (zPlane & top) zPlane |= pad;
+          if (xPlane & top) xPlane |= pad;
+        }
+      }
+      dc = (zPlane | (kind === 'casex' ? xPlane : 0n)) & maskB(cw);
+    }
   }
   return (subj.v & ~dc) === (it.v & ~dc) && (subj.x & ~dc) === (it.x & ~dc);
 }
