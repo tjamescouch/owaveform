@@ -695,7 +695,7 @@ export function synthesize(design: Design): Netlist {
   // that is written, the value is a power-on state this flow does not carry
   // into the flop, so it is refused rather than dropped.
   const written = new Set<string>();
-  for (const p of design.processes) collectWrites(p.body, written);
+  for (const p of design.processes) collectWrites(p.body, written, design);
   const constants = design.inits.filter((a) => {
     if (written.has(a.lv.name))
       throw new SynthError(

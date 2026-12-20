@@ -1720,7 +1720,7 @@ export function collectReads(
   return into;
 }
 
-function collectLValueWrites(lv: RtLValue, into: Set<string>): void {
+export function collectLValueWrites(lv: RtLValue, into: Set<string>): void {
   if (lv.parts) {
     for (const p of lv.parts) collectLValueWrites(p, into);
     return;
@@ -1728,38 +1728,48 @@ function collectLValueWrites(lv: RtLValue, into: Set<string>): void {
   if (lv.name) into.add(lv.name);
 }
 
-/** Collect flat signal names written (BA or NBA) by an elaborated statement. */
-export function collectWrites(s: RtStmt | null, into: Set<string>): Set<string> {
+/** Collect flat signal names written (BA or NBA, including inside called tasks) by an elaborated statement. */
+export function collectWrites(
+  s: RtStmt | null,
+  into: Set<string>,
+  design?: Design,
+  seenTasks = new Set<string>(),
+): Set<string> {
   if (!s) return into;
   switch (s.type) {
     case 'block':
-      s.stmts.forEach((st) => collectWrites(st, into));
+      s.stmts.forEach((st) => collectWrites(st, into, design, seenTasks));
       break;
     case 'if':
-      collectWrites(s.then, into);
-      collectWrites(s.else, into);
+      collectWrites(s.then, into, design, seenTasks);
+      collectWrites(s.else, into, design, seenTasks);
       break;
     case 'case':
-      s.items.forEach((it) => collectWrites(it.body, into));
+      s.items.forEach((it) => collectWrites(it.body, into, design, seenTasks));
       break;
     case 'for':
       collectLValueWrites(s.init.lv as RtLValue, into);
       collectLValueWrites(s.step.lv as RtLValue, into);
-      collectWrites(s.body, into);
+      collectWrites(s.body, into, design, seenTasks);
       break;
     case 'while':
     case 'repeat':
-      collectWrites(s.body, into);
+      collectWrites(s.body, into, design, seenTasks);
       break;
     case 'taskcall': {
       const outLvs = (s as TaskCall & { outLvs?: (RtLValue | null)[] }).outLvs;
       outLvs?.forEach((lv) => {
         if (lv) collectLValueWrites(lv, into);
       });
+      if (design && !seenTasks.has(s.name)) {
+        seenTasks.add(s.name);
+        const task = design.tasks?.get(s.name);
+        if (task) collectWrites(task.body, into, design, seenTasks);
+      }
       break;
     }
     case 'delay':
-      collectWrites(s.stmt, into);
+      collectWrites(s.stmt, into, design, seenTasks);
       break;
     case 'nba':
     case 'ba':

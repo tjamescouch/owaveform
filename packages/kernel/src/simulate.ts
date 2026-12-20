@@ -7,12 +7,13 @@
  *   top-level inputs count cycles — the Phase 0 implicit testbench, one time
  *   unit per half-cycle.
  * - testbench (any initial / `always #n` block): the design drives itself;
- *   clk/rst are still auto-driven when present and never written by the
- *   testbench. Ends at $finish or maxTime.
+ *   clk/rst are still auto-driven when present and never written anywhere in
+ *   the design or testbench (processes, tasks, continuous assigns, instances).
+ *   Ends at $finish or maxTime.
  */
 import type { Design, SimOptions, SimResult } from './types.js';
 import { Kernel } from './kernel.js';
-import { collectWrites } from './elaborate.js';
+import { collectLValueWrites, collectWrites } from './elaborate.js';
 
 export function simulate(design: Design, opts: SimOptions = {}): SimResult {
   const cycles = opts.cycles || 64;
@@ -32,8 +33,11 @@ export function simulate(design: Design, opts: SimOptions = {}): SimResult {
   for (const p of design.processes) {
     if (p.kind === 'initial' || p.kind === 'freerun') {
       hasTB = true;
-      collectWrites(p.body, tbWrites);
     }
+    collectWrites(p.body, tbWrites, design);
+  }
+  for (const a of design.assigns) {
+    collectLValueWrites(a.lv, tbWrites);
   }
 
   const S = kernel.S;
