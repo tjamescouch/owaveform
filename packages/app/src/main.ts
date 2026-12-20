@@ -2,9 +2,11 @@ import './style.css';
 import { parse, preprocess, SyntaxError as ParseError } from '@owaveform/grammar';
 import { elaborate, simulate, type Change } from '@owaveform/kernel';
 import {
+  createProjectBundle,
   parseManifest,
   ProjectError,
   simulateProject,
+  type ProjectBundle,
   type ProjectManifest,
 } from '@owaveform/project';
 import { WaveView, type WaveSession, type WaveSignal } from '@owaveform/wave-view';
@@ -14,6 +16,7 @@ import { createEditor } from './editor.js';
 import { EXAMPLES } from './examples.js';
 import {
   buildLoadedProject,
+  loadProjectFromBundle,
   loadProjectFromDataTransfer,
   loadProjectFromDirectoryHandle,
   loadProjectFromFileList,
@@ -49,6 +52,7 @@ endmodule
 `;
 
 const SESSION_KEY = 'owaveform:session';
+const MAX_SHARE_URL_CHARS = 8_192;
 
 const waveView = new WaveView(document.getElementById('wavePane')!);
 
@@ -96,6 +100,16 @@ const editor = createEditor(document.getElementById('editor')!, initialSource(),
 // without this listener the previous design stays on screen no matter
 // what the new URL carries.
 window.addEventListener('hashchange', () => {
+  const projMatch = location.hash.match(/^#proj=(.+)$/);
+  if (projMatch) {
+    const raw = decompressFromEncodedURIComponent(projMatch[1]);
+    if (!raw) {
+      showLoadError(new Error('invalid or corrupted #proj= share link'));
+      return;
+    }
+    openBundlePayload(raw);
+    return;
+  }
   const m = location.hash.match(/^#src=(.+)$/);
   if (!m) return;
   const src = decompressFromEncodedURIComponent(m[1]);
@@ -260,11 +274,30 @@ function renderProjectBar(): void {
   renderProjectTree();
 }
 
-function openLoadedProject(proj: LoadedProject): void {
+function openLoadedProject(proj: LoadedProject, extraWarnings: string[] = []): void {
   activeProject = proj;
   editor.setValue(proj.files.get(proj.activeFile) ?? '');
   renderProjectBar();
   run();
+  if (extraWarnings.length) {
+    const warnText = 'bundle warning: ' + extraWarnings.join('; ');
+    setStatus(`${statusEl.textContent} — ${warnText}`, 'err');
+    if (!errEl.classList.contains('show')) {
+      errEl.textContent = warnText;
+      errEl.className = 'show';
+    }
+  }
+}
+
+function openBundlePayload(raw: string | unknown): string[] {
+  try {
+    const { project, warnings } = loadProjectFromBundle(raw);
+    openLoadedProject(project, warnings);
+    return warnings;
+  } catch (err) {
+    showLoadError(err);
+    return [];
+  }
 }
 
 function closeProject(rerun = true): void {
@@ -551,14 +584,98 @@ document.getElementById('saveSession')!.addEventListener('click', () => {
   setStatus('session saved', 'ok');
 });
 
-/* ---------- share URL ---------- */
+/* ---------- share URL or downloadable project bundle ---------- */
+interface ShareProjectResult {
+  mode: 'url' | 'bundle';
+  bundle: ProjectBundle;
+  urlLength: number;
+  limit: number;
+  url?: string;
+  fileName?: string;
+  json?: string;
+}
+
+function buildProjectShare(): ShareProjectResult {
+  if (!activeProject) {
+    throw new Error('no active project to share');
+  }
+  syncActiveProjectFile();
+  const effectiveManifest: ProjectManifest = {
+    ...activeProject.manifest,
+    top: activeProject.selectedRoot || activeProject.manifest.top,
+  };
+  const { bundle } = createProjectBundle(
+    { manifest: effectiveManifest, files: activeProject.files },
+    { top: effectiveManifest.top, name: activeProject.name },
+  );
+  const json = JSON.stringify(bundle, null, 2);
+  const compactJson = JSON.stringify(bundle);
+  const base = `${location.origin}${location.pathname}`;
+  const url = `${base}#proj=${compressToEncodedURIComponent(compactJson)}`;
+  const safeName = (activeProject.name || effectiveManifest.top || 'project').replace(
+    /[^a-zA-Z0-9._-]+/g,
+    '-',
+  );
+  const fileName = `${safeName}.owave-project.json`;
+  if (url.length <= MAX_SHARE_URL_CHARS) {
+    return { mode: 'url', bundle, url, urlLength: url.length, limit: MAX_SHARE_URL_CHARS };
+  }
+  return {
+    mode: 'bundle',
+    bundle,
+    fileName,
+    json,
+    urlLength: url.length,
+    limit: MAX_SHARE_URL_CHARS,
+  };
+}
+
+function downloadTextFile(fileName: string, content: string): void {
+  const blob = new Blob([content], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = fileName;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
 document.getElementById('share')!.addEventListener('click', () => {
-  const src = editor.getValue();
-  if (src.length > 30_000) {
-    setStatus('source too large to share via URL (~30 KB max)', 'err');
+  if (activeProject) {
+    try {
+      const res = buildProjectShare();
+      const fileCount = Object.keys(res.bundle.files).length;
+      if (res.mode === 'url' && res.url) {
+        const done = () =>
+          setStatus(
+            `project link copied (${fileCount} files, ${res.urlLength}/${res.limit} chars)`,
+            'ok',
+          );
+        if (navigator.clipboard?.writeText) navigator.clipboard.writeText(res.url).then(done, done);
+        else {
+          history.replaceState(null, '', res.url);
+          done();
+        }
+      } else if (res.fileName && res.json) {
+        downloadTextFile(res.fileName, res.json);
+        setStatus(
+          `exceeds ${res.limit}-char URL limit (${res.urlLength} chars) — downloaded ${res.fileName} (${fileCount} files)`,
+          'ok',
+        );
+      }
+    } catch (err) {
+      showLoadError(err);
+    }
     return;
   }
+  const src = editor.getValue();
   const url = `${location.origin}${location.pathname}#src=${compressToEncodedURIComponent(src)}`;
+  if (url.length > MAX_SHARE_URL_CHARS) {
+    setStatus(
+      `source exceeds ${MAX_SHARE_URL_CHARS}-char URL limit (${url.length} chars) — use SAVE instead`,
+      'err',
+    );
+    return;
+  }
   const done = () => setStatus('share URL copied to clipboard', 'ok');
   if (navigator.clipboard?.writeText) navigator.clipboard.writeText(url).then(done, done);
   else {
@@ -628,8 +745,15 @@ async function openFile(file: File): Promise<void> {
   }
   if (file.name.endsWith('.json')) {
     try {
-      const s = JSON.parse(await file.text()) as SessionFile;
-      if (s.owaveform !== 1 || typeof s.source !== 'string') throw new Error('not a session file');
+      const parsed = JSON.parse(await file.text()) as Record<string, unknown>;
+      if (parsed && parsed.owaveformBundle === 1) {
+        openBundlePayload(parsed);
+        return;
+      }
+      const s = parsed as unknown as SessionFile;
+      if (s.owaveform !== 1 || typeof s.source !== 'string') {
+        throw new Error('not an owaveform session or project bundle');
+      }
       restoreSession(s);
       setStatus(`session ${file.name} restored`, 'ok');
     } catch (err: any) {
@@ -739,6 +863,8 @@ hooks.__owaveformOpenZip = async (data: ArrayBuffer | Uint8Array, name?: string)
   openLoadedProject(await loadProjectFromZip(data, name));
 };
 hooks.__owaveformGetLastSim = () => lastSim;
+hooks.__owaveformShareProject = () => buildProjectShare();
+hooks.__owaveformOpenBundleJson = (text: string) => openBundlePayload(text);
 
 /* ---------- pane resize ---------- */
 const dragbar = document.getElementById('dragbar')!,
@@ -775,17 +901,27 @@ if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
 }
 
 /* ---------- boot ---------- */
-// capture the saved session BEFORE run() — run()'s autosave overwrites it
-let bootSession: SessionFile | null = null;
-try {
-  const saved = localStorage.getItem(SESSION_KEY);
-  if (saved && !location.hash.startsWith('#src=')) bootSession = JSON.parse(saved) as SessionFile;
-} catch {
-  /* ignore */
-}
-run();
-// restore viewer session state (order, radices, markers, zoom) after first run
-if (bootSession?.session && bootSession.source === editor.getValue()) {
-  waveView.setSession(bootSession.session);
-  autosave();
+const bootProjMatch = location.hash.match(/^#proj=(.+)$/);
+if (bootProjMatch) {
+  const raw = decompressFromEncodedURIComponent(bootProjMatch[1]);
+  if (raw) {
+    openBundlePayload(raw);
+  } else {
+    showLoadError(new Error('invalid or corrupted #proj= share link'));
+  }
+} else {
+  // capture the saved session BEFORE run() — run()'s autosave overwrites it
+  let bootSession: SessionFile | null = null;
+  try {
+    const saved = localStorage.getItem(SESSION_KEY);
+    if (saved && !location.hash.startsWith('#src=')) bootSession = JSON.parse(saved) as SessionFile;
+  } catch {
+    /* ignore */
+  }
+  run();
+  // restore viewer session state (order, radices, markers, zoom) after first run
+  if (bootSession?.session && bootSession.source === editor.getValue()) {
+    waveView.setSession(bootSession.session);
+    autosave();
+  }
 }
