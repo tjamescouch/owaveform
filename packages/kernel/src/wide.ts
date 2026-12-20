@@ -25,11 +25,13 @@ import {
   evalArithBit4,
   evalCmp4,
   evalLogical4,
+  evalPow4,
   evalShift4,
   evalUnary4,
   isArithBitBinOp,
   isCmpBinOp,
   isLogicalBinOp,
+  isPowerBinOp,
   isReductionUnaryOp,
   isShiftBinOp,
   isUnaryOp,
@@ -282,6 +284,16 @@ function evalBigBin(
   }
   if (isShiftBinOp(e.op)) {
     return evalShift4(e.op, evalBig(e.l, ctx, W, sx), evalBig(e.r, ctx), W, sx);
+  }
+  if (isPowerBinOp(e.op)) {
+    return evalPow4(
+      evalBig(e.l, ctx, W, sx),
+      evalBig(e.r, ctx),
+      W,
+      sx,
+      selfSigned(e.r, ctx),
+      selfWidth(e.r, ctx),
+    );
   }
   if (isArithBitBinOp(e.op)) {
     return evalArithBit4(e.op, evalBig(e.l, ctx, W, sx), evalBig(e.r, ctx, W, sx), W, sx);

@@ -26,11 +26,13 @@ export const ALL_UNARY_OPS = [...CONTEXT_UNARY_OPS, ...REDUCTION_UNARY_OPS] as c
 export const LOGICAL_BIN_OPS = ['&&', '||'] as const;
 export const CMP_BIN_OPS = ['==', '!=', '===', '!==', '<', '>', '<=', '>='] as const;
 export const SHIFT_BIN_OPS = ['<<', '<<<', '>>', '>>>'] as const;
+export const POWER_BIN_OPS = ['**'] as const;
 export const ARITH_BIT_BIN_OPS = ['&', '|', '^', '^~', '~^', '+', '-', '*', '/', '%'] as const;
 export const ALL_BINARY_OPS = [
   ...LOGICAL_BIN_OPS,
   ...CMP_BIN_OPS,
   ...SHIFT_BIN_OPS,
+  ...POWER_BIN_OPS,
   ...ARITH_BIT_BIN_OPS,
 ] as const;
 
@@ -41,6 +43,7 @@ export type UnaryOp = (typeof ALL_UNARY_OPS)[number];
 export type LogicalBinOp = (typeof LOGICAL_BIN_OPS)[number];
 export type CmpBinOp = (typeof CMP_BIN_OPS)[number];
 export type ShiftBinOp = (typeof SHIFT_BIN_OPS)[number];
+export type PowerBinOp = (typeof POWER_BIN_OPS)[number];
 export type ArithBitBinOp = (typeof ARITH_BIT_BIN_OPS)[number];
 export type BinaryOp = (typeof ALL_BINARY_OPS)[number];
 
@@ -87,6 +90,10 @@ export function isCmpBinOp(op: string): op is CmpBinOp {
 
 export function isShiftBinOp(op: string): op is ShiftBinOp {
   return (SHIFT_BIN_OPS as readonly string[]).includes(op);
+}
+
+export function isPowerBinOp(op: string): op is PowerBinOp {
+  return (POWER_BIN_OPS as readonly string[]).includes(op);
 }
 
 export function isArithBitBinOp(op: string): op is ArithBitBinOp {
@@ -206,6 +213,47 @@ export function evalShift4(op: ShiftBinOp, l0: VXB, count: VXB, W: number, sx: b
   }
 }
 
+/**
+ * Four-state integer power `base ** exp` (IEEE 1364-2005 §5.1.5 / Table 5-6).
+ * Context width `W` and `baseSigned` apply to the left operand; `exp` is
+ * self-determined at `(expW, expSigned)`.
+ */
+export function evalPow4(
+  base0: VXB,
+  exp0: VXB,
+  W: number,
+  baseSigned: boolean,
+  expSigned: boolean,
+  expW: number,
+): VXB {
+  const m = maskB(W);
+  const em = maskB(expW);
+  const bx = base0.x & m;
+  const ex = exp0.x & em;
+  if (bx !== 0n || ex !== 0n) return { v: 0n, x: m };
+  const bv = base0.v & m;
+  const ev = exp0.v & em;
+  const b = baseSigned ? toSignedB(bv, W) : bv;
+  const e = expSigned ? toSignedB(ev, expW) : ev;
+  if (e === 0n) return { v: 1n & m, x: 0n };
+  if (e < 0n) {
+    if (b === 0n) return { v: 0n, x: m };
+    if (b === 1n) return { v: 1n & m, x: 0n };
+    if (b === -1n) return { v: ((e & 1n) !== 0n ? -1n : 1n) & m, x: 0n };
+    return ZERO4;
+  }
+  // Modular binary exponentiation mod 2^W handles arbitrarily large exponents in O(log e)
+  let res = 1n & m;
+  let cur = bv;
+  let k = e;
+  while (k > 0n) {
+    if (k & 1n) res = (res * cur) & m;
+    k >>= 1n;
+    if (k > 0n) cur = (cur * cur) & m;
+  }
+  return { v: res, x: 0n };
+}
+
 /** Four-state context-width bitwise and arithmetic binary operators at `(W, sx)`. */
 export function evalArithBit4(op: ArithBitBinOp, l0: VXB, r0: VXB, W: number, sx: boolean): VXB {
   const m = maskB(W);
@@ -274,6 +322,17 @@ export function evalShift2(
   sx: boolean,
 ): bigint {
   return evalShift4(op, { v: lv, x: 0n }, { v: count, x: 0n }, W, sx).v;
+}
+
+export function evalPow2(
+  base: bigint,
+  exp: bigint,
+  W: number,
+  baseSigned: boolean,
+  expSigned: boolean,
+  expW: number,
+): bigint {
+  return evalPow4({ v: base, x: 0n }, { v: exp, x: 0n }, W, baseSigned, expSigned, expW).v;
 }
 
 export function evalArithBit2(

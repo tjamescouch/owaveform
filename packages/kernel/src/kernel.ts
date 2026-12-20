@@ -3,7 +3,7 @@
  * simplified stratified event queue — active region → NBA region → next delta.
  * Processes are generators; `#n` yields a resume scheduled n time units out.
  */
-import type { Expr, Str } from '@owaveform/grammar';
+import type { Expr, Str, TaskCall } from '@owaveform/grammar';
 import { evalDisplayConstant, evalFoldedLosslessDisplay } from './constant.js';
 import {
   formatDisplay,
@@ -27,9 +27,11 @@ import {
   eval4,
   evalConst,
   evalExpr,
+  evalRepeatCount,
   evalZ,
   exprCarriesLossless,
   exprDisplaySize,
+  lvalueWidth,
   makeInterpretedFn,
   maskOf,
   parity,
@@ -158,17 +160,20 @@ export class Kernel {
     const wholeBySig = new Map<Signal, typeof design.assigns>();
     const selective: typeof design.assigns = [];
     for (const a of design.assigns) {
-      const sig = !a.lv.mem && !a.lv.sel ? this.S[a.lv.name] : undefined;
+      const sig = !a.lv.parts && !a.lv.mem && !a.lv.sel ? this.S[a.lv.name] : undefined;
       if (sig) {
         let list = wholeBySig.get(sig);
         if (!list) wholeBySig.set(sig, (list = []));
         list.push(a);
       } else selective.push(a);
     }
-    const listenAssign = (a: (typeof design.assigns)[number], proc: Wakeable) => {
-      const reads = collectReads(a.expr, design, new Set());
-      if (a.lv.sel) {
-        const sel = a.lv.sel as {
+    const collectLvSelReads = (lv: RtLValue, reads: Set<string>): void => {
+      if (lv.parts) {
+        for (const p of lv.parts) collectLvSelReads(p, reads);
+        return;
+      }
+      if (lv.sel) {
+        const sel = lv.sel as {
           type: string;
           idx?: RtExpr;
           msb?: RtExpr;
@@ -181,6 +186,10 @@ export class Kernel {
           collectReads(sel.lsb!, design, reads);
         } else collectReads(sel.base!, design, reads);
       }
+    };
+    const listenAssign = (a: (typeof design.assigns)[number], proc: Wakeable) => {
+      const reads = collectReads(a.expr, design, new Set());
+      collectLvSelReads(a.lv, reads);
       this.listen(reads, { edge: null, wake: proc });
       this.enqueue(proc); // initial evaluation at t=0
     };
@@ -393,7 +402,7 @@ export class Kernel {
   /** evaluate an assignment's right side now and return the write */
   private prepare(lv: RtLValue, expr: RtExpr): (nba: boolean) => void {
     const [W, S] = this.assignCtx(lv, expr);
-    if (!this.isWide(expr, W)) {
+    if (!lv.parts && !this.isWide(expr, W)) {
       const r = this.eval4(expr, W, S);
       return (nba) => (nba ? this.scheduleNBA(lv, r.v, r.x) : this.writeLValue(lv, r.v, r.x));
     }
@@ -409,6 +418,17 @@ export class Kernel {
   /** write a value of any width; target indices evaluate now, and a
    * non-blocking write commits in the NBA region */
   private writeBig(lv: RtLValue, r: VXB, nba: boolean): void {
+    if (lv.parts) {
+      let shift = 0n;
+      for (let i = lv.parts.length - 1; i >= 0; i--) {
+        const part = lv.parts[i];
+        const pw = lvalueWidth(part, this.ctx);
+        const pm = maskB(pw);
+        this.writeBig(part, { v: (r.v >> shift) & pm, x: (r.x >> shift) & pm }, nba);
+        shift += BigInt(pw);
+      }
+      return;
+    }
     const commit = (f: () => void): void => {
       if (nba) this.nba.push(f);
       else f();
@@ -484,6 +504,10 @@ export class Kernel {
   }
 
   writeLValue(lv: RtLValue, value: number, xmask = 0): void {
+    if (lv.parts) {
+      this.writeBig(lv, { v: BigInt(value >>> 0), x: BigInt(xmask >>> 0) }, false);
+      return;
+    }
     if (lv.mem) {
       const mem = this.M[lv.name];
       const idx = this.index((lv.sel as { idx: RtExpr }).idx);
@@ -544,6 +568,10 @@ export class Kernel {
 
   /** NBA: RHS and target indices evaluate now, the write commits in the NBA region. */
   scheduleNBA(lv: RtLValue, value: number, xmask = 0): void {
+    if (lv.parts) {
+      this.writeBig(lv, { v: BigInt(value >>> 0), x: BigInt(xmask >>> 0) }, true);
+      return;
+    }
     if (lv.mem) {
       const mem = this.M[lv.name];
       const idx = this.index((lv.sel as { idx: RtExpr }).idx);
@@ -791,6 +819,42 @@ export class Kernel {
           yield* this.exec(s.body);
           this.assign(s.step.lv as RtLValue, s.step.expr);
           if (++guard > 1_000_000) throw new Error('for loop exceeded 1M iterations');
+        }
+        break;
+      }
+      case 'while': {
+        let guard = 0;
+        while (isTrue(s.cond, this.ctx)) {
+          yield* this.exec(s.body);
+          if (++guard > 1_000_000) throw new Error('while loop exceeded 1M iterations');
+        }
+        break;
+      }
+      case 'repeat': {
+        const n = evalRepeatCount(s.count, this.ctx);
+        if (n > 1_000_000) throw new Error('repeat loop exceeded 1M iterations');
+        for (let i = 0; i < n; i++) {
+          yield* this.exec(s.body);
+        }
+        break;
+      }
+      case 'taskcall': {
+        const task = this.design.tasks?.get(s.name);
+        if (!task) throw new Error('unknown task: ' + s.name);
+        const outLvs = (s as TaskCall & { outLvs?: (RtLValue | null)[] }).outLvs ?? [];
+        for (let i = 0; i < task.ports.length; i++) {
+          const p = task.ports[i];
+          if (p.dir === 'input' || p.dir === 'inout') {
+            this.assign({ name: p.flat, sel: null }, s.args[i]);
+          }
+        }
+        yield* this.exec(task.body);
+        for (let i = 0; i < task.ports.length; i++) {
+          const p = task.ports[i];
+          const outLv = outLvs[i];
+          if ((p.dir === 'output' || p.dir === 'inout') && outLv) {
+            this.assign(outLv, { type: 'id', name: p.flat });
+          }
         }
         break;
       }

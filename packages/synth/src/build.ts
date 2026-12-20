@@ -302,7 +302,13 @@ function execEdge(b: Builder, proc: ProcDef): void {
     // the reset branch: constant NBAs only
     const stmts = s.then.type === 'block' ? s.then.stmts : [s.then];
     for (const st of stmts) {
-      if (st.type !== 'nba' || st.lv.sel || (st.lv as RtLValue).mem || hasXZ(st.expr))
+      if (
+        st.type !== 'nba' ||
+        st.lv.sel ||
+        (st.lv as RtLValue).mem ||
+        (st.lv as RtLValue).parts ||
+        hasXZ(st.expr)
+      )
         throw new SynthError(`reset branch of '${rst.sig}' is not constant register resets`);
       const sig = b.design.signals.get(st.lv.name);
       if (!sig) throw new SynthError(`reset of unknown signal '${st.lv.name}'`);
@@ -385,6 +391,8 @@ function execEdge(b: Builder, proc: ProcDef): void {
       }
       case 'nba': {
         const lv = s.lv as RtLValue;
+        if (lv.parts)
+          throw new SynthError('left-hand concatenation assignment is not supported in synthesis');
         const rhs = b.expr(s.expr, ...assignCtx(lv, s.expr, b.wctx));
         if (lv.mem) {
           if (!s.lv.sel || s.lv.sel.type !== 'bit')
@@ -450,7 +458,7 @@ function orNet(b: Builder, a: number, c: number): number {
 function combTarget(proc: ProcDef): { lv: RtLValue; expr: RtExpr } {
   let s: RtStmt = proc.body;
   while (s.type === 'block' && s.stmts.length === 1) s = s.stmts[0];
-  if (s.type === 'ba' && !s.lv.sel && !(s.lv as RtLValue).mem)
+  if (s.type === 'ba' && !s.lv.sel && !(s.lv as RtLValue).mem && !(s.lv as RtLValue).parts)
     return { lv: s.lv as RtLValue, expr: s.expr };
   throw new SynthError('comb process with control flow (stage 3)');
 }
@@ -528,6 +536,8 @@ export function synthesize(design: Design): Netlist {
   });
 
   for (const a of [...design.assigns, ...constants]) {
+    if (a.lv.parts)
+      throw new SynthError('left-hand concatenation assignment is not supported in synthesis');
     if (a.lv.mem || a.lv.sel)
       throw new SynthError(`continuous assign to a select of '${a.lv.name}' (stage 3)`);
     drive(a.lv.name, b.expr(a.expr, ...assignCtx(a.lv, a.expr, b.wctx)));

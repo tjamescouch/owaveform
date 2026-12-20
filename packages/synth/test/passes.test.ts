@@ -21,6 +21,7 @@ import {
   evalArithBit2,
   evalCmp2,
   evalLogical2,
+  evalPow2,
   evalShift2,
   evalUnary2,
   simulate,
@@ -153,7 +154,15 @@ describe('constFold handles 32-bit signed operands (F7)', () => {
                     ? evalCmp2(op as (typeof CMP_BIN_OPS)[number], ab, bb, W, signed)
                     : isSh
                       ? evalShift2(op as (typeof SHIFT_BIN_OPS)[number], ab, bb, W, signed)
-                      : evalArithBit2(op as (typeof ARITH_BIT_BIN_OPS)[number], ab, bb, W, signed);
+                      : op === '**'
+                        ? evalPow2(ab, bb, W, signed, signed, W)
+                        : evalArithBit2(
+                            op as (typeof ARITH_BIT_BIN_OPS)[number],
+                            ab,
+                            bb,
+                            W,
+                            signed,
+                          );
                 expect(BigInt(folded.value >>> 0)).toBe(ref);
               }
             }

@@ -146,7 +146,7 @@ NetKind
   / LOGIC { return "logic"; }
   / BIT { return "bit"; }
 
-Item = ParamItem / TypedefDecl / Decl / AssignStmt / AlwaysBlock / InitialBlock / FunctionDecl / GenvarDecl / GenerateBlock / Instantiation / TypedDecl
+Item = ParamItem / TypedefDecl / Decl / AssignStmt / AlwaysBlock / InitialBlock / FunctionDecl / TaskDecl / GenvarDecl / GenerateBlock / GateInst / Instantiation / TypedDecl
 
 GenvarDecl
   = GENVAR __ names:IdentList _ ";"
@@ -334,6 +334,62 @@ FuncInput
   / INPUT __ PortNetKind? _ sgn:(SIGNED __)? range:Range? _ names:IdentList _ ";"
     { return names.map(n => ({ name: n, range: range || null, ...(sgn ? { signed: true } : {}) })); }
 
+TaskDecl
+  = TASK _ auto:("automatic" !IdChar __)? name:Ident _ "(" _ ports:TaskPortList? _ ")" _ ";" _ decls:(TaskLocalDecl _)* body:Stmt? _ ENDTASK
+    { return { type: "task", name, ...(auto ? { automatic: true } : {}), ports: ports || [], decls: decls.map(d => d[0]), body: body || { type: "block", stmts: [] }, loc: location() }; }
+  / TASK _ auto:("automatic" !IdChar __)? name:Ident _ ";" _ items:(TaskBodyDecl _)* body:Stmt? _ ENDTASK
+    { const ports = []; const decls = [];
+      for (const it of items) { const x = it[0]; if (x._port) ports.push(...x.ports); else decls.push(x); }
+      return { type: "task", name, ...(auto ? { automatic: true } : {}), ports, decls, body: body || { type: "block", stmts: [] }, loc: location() }; }
+
+TaskPortList
+  = head:TaskPortItem tail:(_ "," _ TaskPortItem)*
+    { const out = [head];
+      let prev = head;
+      for (const t of tail) {
+        const p = t[3];
+        if (!p.hasDir) { p.dir = prev.dir; p.range = prev.range; p.signed = prev.signed; }
+        out.push(p);
+        prev = p;
+      }
+      return out.map(({ dir, name, range, signed }) => ({ dir, name, range, ...(signed ? { signed: true } : {}) })); }
+
+TaskPortItem
+  = dir:Direction __ INTEGER __ name:Ident
+    { return { hasDir: true, dir, name, signed: true, range: { msb: { type: "num", width: 32, value: 31, signed: true }, lsb: { type: "num", width: 32, value: 0, signed: true } } }; }
+  / dir:Direction __ PortNetKind? _ sgn:(SIGNED __)? range:Range? _ name:Ident
+    { return { hasDir: true, dir, name, signed: !!sgn, range: range || null }; }
+  / name:Ident
+    { return { hasDir: false, dir: "input", name, signed: false, range: null }; }
+
+TaskBodyDecl
+  = dir:Direction __ INTEGER __ names:IdentList _ ";"
+    { const r = { msb: { type: "num", width: 32, value: 31, signed: true }, lsb: { type: "num", width: 32, value: 0, signed: true } };
+      return { _port: true, ports: names.map(n => ({ dir, name: n, range: r, signed: true })) }; }
+  / dir:Direction __ PortNetKind? _ sgn:(SIGNED __)? range:Range? _ names:IdentList _ ";"
+    { return { _port: true, ports: names.map(n => ({ dir, name: n, range: range || null, ...(sgn ? { signed: true } : {}) })) }; }
+  / TaskLocalDecl
+
+TaskLocalDecl
+  = kind:NetKind _ sgn:(SIGNED __)? range:Range? _ names:DeclAssignList _ ";"
+    { return { type: "decl", dir: null, kind, signed: !!sgn, range, names: names.map(n => n.name), inits: names, dims: names.map(n => n.dim || null), mdims: names.map(n => n.dims || null) }; }
+  / INTEGER __ vars:VarInitList _ ";"
+    { return { type: "decl", dir: null, kind: "integer", signed: true, range: null, ...vars }; }
+  / INT __ vars:VarInitList _ ";"
+    { return { type: "decl", dir: null, kind: "int", signed: true, range: null, ...vars }; }
+
+GateInst
+  = gate:MultiInGate _ inst:(Ident _)? "(" _ out:LValue _ "," _ head:Expr tail:(_ "," _ Expr)* _ ")" _ ";"
+    { return { type: "gate", gate, inst: inst ? inst[0] : null, outs: [out], ins: [head, ...tail.map(t => t[3])], loc: location() }; }
+  / gate:SingleInGate _ inst:(Ident _)? "(" _ head:LValue more:(_ "," _ LValue &(_ ","))* _ "," _ inp:Expr _ ")" _ ";"
+    { return { type: "gate", gate, inst: inst ? inst[0] : null, outs: [head, ...more.map(m => m[3])], ins: [inp], loc: location() }; }
+
+MultiInGate
+  = g:("nand" / "nor" / "xnor" / "and" / "or" / "xor") !IdChar { return g; }
+
+SingleInGate
+  = g:("not" / "buf") !IdChar { return g; }
+
 Instantiation
   = mod:Ident _ params:ParamOverride? _ inst:Ident _ "(" _ conns:ConnList? _ ")" _ ";"
     { return { type: "inst", mod, inst, params: params || [], conns: conns || [], loc: location() }; }
@@ -354,10 +410,29 @@ Stmt
   / IfStmt
   / CaseStmt
   / ForStmt
+  / WhileStmt
+  / RepeatStmt
   / DelayStmt
   / SysTaskStmt
   / lv:LValue _ "<=" _ e:Expr _ ";" { return { type: "nba", lv, expr: e, loc: location() }; }
   / lv:LValue _ "=" !"=" _ e:Expr _ ";" { return { type: "ba", lv, expr: e, loc: location() }; }
+  / TaskCallStmt
+
+WhileStmt
+  = WHILE _ "(" _ cond:Expr _ ")" _ body:Stmt
+    { return { type: "while", cond, body, loc: location() }; }
+
+RepeatStmt
+  = REPEAT _ "(" _ count:Expr _ ")" _ body:Stmt
+    { return { type: "repeat", count, body, loc: location() }; }
+
+TaskCallStmt
+  = h:HierChain _ "(" _ args:ExprList? _ ")" _ ";"
+    { if (h.sels.length) error("cannot call a bit or part select");
+      return { type: "taskcall", name: h.name, ...(h.path ? { path: h.path } : {}), args: args || [], loc: location() }; }
+  / h:HierChain _ ";"
+    { if (h.sels.length) error("cannot call a bit or part select");
+      return { type: "taskcall", name: h.name, ...(h.path ? { path: h.path } : {}), args: [], loc: location() }; }
 
 Block
   = BEGIN _ stmts:(Stmt _)* END { return { type: "block", stmts: stmts.map(s => s[0]) }; }
@@ -394,7 +469,9 @@ SysArgs
 SysArg = String / Expr
 
 LValue
-  = h:HierChain
+  = "{" _ head:LValue tail:(_ "," _ LValue)* _ "}"
+    { return { name: "", sel: null, parts: [head, ...tail.map(t => t[3])] }; }
+  / h:HierChain
     { return {
         name: h.name,
         ...(h.path ? { path: h.path } : {}),
@@ -430,7 +507,8 @@ Equality = head:Relational tail:(_ $("===" / "!==" / "==" / "!=") _ Relational)*
 Relational = head:Shift tail:(_ $("<=" / ">=" / ("<" !"<") / (">" !">")) _ Shift)* { return binfold(head, tail); }
 Shift = head:Additive tail:(_ $(">>>" / "<<<" / "<<" / ">>") _ Additive)* { return binfold(head, tail); }
 Additive = head:Mult tail:(_ $("+" / "-") _ Mult)* { return binfold(head, tail); }
-Mult = head:Unary tail:(_ $("*" / "/" / "%") _ Unary)* { return binfold(head, tail); }
+Mult = head:Power tail:(_ $("*" !"*" / "/" / "%") _ Power)* { return binfold(head, tail); }
+Power = head:Unary tail:(_ "**" _ Unary)* { return binfold(head, tail); }
 
 Unary
   = op:$("~&" / "~|" / "~^" / "^~" / "~" / "!" / "-" / "&" / "|" / "^") _ e:Unary { return { type: "un", op, e }; }
@@ -513,13 +591,14 @@ Ident
 // reading first wherever both could apply, and backtracking restores the
 // identifier reading (e.g. `priority = 2;` vs `priority case (s)`).
 Keyword
-  = ("endmodule" / "endfunction" / "endcase" / "end"
+  = ("endmodule" / "endfunction" / "endtask" / "endcase" / "end"
     / "module" / "input" / "output" / "inout" / "wire" / "reg"
     / "assign" / "always_ff" / "always_comb" / "always_latch" / "always"
     / "initial" / "begin"
     / "if" / "else" / "posedge" / "negedge" / "or"
     / "parameter" / "localparam" / "casez" / "casex" / "case" / "default"
-    / "function" / "signed" / "integer" / "for" / "genvar" / "generate" / "endgenerate") !IdChar
+    / "function" / "task" / "signed" / "integer" / "for" / "while" / "repeat"
+    / "genvar" / "generate" / "endgenerate") !IdChar
 
 IdChar = [a-zA-Z0-9_$]
 
@@ -555,9 +634,13 @@ ENDCASE = "endcase" !IdChar
 DEFAULT = "default" !IdChar
 FUNCTION = "function" !IdChar
 ENDFUNCTION = "endfunction" !IdChar
+TASK = "task" !IdChar
+ENDTASK = "endtask" !IdChar
 SIGNED = "signed" !IdChar
 INTEGER = "integer" !IdChar
 FOR = "for" !IdChar
+WHILE = "while" !IdChar
+REPEAT = "repeat" !IdChar
 GENVAR = "genvar" !IdChar
 GENERATE = "generate" !IdChar
 ENDGENERATE = "endgenerate" !IdChar

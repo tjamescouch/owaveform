@@ -630,8 +630,8 @@ describe('Phase 1 edge cases: div-by-zero, x/z/fill literals, selects, and loud 
       /unsupported constant system function: \$time/,
     );
     expect(() =>
-      evalConstant({ type: 'bin', op: '**' as never, l: parseExpr('2'), r: parseExpr('3') }),
-    ).toThrow(/unknown binary operator: \*\*/);
+      evalConstant({ type: 'bin', op: '??' as never, l: parseExpr('2'), r: parseExpr('3') }),
+    ).toThrow(/unknown binary operator: \?\?/);
     expect(() => evalConstant({ type: 'un', op: '++' as never, e: parseExpr('1') })).toThrow(
       /unknown unary operator: \+\+/,
     );

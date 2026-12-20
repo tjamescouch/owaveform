@@ -34,6 +34,8 @@ import {
   evalCmp4,
   evalLogical2,
   evalLogical4,
+  evalPow2,
+  evalPow4,
   evalShift2,
   evalShift4,
   evalUnary2,
@@ -227,7 +229,9 @@ describe('Phase 4: single BigInt operator table (ops.ts) and evaluator parity', 
     const binLines = exprSection
       .split('\n')
       .filter((l) =>
-        /^(LogOr|LogAnd|BitOr|BitXor|BitAnd|Equality|Relational|Shift|Additive|Mult)\b/.test(l),
+        /^(LogOr|LogAnd|BitOr|BitXor|BitAnd|Equality|Relational|Shift|Additive|Mult|Power)\b/.test(
+          l,
+        ),
       );
     const grammarBins = new Set<string>();
     for (const line of binLines) {
@@ -323,13 +327,19 @@ describe('Phase 4: single BigInt operator table (ops.ts) and evaluator parity', 
               if (isSh) setSignal(sigSh, bb, 0n);
               else setSignal(sigB, bb, 0n);
 
+              const isPow = op === '**';
+              const ref4 = isPow
+                ? evalPow4({ v: ab, x: 0n }, { v: bb, x: 0n }, W, signed, rhsS, rhsW)
+                : null;
               const ref = isLog
                 ? evalLogical2(op as (typeof LOGICAL_BIN_OPS)[number], ab, bb)
                 : isCmp
                   ? evalCmp2(op as (typeof CMP_BIN_OPS)[number], ab, bb, W, signed)
                   : isSh
                     ? evalShift2(op as (typeof SHIFT_BIN_OPS)[number], ab, bb, W, signed)
-                    : evalArithBit2(op as (typeof ARITH_BIT_BIN_OPS)[number], ab, bb, W, signed);
+                    : isPow
+                      ? evalPow2(ab, bb, W, signed, rhsS, rhsW)
+                      : evalArithBit2(op as (typeof ARITH_BIT_BIN_OPS)[number], ab, bb, W, signed);
 
               const cRes = evalConstant({
                 type: 'bin',
@@ -346,10 +356,17 @@ describe('Phase 4: single BigInt operator table (ops.ts) and evaluator parity', 
               expect(
                 BigInt(e4.v >>> 0),
                 `eval4.v bin ${op} W=${W} s=${signed} a=${av} b=${bv}`,
-              ).toBe(ref);
-              expect(e4.x, `eval4.x bin ${op} W=${W} s=${signed} a=${av} b=${bv}`).toBe(0);
-              expect(eb.v, `evalBig.v bin ${op} W=${W} s=${signed} a=${av} b=${bv}`).toBe(ref);
-              expect(eb.x, `evalBig.x bin ${op} W=${W} s=${signed} a=${av} b=${bv}`).toBe(0n);
+              ).toBe(ref4 ? ref4.v : ref);
+              expect(
+                BigInt(e4.x >>> 0),
+                `eval4.x bin ${op} W=${W} s=${signed} a=${av} b=${bv}`,
+              ).toBe(ref4 ? ref4.x : 0n);
+              expect(eb.v, `evalBig.v bin ${op} W=${W} s=${signed} a=${av} b=${bv}`).toBe(
+                ref4 ? ref4.v : ref,
+              );
+              expect(eb.x, `evalBig.x bin ${op} W=${W} s=${signed} a=${av} b=${bv}`).toBe(
+                ref4 ? ref4.x : 0n,
+              );
               if (compiled) {
                 const ec = BigInt(compiled(envBin.S, envBin.ctx.M, envBin.ctx.K) >>> 0);
                 expect(ec, `compile bin ${op} W=${W} s=${signed} a=${av} b=${bv}`).toBe(ref);
@@ -426,7 +443,9 @@ describe('Phase 4: single BigInt operator table (ops.ts) and evaluator parity', 
                   ? evalCmp4(op as (typeof CMP_BIN_OPS)[number], a, b, W, signed)
                   : isSh
                     ? evalShift4(op as (typeof SHIFT_BIN_OPS)[number], a, b, W, signed)
-                    : evalArithBit4(op as (typeof ARITH_BIT_BIN_OPS)[number], a, b, W, signed);
+                    : op === '**'
+                      ? evalPow4(a, b, W, signed, rhsS, rhsW)
+                      : evalArithBit4(op as (typeof ARITH_BIT_BIN_OPS)[number], a, b, W, signed);
 
               const e4 = eval4(narrowAst, env.ctx, outW, outS);
               const eb = evalBig(wideAst, env.ctx, outW, outS);
@@ -530,13 +549,19 @@ describe('Phase 4: single BigInt operator table (ops.ts) and evaluator parity', 
               if (isSh) setSignal(sigSh, bb, 0n);
               else setSignal(sigB, bb, 0n);
 
+              const isPow = op === '**';
+              const ref4 = isPow
+                ? evalPow4({ v: ab, x: 0n }, { v: bb, x: 0n }, W, signed, rhsS, rhsW)
+                : null;
               const ref = isLog
                 ? evalLogical2(op as (typeof LOGICAL_BIN_OPS)[number], ab, bb)
                 : isCmp
                   ? evalCmp2(op as (typeof CMP_BIN_OPS)[number], ab, bb, W, signed)
                   : isSh
                     ? evalShift2(op as (typeof SHIFT_BIN_OPS)[number], ab, bb, W, signed)
-                    : evalArithBit2(op as (typeof ARITH_BIT_BIN_OPS)[number], ab, bb, W, signed);
+                    : isPow
+                      ? evalPow2(ab, bb, W, signed, rhsS, rhsW)
+                      : evalArithBit2(op as (typeof ARITH_BIT_BIN_OPS)[number], ab, bb, W, signed);
 
               const cRes = evalConstant({
                 type: 'bin',
@@ -545,10 +570,9 @@ describe('Phase 4: single BigInt operator table (ops.ts) and evaluator parity', 
                 r: makeNum(rhsW, rhsS, bb),
               }).bits;
               expect(cRes, `const ${op} W=${W} s=${signed}`).toBe(ref);
-              expect(evalBig(wideAst, env.ctx, outW, outS), `evalBig ${op} W=${W}`).toEqual({
-                v: ref,
-                x: 0n,
-              });
+              expect(evalBig(wideAst, env.ctx, outW, outS), `evalBig ${op} W=${W}`).toEqual(
+                ref4 ?? { v: ref, x: 0n },
+              );
               const e2 = BigInt(evalExpr(ast, env.ctx, outW, outS) >>> 0);
               expect(e2, `evalExpr ${op} W=${W}`).toBe(ref & 0xffffffffn);
               if (compiled) {
@@ -573,7 +597,9 @@ describe('Phase 4: single BigInt operator table (ops.ts) and evaluator parity', 
                   ? evalCmp4(op as (typeof CMP_BIN_OPS)[number], a, b, W, signed)
                   : isSh
                     ? evalShift4(op as (typeof SHIFT_BIN_OPS)[number], a, b, W, signed)
-                    : evalArithBit4(op as (typeof ARITH_BIT_BIN_OPS)[number], a, b, W, signed);
+                    : op === '**'
+                      ? evalPow4(a, b, W, signed, rhsS, rhsW)
+                      : evalArithBit4(op as (typeof ARITH_BIT_BIN_OPS)[number], a, b, W, signed);
 
               expect(evalBig(wideAst, env.ctx, outW, outS), `evalBig 4s ${op} W=${W}`).toEqual(ref);
               const e4 = eval4(ast, env.ctx, outW, outS);
