@@ -2,6 +2,28 @@
   function binfold(head, tail) {
     return tail.reduce((l, t) => ({ type: "bin", op: t[1], l, r: t[3] }), head);
   }
+  function hierRef(head, tail, err) {
+    if (tail.length === 0) return { name: head.name, sels: head.sels };
+    const all = [head, ...tail.map(t => t[3])];
+    const prefix = all.slice(0, -1);
+    const leaf = all[all.length - 1];
+    let hasIdx = false;
+    const segs = [];
+    for (const p of prefix) {
+      if (p.sels.length === 0) {
+        segs.push({ name: p.name, idx: null });
+      } else if (p.sels.length === 1 && p.sels[0].type === "bit") {
+        hasIdx = true;
+        segs.push({ name: p.name, idx: p.sels[0].idx });
+      } else {
+        err("hierarchical scope index must be a single scalar index");
+      }
+    }
+    if (!hasIdx) return { name: all.map(s => s.name).join("."), sels: leaf.sels };
+    segs.push({ name: leaf.name, idx: null });
+    const name = prefix.map(s => s.name + (s.sels.length ? "[]" : "")).join(".") + "." + leaf.name;
+    return { name, path: segs, sels: leaf.sels };
+  }
   function wordsOf(v, width) {
     const out = [];
     const n = Math.ceil(width / 32);
@@ -137,8 +159,8 @@ GenerateBlock
 GenItem = GenFor / GenIf / Item
 
 GenFor
-  = FOR _ "(" _ init:ForAssign _ ";" _ cond:Expr _ ";" _ step:ForAssign _ ")" _ body:GenBody
-    { return { type: "genfor", init, cond, step, body }; }
+  = FOR _ "(" _ gv:(GENVAR __)? init:ForAssign _ ";" _ cond:Expr _ ";" _ step:ForAssign _ ")" _ body:GenBody
+    { return { type: "genfor", ...(gv ? { genvar: true } : {}), init, cond, step, body }; }
 
 GenIf
   = IF _ "(" _ cond:Expr _ ")" _ thenB:GenBody elseB:(_ ELSE _ GenBody)?
@@ -146,9 +168,9 @@ GenIf
 
 GenBody
   = BEGIN _ label:(":" _ Ident)? _ items:(GenItem _)* END
-    { return { label: label ? label[2] : null, items: items.map(i => i[0]) }; }
+    { return { label: label ? label[2] : null, block: true, items: items.map(i => i[0]) }; }
   / item:GenItem
-    { return { label: null, items: [item] }; }
+    { return { label: null, block: false, items: [item] }; }
 
 ParamItem
   = kind:(PARAMETER { return "parameter"; } / LOCALPARAM { return "localparam"; })
@@ -266,9 +288,12 @@ SensSpec
     { return [head, ...tail.map(t => t[3])]; }
 
 SensItem
-  = edge:(POSEDGE { return "posedge"; } / NEGEDGE { return "negedge"; }) __ sig:Ident
-    { return { edge, sig }; }
-  / sig:Ident { return { edge: null, sig }; }
+  = edge:(POSEDGE { return "posedge"; } / NEGEDGE { return "negedge"; }) __ h:HierChain
+    { if (h.sels.length) error("select in sensitivity list is not supported");
+      return { edge, sig: h.name, ...(h.path ? { path: h.path } : {}) }; }
+  / h:HierChain
+    { if (h.sels.length) error("select in sensitivity list is not supported");
+      return { edge: null, sig: h.name, ...(h.path ? { path: h.path } : {}) }; }
 
 FunctionDecl
   = FUNCTION _ ("automatic" !IdChar __)? ret:FuncRet _ name:Ident _ "(" _ ports:FuncPortList? _ ")" _ ";" _ body:Stmt _ ENDFUNCTION
@@ -369,8 +394,13 @@ SysArgs
 SysArg = String / Expr
 
 LValue
-  = name:HierIdent sels:(_ Select)*
-    { return { name, sel: sels.length === 1 ? sels[0][1] : null, sels: sels.length > 1 ? sels.map(s => s[1]) : null }; }
+  = h:HierChain
+    { return {
+        name: h.name,
+        ...(h.path ? { path: h.path } : {}),
+        sel: h.sels.length === 1 ? h.sels[0] : null,
+        sels: h.sels.length > 1 ? h.sels : null
+      }; }
 
 Select
   = "[" _ base:Expr _ "+:" _ width:Expr _ "]" { return { type: "plus", base, width }; }
@@ -412,15 +442,23 @@ Primary
   / "(" _ e:Expr _ ")" { return e; }
   / "$" name:$([a-zA-Z_][a-zA-Z0-9_$]*) _ "(" _ args:ExprList? _ ")" { return { type: "sys", name, args: args || [] }; }
   / "$" name:$([a-zA-Z_][a-zA-Z0-9_$]*) { return { type: "sys", name }; }
-  / name:Ident _ "(" _ args:ExprList? _ ")" { return { type: "call", name, args: args || [] }; }
-  / name:HierIdent sels:(_ Select)*
-    { if (!sels.length) return { type: "id", name };
-      if (sels.length === 1) return { type: "sel", name, sel: sels[0][1] };
-      return { type: "sel", name, sel: sels[0][1], sels: sels.map(s => s[1]) }; }
+  / h:HierChain call:(_ "(" _ ExprList? _ ")")?
+    { const p = h.path ? { path: h.path } : {};
+      if (call) {
+        if (h.sels.length) error("cannot call a bit or part select");
+        return { type: "call", name: h.name, ...p, args: call[3] || [] };
+      }
+      if (!h.sels.length) return { type: "id", name: h.name, ...p };
+      if (h.sels.length === 1) return { type: "sel", name: h.name, ...p, sel: h.sels[0] };
+      return { type: "sel", name: h.name, ...p, sel: h.sels[0], sels: h.sels }; }
 
-HierIdent
-  = head:Ident tail:("." Ident)*
-    { return tail.length ? head + tail.map(t => "." + t[1]).join("") : head; }
+HierChain
+  = head:HierStep tail:(_ "." _ HierStep)*
+    { return hierRef(head, tail, error); }
+
+HierStep
+  = name:Ident sels:(_ Select)*
+    { return { name, sels: sels.map(s => s[1]) }; }
 
 ExprList
   = head:Expr tail:(_ "," _ Expr)* { return [head, ...tail.map(t => t[3])]; }

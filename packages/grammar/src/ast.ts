@@ -106,11 +106,13 @@ export interface GenerateBlock {
 
 export interface GenBody {
   label: string | null;
+  block?: boolean;
   items: GenItem[];
 }
 
 export interface GenFor {
   type: 'genfor';
+  genvar?: boolean;
   init: { lv: LValue; expr: Expr };
   cond: Expr;
   step: { lv: LValue; expr: Expr };
@@ -178,6 +180,7 @@ export interface SensItem {
   /** null = level (combinational) sensitivity. */
   edge: 'posedge' | 'negedge' | null;
   sig: string;
+  path?: HierSeg[];
 }
 
 export interface FunctionDecl {
@@ -271,9 +274,17 @@ export interface Ba {
   loc: Loc;
 }
 
+/** One segment of an indexed hierarchical reference (`loop[i].sub.sig`). */
+export interface HierSeg {
+  name: string;
+  idx: Expr | null;
+}
+
 export interface LValue {
   name: string;
+  path?: HierSeg[];
   sel: Select | null;
+  sels?: Select[] | null;
 }
 
 export type Select = PartSelect | BitSelect | PlusSelect | MinusSelect;
@@ -349,12 +360,15 @@ export interface Num {
 export interface Id {
   type: 'id';
   name: string;
+  path?: HierSeg[];
 }
 
 export interface Sel {
   type: 'sel';
   name: string;
+  path?: HierSeg[];
   sel: Select;
+  sels?: Select[];
 }
 
 export interface Unary {
@@ -385,6 +399,7 @@ export interface Concat {
 export interface Call {
   type: 'call';
   name: string;
+  path?: HierSeg[];
   args: Expr[];
 }
 
