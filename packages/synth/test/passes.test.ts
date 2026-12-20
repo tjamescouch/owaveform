@@ -9,7 +9,22 @@ import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse } from '@owaveform/grammar';
-import { elaborate, simulate } from '@owaveform/kernel';
+import {
+  ALL_BINARY_OPS,
+  ALL_UNARY_OPS,
+  ARITH_BIT_BIN_OPS,
+  CMP_BIN_OPS,
+  LOGICAL_BIN_OPS,
+  REDUCTION_UNARY_OPS,
+  SHIFT_BIN_OPS,
+  elaborate,
+  evalArithBit2,
+  evalCmp2,
+  evalLogical2,
+  evalShift2,
+  evalUnary2,
+  simulate,
+} from '@owaveform/kernel';
 import type { Netlist } from '../src/index.js';
 import {
   synthesize,
@@ -59,6 +74,93 @@ describe('constFold handles 32-bit signed operands (F7)', () => {
     expect(r.output).toEqual(['Y 1 Z 1 GE 1']);
     // and they really folded: no compare cells survive
     expect(nl.cells.filter((c) => c.kind === 'bin').length).toBe(0);
+  });
+
+  it('agrees with ops.ts across every synthesizable unary and binary operator at 3 and 32 bits', () => {
+    for (const W of [3, 32]) {
+      const vals =
+        W === 3
+          ? [0, 1, 2, 3, 4, 5, 6, 7]
+          : [0, 1, 2, 0x7fffffff, 0x80000000, 0xfffffffe, 0xffffffff];
+      for (const signed of [false, true]) {
+        for (const op of ALL_UNARY_OPS) {
+          const isRed = (REDUCTION_UNARY_OPS as readonly string[]).includes(op);
+          const outW = isRed ? 1 : W;
+          for (const a of vals) {
+            const nl = constFold({
+              name: 'u',
+              ports: [],
+              wires: [{ name: 'y', width: outW, signed: !isRed && signed, drive: 1 }],
+              regs: [],
+              externs: [],
+              memories: [],
+              nets: [
+                { id: 0, width: W, signed },
+                { id: 1, width: outW, signed: !isRed && signed },
+              ],
+              cells: [
+                { kind: 'const', out: 0, value: a >>> 0, width: W, signed: false },
+                { kind: 'un', op, a: 0, out: 1 },
+              ],
+              dffs: [],
+              memWrites: [],
+            });
+            const folded = nl.cells.find((c) => c.out === 1);
+            expect(folded?.kind).toBe('const');
+            if (folded?.kind === 'const') {
+              expect(BigInt(folded.value >>> 0)).toBe(evalUnary2(op, BigInt(a >>> 0), W));
+            }
+          }
+        }
+        for (const op of ALL_BINARY_OPS) {
+          if (op === '===' || op === '!==') continue;
+          const isLog = (LOGICAL_BIN_OPS as readonly string[]).includes(op);
+          const isCmp = (CMP_BIN_OPS as readonly string[]).includes(op);
+          const isSh = (SHIFT_BIN_OPS as readonly string[]).includes(op);
+          const outW = isLog || isCmp ? 1 : W;
+          const outS = isLog || isCmp ? false : signed;
+          const bs = isSh ? [0, 1, W - 1, W, 33] : vals;
+          for (const a of vals) {
+            for (const b of bs) {
+              const nl = constFold({
+                name: 'b',
+                ports: [],
+                wires: [{ name: 'y', width: outW, signed: outS, drive: 2 }],
+                regs: [],
+                externs: [],
+                memories: [],
+                nets: [
+                  { id: 0, width: W, signed },
+                  { id: 1, width: isSh ? 8 : W, signed: isSh ? false : signed },
+                  { id: 2, width: outW, signed: outS },
+                ],
+                cells: [
+                  { kind: 'const', out: 0, value: a >>> 0, width: W, signed: false },
+                  { kind: 'const', out: 1, value: b >>> 0, width: isSh ? 8 : W, signed: false },
+                  { kind: 'bin', op, a: 0, b: 1, out: 2 },
+                ],
+                dffs: [],
+                memWrites: [],
+              });
+              const folded = nl.cells.find((c) => c.out === 2);
+              expect(folded?.kind, `constFold ${op} W=${W}`).toBe('const');
+              if (folded?.kind === 'const') {
+                const ab = BigInt(a >>> 0);
+                const bb = BigInt(b >>> 0);
+                const ref = isLog
+                  ? evalLogical2(op as (typeof LOGICAL_BIN_OPS)[number], ab, bb)
+                  : isCmp
+                    ? evalCmp2(op as (typeof CMP_BIN_OPS)[number], ab, bb, W, signed)
+                    : isSh
+                      ? evalShift2(op as (typeof SHIFT_BIN_OPS)[number], ab, bb, W, signed)
+                      : evalArithBit2(op as (typeof ARITH_BIT_BIN_OPS)[number], ab, bb, W, signed);
+                expect(BigInt(folded.value >>> 0)).toBe(ref);
+              }
+            }
+          }
+        }
+      }
+    }
   });
 });
 

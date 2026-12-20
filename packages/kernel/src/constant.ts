@@ -13,6 +13,19 @@
  * or operators throw by name.
  */
 import type { Expr, Num, Select } from '@owaveform/grammar';
+import {
+  evalArithBit2,
+  evalCmp2,
+  evalLogical2,
+  evalShift2,
+  evalUnary2,
+  isArithBitBinOp,
+  isCmpBinOp,
+  isLogicalBinOp,
+  isReductionUnaryOp,
+  isShiftBinOp,
+  isUnaryOp,
+} from './ops.js';
 
 export const SIZED = 0;
 export const UNSIZED = 1;
@@ -581,118 +594,37 @@ export function evalInContext(e: Expr, W: number, S: boolean, env: ConstEnv): bi
       return extendConst(slice, width, W, false);
     }
     case 'un': {
-      if (REDUCTION_OR_NOT.has(e.op)) {
+      if (!isUnaryOp(e.op)) throw new Error(`unknown unary operator: ${(e as { op: string }).op}`);
+      if (isReductionUnaryOp(e.op)) {
         const sub = evalConstant(e.e, env);
-        const full = maskConst(sub.width);
-        let bit: boolean;
-        switch (e.op) {
-          case '!':
-          case '~|':
-            bit = sub.bits === 0n;
-            break;
-          case '|':
-            bit = sub.bits !== 0n;
-            break;
-          case '&':
-            bit = sub.bits === full;
-            break;
-          case '~&':
-            bit = sub.bits !== full;
-            break;
-          default: {
-            let p = false;
-            for (let t = sub.bits; t > 0n; t &= t - 1n) p = !p;
-            bit = e.op === '^' ? p : !p;
-            break;
-          }
-        }
-        return bit ? 1n : 0n;
+        return evalUnary2(e.op, sub.bits, sub.width);
       }
-      if (e.op === '~') return ~evalInContext(e.e, W, S, env) & m;
-      if (e.op === '-') return -evalInContext(e.e, W, S, env) & m;
-      throw new Error(`unknown unary operator: ${(e as { op: string }).op}`);
+      return evalUnary2(e.op, evalInContext(e.e, W, S, env), W);
     }
     case 'bin': {
-      if (e.op === '&&' || e.op === '||') {
-        const l = evalConstant(e.l, env).bits !== 0n;
-        const r = evalConstant(e.r, env).bits !== 0n;
-        return (e.op === '&&' ? l && r : l || r) ? 1n : 0n;
+      if (isLogicalBinOp(e.op)) {
+        const lv = evalConstant(e.l, env).bits;
+        const rv = evalConstant(e.r, env).bits;
+        return evalLogical2(e.op, lv, rv);
       }
-      if (CMP_OPS.has(e.op)) {
+      if (isCmpBinOp(e.op)) {
         const { width: cw, signed: cs } = sizeComparison(e.l, e.r, env);
         const lv = evalInContext(e.l, cw, cs, env);
         const rv = evalInContext(e.r, cw, cs, env);
-        if (e.op === '===' || e.op === '!==') {
-          const lu = evalUnknownMask(e.l, cw, cs, env);
-          const ru = evalUnknownMask(e.r, cw, cs, env);
-          const same = lu === ru && (lv & ~lu) === (rv & ~ru);
-          return (e.op === '===') === same ? 1n : 0n;
-        }
-        const a = cs ? BigInt.asIntN(cw, lv) : lv;
-        const b = cs ? BigInt.asIntN(cw, rv) : rv;
-        let ok: boolean;
-        switch (e.op) {
-          case '==':
-            ok = a === b;
-            break;
-          case '!=':
-            ok = a !== b;
-            break;
-          case '<':
-            ok = a < b;
-            break;
-          case '>':
-            ok = a > b;
-            break;
-          case '<=':
-            ok = a <= b;
-            break;
-          default:
-            ok = a >= b;
-            break;
-        }
-        return ok ? 1n : 0n;
+        const lu = e.op === '===' || e.op === '!==' ? evalUnknownMask(e.l, cw, cs, env) : 0n;
+        const ru = e.op === '===' || e.op === '!==' ? evalUnknownMask(e.r, cw, cs, env) : 0n;
+        return evalCmp2(e.op, lv, rv, cw, cs, lu, ru);
       }
-      if (e.op === '<<' || e.op === '<<<' || e.op === '>>' || e.op === '>>>') {
+      if (isShiftBinOp(e.op)) {
         const lv = evalInContext(e.l, W, S, env);
         // IEEE 1364 §5.1.12: shift counts are always treated as unsigned
         const sh = evalConstant(e.r, env).bits;
-        if (e.op === '<<' || e.op === '<<<') {
-          return sh >= BigInt(W) ? 0n : (lv << sh) & m;
-        }
-        if (e.op === '>>>' && S) {
-          const sv = BigInt.asIntN(W, lv);
-          const clamp = sh >= BigInt(W) ? BigInt(W) : sh;
-          return BigInt.asUintN(W, sv >> clamp);
-        }
-        return sh >= BigInt(W) ? 0n : lv >> sh;
+        return evalShift2(e.op, lv, sh, W, S);
       }
-      const lv = evalInContext(e.l, W, S, env);
-      const rv = evalInContext(e.r, W, S, env);
-      switch (e.op) {
-        case '+':
-          return (lv + rv) & m;
-        case '-':
-          return (lv - rv) & m;
-        case '*':
-          return (lv * rv) & m;
-        case '&':
-          return lv & rv;
-        case '|':
-          return lv | rv;
-        case '^':
-          return lv ^ rv;
-        case '^~':
-        case '~^':
-          return ~(lv ^ rv) & m;
-        case '/':
-        case '%': {
-          // Documented SEMANTICS.md deviation: division/modulo by zero yields 0
-          if (rv === 0n) return 0n;
-          const a = S ? BigInt.asIntN(W, lv) : lv;
-          const b = S ? BigInt.asIntN(W, rv) : rv;
-          return BigInt.asUintN(W, e.op === '/' ? a / b : a % b);
-        }
+      if (isArithBitBinOp(e.op)) {
+        const lv = evalInContext(e.l, W, S, env);
+        const rv = evalInContext(e.r, W, S, env);
+        return evalArithBit2(e.op, lv, rv, W, S);
       }
       throw new Error(`unknown binary operator: ${e.op}`);
     }

@@ -20,3 +20,4 @@ export { compileExpr, compileFunction } from './compile.js';
 export { Kernel } from './kernel.js';
 export { simulate } from './simulate.js';
 export * from './constant.js';
+export * from './ops.js';

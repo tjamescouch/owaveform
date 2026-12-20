@@ -1,12 +1,11 @@
 /*
- * Four-state evaluation past 32 bits (D22).
+ * Four-state evaluation past 32 bits (D22, Phase 4).
  *
  * eval.ts keeps both planes of a value in JS numbers, which is fast and stops
  * at 32 bits. Any expression whose context, or any operand group inside it,
- * is wider than that evaluates here instead, with BigInt planes. The rules
- * are the same IEEE 1364 rules eval4 follows, over the same width calculus
- * (selfWidth/selfSigned/cmpCtx); a subtree that is narrow throughout goes
- * straight back to eval4, so the two cannot drift on it.
+ * is wider than that evaluates here instead, with BigInt planes. Operator
+ * semantics come from the single BigInt table in `ops.ts`; a subtree that is
+ * narrow throughout goes straight back to eval4, so the two cannot drift on it.
  */
 import type { MemoryTable, RtExpr, Signal } from './types.js';
 import {
@@ -22,16 +21,28 @@ import {
   selfWidth,
   type EvalCtx,
 } from './eval.js';
+import {
+  evalArithBit4,
+  evalCmp4,
+  evalLogical4,
+  evalShift4,
+  evalUnary4,
+  isArithBitBinOp,
+  isCmpBinOp,
+  isLogicalBinOp,
+  isReductionUnaryOp,
+  isShiftBinOp,
+  isUnaryOp,
+  maskB,
+  truthB,
+  type VXB,
+} from './ops.js';
 
-/** value and unknown planes; value bits are 0 wherever x is 1 */
-export interface VXB {
-  v: bigint;
-  x: bigint;
-}
+export { maskB, type VXB };
 
 const LOW = 0xffffffffn;
+const ZERO: VXB = { v: 0n, x: 0n };
 
-export const maskB = (w: number): bigint => (1n << BigInt(w)) - 1n;
 export const low32 = (v: bigint): number => Number(v & LOW);
 
 export function wordsToBig(words: ArrayLike<number>, at = 0, n = words.length): bigint {
@@ -136,31 +147,9 @@ export function readMem(m: MemoryTable[string], idx: bigint): bigint {
   return wordsToBig(m.data, Number(i) * m.stride, m.stride) & maskB(m.width);
 }
 
-const bool = (b: boolean): VXB => ({ v: b ? 1n : 0n, x: 0n });
-const X1: VXB = { v: 0n, x: 1n };
-const ZERO: VXB = { v: 0n, x: 0n };
-const not1 = (r: VXB): VXB => (r.x ? r : bool(r.v === 0n));
-
-function parityB(v: bigint): boolean {
-  let p = false;
-  for (; v; v &= v - 1n) p = !p;
-  return p;
-}
-
-/** three-valued truth: true, false, or null when it is unknown */
-function truthB(r: VXB): boolean | null {
-  return r.v !== 0n ? true : r.x !== 0n ? null : false;
-}
-
 /** is a condition definitely true, at its own full width? */
 export function isTrue(e: RtExpr, ctx: EvalCtx): boolean {
   return hasWide(e, ctx) ? evalBig(e, ctx).v !== 0n : eval4(e, ctx).v !== 0;
-}
-
-/** equality of two planes: null when only unknown bits could differ (5.1.8) */
-function equalB(l: VXB, r: VXB): boolean | null {
-  if ((l.v ^ r.v) & ~l.x & ~r.x) return false;
-  return l.x | r.x ? null : true;
 }
 
 export function evalBig(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): VXB {
@@ -212,36 +201,11 @@ export function evalBig(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): VXB {
       return extB(r, mm.width, W, sx);
     }
     case 'un': {
-      if (e.op === '~') {
-        const a = evalBig(e.e, ctx, W, S);
-        return { v: ~a.v & ~a.x & m, x: a.x };
+      if (!isUnaryOp(e.op)) throw new Error('cannot evaluate unary operator: ' + e.op);
+      if (isReductionUnaryOp(e.op)) {
+        return evalUnary4(e.op, evalBig(e.e, ctx), selfWidth(e.e, ctx));
       }
-      if (e.op === '-') {
-        const a = evalBig(e.e, ctx, W, S);
-        return a.x ? allX : { v: -a.v & m, x: 0n };
-      }
-      const a = evalBig(e.e, ctx);
-      const full = maskB(selfWidth(e.e, ctx));
-      const or = (): VXB => (a.v ? bool(true) : a.x ? X1 : ZERO);
-      const and = (): VXB => (~a.v & ~a.x & full ? ZERO : a.x ? X1 : bool(true));
-      const xor = (): VXB => (a.x ? X1 : bool(parityB(a.v)));
-      switch (e.op) {
-        case '!':
-        case '~|':
-          return not1(or());
-        case '|':
-          return or();
-        case '&':
-          return and();
-        case '~&':
-          return not1(and());
-        case '^':
-          return xor();
-        case '~^':
-        case '^~':
-          return not1(xor());
-      }
-      break;
+      return evalUnary4(e.op, evalBig(e.e, ctx, W, S), W);
     }
     case 'bin':
       return evalBigBin(e, ctx, W, sx);
@@ -309,87 +273,18 @@ function evalBigBin(
   W: number,
   sx: boolean,
 ): VXB {
-  const m = maskB(W);
-  const allX: VXB = { v: 0n, x: m };
-  switch (e.op) {
-    case '&&':
-    case '||': {
-      const stop = e.op === '||'; // the operand value that decides the result
-      const l = truthB(evalBig(e.l, ctx));
-      if (l === stop) return bool(stop);
-      const r = truthB(evalBig(e.r, ctx));
-      if (r === stop) return bool(stop);
-      return l === null || r === null ? X1 : bool(!stop);
-    }
-    case '==':
-    case '!=':
-    case '===':
-    case '!==':
-    case '<':
-    case '>':
-    case '<=':
-    case '>=': {
-      const [cw, cs] = cmpCtx(e, ctx);
-      const l = evalBig(e.l, ctx, cw, cs),
-        r = evalBig(e.r, ctx, cw, cs);
-      if (e.op === '===') return bool(l.v === r.v && l.x === r.x);
-      if (e.op === '!==') return bool(l.v !== r.v || l.x !== r.x);
-      if (e.op === '==' || e.op === '!=') {
-        const q = equalB(l, r);
-        return q === null ? X1 : bool(q === (e.op === '=='));
-      }
-      if (l.x | r.x) return X1;
-      const a = cs ? toSigned(l.v, cw) : l.v,
-        b = cs ? toSigned(r.v, cw) : r.v;
-      return bool(e.op === '<' ? a < b : e.op === '>' ? a > b : e.op === '<=' ? a <= b : a >= b);
-    }
-    case '<<':
-    case '<<<':
-    case '>>':
-    case '>>>': {
-      const l = evalBig(e.l, ctx, W, sx);
-      const c = evalBig(e.r, ctx); // the count is self-determined
-      if (c.x) return allX;
-      const arith = e.op === '>>>' && sx;
-      const n = c.v >= BigInt(W) ? BigInt(W) : c.v;
-      if (e.op === '<<' || e.op === '<<<') return { v: (l.v << n) & m, x: (l.x << n) & m };
-      if (arith) {
-        // an unknown sign bit shifts in as x, a known one as itself
-        return { v: (toSigned(l.v, W) >> n) & m, x: (toSigned(l.x, W) >> n) & m };
-      }
-      return { v: l.v >> n, x: l.x >> n };
-    }
+  if (isLogicalBinOp(e.op)) {
+    return evalLogical4(e.op, evalBig(e.l, ctx), () => evalBig(e.r, ctx));
   }
-  const l = evalBig(e.l, ctx, W, sx),
-    r = evalBig(e.r, ctx, W, sx);
-  const x = l.x | r.x;
-  switch (e.op) {
-    case '&':
-      // a bit is a definite 0 if either side is a definite 0 there
-      return { v: l.v & r.v, x: x & (l.v | l.x) & (r.v | r.x) };
-    case '|':
-      return { v: l.v | r.v, x: x & ~(l.v | r.v) };
-    case '^':
-      return { v: (l.v ^ r.v) & ~x, x };
-    case '^~':
-    case '~^':
-      return { v: ~(l.v ^ r.v) & ~x & m, x };
+  if (isCmpBinOp(e.op)) {
+    const [cw, cs] = cmpCtx(e, ctx);
+    return evalCmp4(e.op, evalBig(e.l, ctx, cw, cs), evalBig(e.r, ctx, cw, cs), cw, cs);
   }
-  if (x) return allX;
-  switch (e.op) {
-    case '+':
-      return { v: (l.v + r.v) & m, x: 0n };
-    case '-':
-      return { v: (l.v - r.v) & m, x: 0n };
-    case '*':
-      return { v: (l.v * r.v) & m, x: 0n };
-    case '/':
-    case '%': {
-      if (r.v === 0n) return ZERO; // as eval4: documented deviation, Icarus gives x
-      const a = sx ? toSigned(l.v, W) : l.v,
-        b = sx ? toSigned(r.v, W) : r.v;
-      return { v: (e.op === '/' ? a / b : a % b) & m, x: 0n };
-    }
+  if (isShiftBinOp(e.op)) {
+    return evalShift4(e.op, evalBig(e.l, ctx, W, sx), evalBig(e.r, ctx), W, sx);
+  }
+  if (isArithBitBinOp(e.op)) {
+    return evalArithBit4(e.op, evalBig(e.l, ctx, W, sx), evalBig(e.r, ctx, W, sx), W, sx);
   }
   throw new Error('cannot evaluate operator: ' + e.op);
 }

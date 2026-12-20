@@ -4,7 +4,21 @@
 // before and after, on the round-trip fixtures and on diffuzz designs —
 // and never touches named signals (ports, wires, regs, memories), only
 // the generated cells and nets between them.
-import { maskOf, parity, signExtend } from '@owaveform/kernel';
+import {
+  evalArithBit2,
+  evalCmp2,
+  evalLogical2,
+  evalShift2,
+  evalUnary2,
+  isArithBitBinOp,
+  isCmpBinOp,
+  isLogicalBinOp,
+  isReductionUnaryOp,
+  isShiftBinOp,
+  isUnaryOp,
+  maskOf,
+  signExtend,
+} from '@owaveform/kernel';
 import type { Cell, Netlist } from './ir.js';
 
 /** the nets a cell reads */
@@ -90,30 +104,10 @@ export function constFold(nl: Netlist): Netlist {
       }
       case 'un': {
         const v = val.get(c.a);
-        if (v === undefined) return c;
-        const aw = N[c.a].width;
-        switch (c.op) {
-          case '~':
-            return K(~v);
-          case '-':
-            return K(-v);
-          case '!':
-            return K(v === 0 ? 1 : 0);
-          case '&':
-            return K(v === maskOf(aw) ? 1 : 0);
-          case '~&':
-            return K(v === maskOf(aw) ? 0 : 1);
-          case '|':
-            return K(v !== 0 ? 1 : 0);
-          case '~|':
-            return K(v !== 0 ? 0 : 1);
-          case '^':
-            return K(parity(v));
-          case '~^':
-          case '^~':
-            return K(parity(v) ^ 1);
-        }
-        return c;
+        if (v === undefined || !isUnaryOp(c.op)) return c;
+        const w = isReductionUnaryOp(c.op) ? N[c.a].width : N[c.out].width;
+        if (w > 32) return c;
+        return K(Number(evalUnary2(c.op, BigInt(v >>> 0), w)));
       }
       case 'bin': {
         const l = val.get(c.a),
@@ -124,67 +118,26 @@ export function constFold(nl: Netlist): Netlist {
           return K(1);
         if (l === undefined || r === undefined) return c;
         const w = N[c.out].width;
-        const m = maskOf(w);
+        if (w > 32) return c;
         const sx = N[c.out].signed;
-        const na = N[c.a],
-          nb = N[c.b];
-        // signExtend handles width 32 itself (v | 0) -- a `width < 32`
-        // guard here read 32-bit signed negatives as huge unsigned (F7)
-        const an = na.signed ? signExtend(l, na.width) : l;
-        const bn = nb.signed ? signExtend(r, nb.width) : r;
-        switch (c.op) {
-          case '&&':
-            return K(l !== 0 && r !== 0 ? 1 : 0);
-          case '||':
-            return K(l !== 0 || r !== 0 ? 1 : 0);
-          case '==':
-            return K(an === bn ? 1 : 0);
-          case '!=':
-            return K(an !== bn ? 1 : 0);
-          case '<':
-            return K(an < bn ? 1 : 0);
-          case '>':
-            return K(an > bn ? 1 : 0);
-          case '<=':
-            return K(an <= bn ? 1 : 0);
-          case '>=':
-            return K(an >= bn ? 1 : 0);
-          case '&':
-            return K(l & r);
-          case '|':
-            return K(l | r);
-          case '^':
-            return K(l ^ r);
-          case '^~':
-          case '~^':
-            return K(~(l ^ r));
-          case '+':
-            return K(l + r);
-          case '-':
-            return K(l - r);
-          case '*':
-            return K(Math.imul(l, r));
-          case '<<':
-          case '<<<':
-            return K(r >= 32 ? 0 : l << r);
-          case '>>':
-            return K(r >= 32 ? 0 : l >>> r);
-          case '>>>':
-            if (!sx) return K(r >= 32 ? 0 : l >>> r);
-            return K(signExtend(l, w) >> Math.min(31, r));
-          case '/': {
-            if (r === 0) return K(0);
-            const a2 = sx ? signExtend(l, w) : l,
-              b2 = sx ? signExtend(r, w) : r;
-            return K(Math.trunc(a2 / b2));
-          }
-          case '%': {
-            if (r === 0) return K(0);
-            const a2 = sx ? signExtend(l, w) : l,
-              b2 = sx ? signExtend(r, w) : r;
-            return K(a2 % b2);
-          }
+        const lv = BigInt(l >>> 0),
+          rv = BigInt(r >>> 0);
+        if (isLogicalBinOp(c.op)) return K(Number(evalLogical2(c.op, lv, rv)));
+        if (isCmpBinOp(c.op)) {
+          if (c.op === '===' || c.op === '!==') return c;
+          const na = N[c.a],
+            nb = N[c.b];
+          if (na.width > 32 || nb.width > 32) return c;
+          const cw = Math.max(na.width, nb.width);
+          const cs = na.signed && nb.signed;
+          const lb =
+            na.signed && na.width < cw ? BigInt.asUintN(cw, BigInt.asIntN(na.width, lv)) : lv;
+          const rb =
+            nb.signed && nb.width < cw ? BigInt.asUintN(cw, BigInt.asIntN(nb.width, rv)) : rv;
+          return K(Number(evalCmp2(c.op, lb, rb, cw, cs)));
         }
+        if (isShiftBinOp(c.op)) return K(Number(evalShift2(c.op, lv, rv, w, sx)));
+        if (isArithBitBinOp(c.op)) return K(Number(evalArithBit2(c.op, lv, rv, w, sx)));
         return c;
       }
       case 'mux': {
