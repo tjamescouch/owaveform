@@ -17,6 +17,7 @@ export interface Module {
   params: HeaderParam[];
   ports: PortItem[];
   items: Item[];
+  loc?: Loc;
 }
 
 export interface HeaderParam {

@@ -97,7 +97,7 @@ Start
 
 Module
   = MODULE __ name:Ident _ params:ParamHeader? _ ports:PortList? _ ";" _ items:(Item _)* ENDMODULE
-    { return { type: "module", name, params: params || [], ports: ports || [], items: items.map(i => i[0]) }; }
+    { return { type: "module", name, params: params || [], ports: ports || [], items: items.map(i => i[0]), loc: location() }; }
 
 ParamHeader
   = "#" _ "(" _ head:HeaderParam tail:(_ "," _ HeaderParam)* _ ")"
