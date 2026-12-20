@@ -334,128 +334,23 @@ export interface EvalCtx {
   LWIDE?: Record<string, number[]>;
 }
 
-/** Constant expression evaluation during elaboration: ids resolve via
- * `params` only, with `signed` carrying each parameter's signedness (F9).
- * W/S evaluate in an assignment context instead of self-determined. */
+/** Post-elaboration constant evaluation for parameter-free expressions
+ * (used by select width helpers and `packages/synth`). */
 export function evalConst(
   e: RtExpr,
-  params: Map<string, number>,
-  signed?: Map<string, boolean>,
+  _params?: Map<string, number>,
+  _signed?: Map<string, boolean>,
   W?: number,
   S?: boolean,
-  widths?: Map<string, number>,
-  wides?: Map<string, { words: number[]; width: number }>,
 ): number {
   const ctx: EvalCtx = {
     konst: true,
     S: Object.create(null),
     M: Object.create(null),
     K: { time: 0, fn: {} },
-    design: {
-      name: '',
-      aliases: new Map(),
-      signals: new Map(),
-      memories: new Map(),
-      order: [],
-      assigns: [],
-      inits: [],
-      processes: [],
-      functions: new Map(),
-    },
-    L: Object.fromEntries(params),
-    LW: paramWidths(params, widths, wides),
-    LS: signed ? Object.fromEntries(signed) : {},
-    LWIDE: wides ? Object.fromEntries([...wides].map(([k, v]) => [k, v.words])) : undefined,
+    design: NO_DESIGN,
   };
   return evalExpr(e, ctx, W, S);
-}
-
-/** a parameter held at more than 32 bits has its full width here, so that a
- * condition on it tests all of it (F127) */
-function paramWidths(
-  params: Map<string, number>,
-  widths?: Map<string, number>,
-  wides?: Map<string, { width: number }>,
-): Record<string, number> {
-  return Object.fromEntries(
-    [...params.keys()].map((k) => [k, wides?.get(k)?.width ?? widths?.get(k) ?? 32]),
-  );
-}
-
-/**
- * Does a +, - or * reach the top of the expression through operators
- * that keep their operands' carry: ?: branches, the bitwise ops, / and
- * %? Shifts, ~ and everything else cut the walk off (F38).
- */
-export function carriesArith(e: RtExpr): boolean {
-  if (e.type === 'bin') {
-    if (['+', '-', '*'].includes(e.op)) return true;
-    if (['|', '&', '^', '~^', '^~', '/', '%'].includes(e.op))
-      return carriesArith(e.l) || carriesArith(e.r);
-    return false;
-  }
-  if (e.type === 'cond') return carriesArith(e.t) || carriesArith(e.f);
-  return false;
-}
-
-/**
- * A parameter value or instance override evaluates in a 32-bit context
- * when a +, - or * carries to its top (through ?:, bitwise ops, / and
- * %, per carriesArith); any other expression runs at the larger of its
- * own width and the parameter's declared width, then extends by its
- * own sign. That is how Icarus sizes ~8'h0F (240), -8'd1 (255) and
- * 4'd15 << 1 (14) on an unranged parameter, keeps the carry in A + B
- * and A ? A+B : B (F18, F35, F38), and widens ~A to a [15:0] target
- * (65335, F37).
- */
-export function evalConstParamValue(
-  e: RtExpr,
-  params: Map<string, number>,
-  signed?: Map<string, boolean>,
-  widths?: Map<string, number>,
-  declWidth?: number,
-  wides?: Map<string, { words: number[]; width: number }>,
-): number {
-  const ctx = paramCtx(params, signed, widths, wides);
-  // The 32-bit carry context applies only to a parameter without a range
-  // (F42): Icarus evaluates a ranged parameter at the larger of the
-  // declared width and the expression's own width, so a / or % after a
-  // sum must not see carry bits the declared width has dropped.
-  if (declWidth === undefined && carriesArith(e)) {
-    return evalExpr(e, ctx, 32, selfSigned(e, ctx));
-  }
-  const w = Math.min(Math.max(declWidth ?? 0, selfWidth(e, ctx)), 32);
-  const s = selfSigned(e, ctx);
-  return ext(evalExpr(e, ctx, w, s), w, 32, s) >>> 0;
-}
-
-function paramCtx(
-  params: Map<string, number>,
-  signed?: Map<string, boolean>,
-  widths?: Map<string, number>,
-  wides?: Map<string, { words: number[]; width: number }>,
-): EvalCtx {
-  return {
-    konst: true,
-    S: Object.create(null),
-    M: Object.create(null),
-    K: { time: 0, fn: {} },
-    design: {
-      name: '',
-      aliases: new Map(),
-      signals: new Map(),
-      memories: new Map(),
-      order: [],
-      assigns: [],
-      inits: [],
-      processes: [],
-      functions: new Map(),
-    },
-    L: Object.fromEntries(params),
-    LW: paramWidths(params, widths, wides),
-    LS: signed ? Object.fromEntries(signed) : {},
-    LWIDE: wides ? Object.fromEntries([...wides].map(([k, v]) => [k, v.words])) : undefined,
-  };
 }
 
 /**
@@ -1502,22 +1397,6 @@ export function evalZ(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): { v: nu
 export type WideLookup = (
   name: string,
 ) => { words: number[]; width: number; signed: boolean; unsized?: boolean } | null;
-
-export function evalWideConst(e: RtExpr, width: number, lookup?: WideLookup): Uint32Array | null {
-  const sgn = wideSigned(e, lookup);
-  if (sgn === null) return null;
-  // Icarus sizes the expression at the LARGER of the target and the
-  // expression's own width, then cuts (F52): a 64-bit operand shifted
-  // into a 40-bit target keeps its high bits until the final cut
-  const self = wideSelfWidth(e, lookup);
-  const EW = BigInt(Math.max(width, self ?? 0));
-  const v = wideVal(e, EW, sgn, lookup);
-  if (v === null) return null;
-  const vv = v & ((1n << BigInt(width)) - 1n);
-  const words = new Uint32Array(Math.ceil(width / 32));
-  for (let i = 0; i < words.length; i++) words[i] = Number((vv >> BigInt(32 * i)) & 0xffffffffn);
-  return words;
-}
 
 type WideNode = {
   type: string;

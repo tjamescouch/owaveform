@@ -219,9 +219,10 @@ function evalSysCast(
   arg: Expr,
   env: ConstEnv,
 ): { bits: bigint; width: number; signed: boolean; lossless: boolean } {
-  const inner = evalConstant(arg, env, SIZED);
+  const hasLossless = carriesLosslessValue(arg, env);
+  const inner = evalConstant(arg, env, hasLossless ? EXPAND : SIZED);
   const outSigned = name === 'signed';
-  const lossless = inner.mode >= LOSSLESS || carriesLosslessValue(arg, env);
+  const lossless = inner.mode >= LOSSLESS || hasLossless;
   if (lossless && inner.width < 32) {
     return {
       bits: extendConst(inner.bits, inner.width, 32, inner.signed),
@@ -353,13 +354,19 @@ export function sizeConst(e: Expr, mode: ConstMode = SIZED, env: ConstEnv = new 
         return { width: 1, signed: false, mode };
       }
       if (e.op === '<<' || e.op === '<<<') {
-        const ls = sizeConst(e.l, SIZED, env);
+        const subMode =
+          mode >= EXPAND &&
+          e.l.type === 'bin' &&
+          ['<<', '<<<', '>>', '>>>'].includes(e.l.op) &&
+          carriesLosslessValue(e.l, env)
+            ? EXPAND
+            : SIZED;
+        const ls = sizeConst(e.l, subMode, env);
         const rc = evalConstant(e.r, env);
-        const effMode = Math.max(mode, ls.mode) as ConstMode;
         const nextMode: ConstMode =
           ls.mode >= UNSIZED ? (Math.max(mode, UNSIZED) as ConstMode) : mode;
         let w = ls.width;
-        if (effMode >= EXPAND && ls.mode >= UNSIZED) {
+        if (mode >= EXPAND && ls.mode >= UNSIZED) {
           // IEEE 1364 §5.1.12: shift counts are unsigned self-determined values
           const count = rc.bits;
           if (count > BigInt(MAX_CONST_WIDTH)) {
@@ -370,7 +377,14 @@ export function sizeConst(e: Expr, mode: ConstMode = SIZED, env: ConstEnv = new 
         return { width: w, signed: ls.signed, mode: nextMode };
       }
       if (e.op === '>>' || e.op === '>>>') {
-        const ls = sizeConst(e.l, SIZED, env);
+        const subMode =
+          mode >= EXPAND &&
+          e.l.type === 'bin' &&
+          ['<<', '<<<', '>>', '>>>'].includes(e.l.op) &&
+          carriesLosslessValue(e.l, env)
+            ? EXPAND
+            : SIZED;
+        const ls = sizeConst(e.l, subMode, env);
         sizeConst(e.r, SIZED, env);
         let nextMode: ConstMode =
           ls.mode >= UNSIZED ? (Math.max(mode, UNSIZED) as ConstMode) : mode;
@@ -855,6 +869,90 @@ export function substConstExpr(e: Expr, env: ConstEnv): Expr {
       return _exhaustive;
     }
   }
+}
+
+/** Interpret a constant as a signed vector/array/genvar integer position (F154). */
+export function constPosition(c: Pick<Constant, 'bits' | 'width' | 'signed'>): number {
+  const v =
+    c.signed || c.width >= 32 ? BigInt.asIntN(c.width, c.bits) : c.bits & maskConst(c.width);
+  return Number(v);
+}
+
+function isPure2StateConst(e: Expr): boolean {
+  switch (e.type) {
+    case 'num':
+      if (e.fill === 'x' || e.fill === 'z') return false;
+      return !e.xmask && !e.zmask && !e.wideX && !e.wideZ;
+    case 'un':
+      return isPure2StateConst(e.e);
+    case 'bin':
+      if (e.op === '===' || e.op === '!==') {
+        return isPureConstAllowXZ(e.l) && isPureConstAllowXZ(e.r);
+      }
+      return isPure2StateConst(e.l) && isPure2StateConst(e.r);
+    case 'cond':
+      return isPure2StateConst(e.c) && isPure2StateConst(e.t) && isPure2StateConst(e.f);
+    case 'concat':
+      return e.parts.every(isPure2StateConst);
+    case 'repl':
+      return isPure2StateConst(e.count) && e.parts.every(isPure2StateConst);
+    case 'sys':
+      return (
+        (e.name === 'signed' || e.name === 'unsigned') &&
+        e.args?.length === 1 &&
+        isPure2StateConst(e.args[0])
+      );
+    default:
+      return false;
+  }
+}
+
+function isPureConstAllowXZ(e: Expr): boolean {
+  switch (e.type) {
+    case 'num':
+      return true;
+    case 'un':
+      return isPureConstAllowXZ(e.e);
+    case 'bin':
+      return isPureConstAllowXZ(e.l) && isPureConstAllowXZ(e.r);
+    case 'cond':
+      return isPure2StateConst(e.c) && isPureConstAllowXZ(e.t) && isPureConstAllowXZ(e.f);
+    case 'concat':
+      return e.parts.every(isPureConstAllowXZ);
+    case 'repl':
+      return isPure2StateConst(e.count) && e.parts.every(isPureConstAllowXZ);
+    case 'sys':
+      return (
+        (e.name === 'signed' || e.name === 'unsigned') &&
+        e.args?.length === 1 &&
+        isPureConstAllowXZ(e.args[0])
+      );
+    default:
+      return false;
+  }
+}
+
+/**
+ * Evaluate an already-elaborated pure 2-state constant expression for
+ * `$display` / `$monitor`, or return `null` if it reads any runtime signal,
+ * function, or x/z value.
+ */
+export function evalDisplayConstant(e: Expr): Constant | null {
+  if (!isPure2StateConst(e)) return null;
+  if (e.type === 'num' && e.fromConst) {
+    return {
+      bits: numValueBits(e) & maskConst(e.width),
+      width: e.width,
+      signed: !!e.signed,
+      sized: !e.unsized,
+    };
+  }
+  const r = evalConstant(e, new Map(), carriesLosslessValue(e, new Map()) ? EXPAND : SIZED);
+  if (r.mode >= LOSSLESS && r.width > 32) {
+    const t = trimLosslessValue(r.bits, r.width, r.signed, r.signed);
+    return { bits: t.bits, width: t.width, signed: r.signed, sized: false };
+  }
+  return { bits: r.bits, width: r.width, signed: r.signed, sized: r.sized };
 }
 
 function substConstSel(sel: Select, env: ConstEnv): Select {

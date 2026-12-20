@@ -1,8 +1,8 @@
 /*
  * Elaboration: flatten a parsed design into a single scope. Instance signals
- * get dotted hierarchical names (u0.q), parameters fold to literals, memory
- * accesses become explicit memread nodes / mem lvalues, and port connections
- * become continuous assigns.
+ * get dotted hierarchical names (u0.q), parameters fold to literals via
+ * `constant.ts` (Phase 2, D24), memory accesses become explicit memread nodes
+ * / mem lvalues, and port connections become continuous assigns.
  */
 import type {
   Conn,
@@ -20,46 +20,21 @@ import type {
   Str,
   TypeSpec,
 } from '@owaveform/grammar';
-import type {
-  ContAssign,
-  Design,
-  ProcDef,
-  RtExpr,
-  RtFunction,
-  RtLValue,
-  RtStmt,
-  Signal,
-} from './types.js';
+import type { Design, RtExpr, RtFunction, RtLValue, RtStmt, Signal } from './types.js';
 import {
-  constPos,
-  containsBigLit,
-  evalBigLitWide,
-  evalConst,
-  evalConstParamValue,
-  evalWideConst,
-  isUnsized,
-  exprSigned,
-  exprWidth,
-  carriesArith,
-  signExtend,
-  maskOf,
-} from './eval.js';
+  constPosition,
+  constToNum,
+  evalConstant,
+  storeParam,
+  substConstExpr,
+  type ParamEntry,
+} from './constant.js';
+import { constPos, exprSigned, exprWidth, maskOf } from './eval.js';
 
 interface Scope {
   path: string;
-  params: Map<string, number>;
-  /** a parameter without a range takes the signedness of its declared value */
-  psigned: Map<string, boolean>;
-  /** a ranged parameter's width (32 otherwise) */
-  pwidth: Map<string, number>;
-  /** full-width words of a ranged parameter wider than 32 bits (F47) */
-  pwide: Map<string, { words: number[]; width: number }>;
-  /** unsized parameters whose value holds a 2^31+ decimal (F113) */
-  pbig: Set<string>;
-  /** parameters without a size of their own: unsized decimals throughout */
-  punsized: Set<string>;
-  /** lowest index of a ranged parameter; null when its range ascends */
-  plsb: Map<string, number | null>;
+  /** Single parameter/enum-constant table carrying `{ c: Constant, lsb }` */
+  params: Map<string, ParamEntry>;
   /** declared lowest index of a vector, where it is not 0 (F154) */
   lsb: Map<string, number>;
   /** local name -> kind + flat name */
@@ -70,33 +45,10 @@ interface Scope {
   >;
 }
 
-/** an instantiation override: the expression (parent parameters already
- * inlined as literals), its value for an unranged target, and ITS OWN
- * signedness (F14). The expression is kept because a ranged target
- * re-evaluates it at the declared width (F37). */
-interface Override {
-  e?: RtExpr;
-  v: number;
-  s: boolean;
-}
-
 /** the names local to a function body: its arguments and its result */
 type Locals = Map<string, { width: number; lsb: number; signed?: boolean }>;
 
-const EMPTY_DESIGN: Design = {
-  name: '',
-  aliases: new Map(),
-  signals: new Map(),
-  memories: new Map(),
-  order: [],
-  assigns: [],
-  inits: [],
-  processes: [],
-  functions: new Map(),
-};
-
-/** spread clones must not carry the evaluator's per-node width/sign caches,
- * which evalConst may have stashed on the AST during elaboration (F10) */
+/** spread clones must not carry the evaluator's per-node width/sign caches (F10) */
 function scrub<T extends object>(c: T): T {
   const r = c as Record<string, unknown>;
   delete r._sw;
@@ -104,6 +56,7 @@ function scrub<T extends object>(c: T): T {
   delete r._cc;
   delete r._ac;
   delete r._wd;
+  delete r._bl;
   return c;
 }
 
@@ -158,35 +111,6 @@ function flatName(path: string, name: string): string {
   return path ? path + '.' + name : name;
 }
 
-/** does the expression name a parameter held at more than 32 bits
- * (scope.pwide)? Such a derived value must go the wide path too:
- * localparam DIV = FREQ / BAUD with FREQ = 3000000000 (F125) */
-function refsBigParam(e: Expr, pbig: { size: number; has(n: string): boolean }): boolean {
-  if (pbig.size === 0) return false;
-  const node = e as unknown as Record<string, unknown>;
-  if (node.type === 'id') return pbig.has(node.name as string);
-  for (const k of ['l', 'r', 'e', 'c', 't', 'f', 'count']) {
-    const sub = node[k] as Expr | undefined;
-    if (sub && typeof sub === 'object' && 'type' in sub && refsBigParam(sub, pbig)) return true;
-  }
-  const parts = node.parts as Expr[] | undefined;
-  if (Array.isArray(parts)) return parts.some((x) => refsBigParam(x, pbig));
-  return false;
-}
-
-function paramRangeWidth(
-  range: { msb: RtExpr; lsb: RtExpr },
-  params: Map<string, number>,
-  psigned: Map<string, boolean>,
-  pwidth: Map<string, number>,
-  pwide?: Map<string, { words: number[]; width: number }>,
-): number {
-  // parameters accept ascending ranges: [0:7] is 8 bits (F22)
-  const a = evalConst(range.msb, params, psigned, undefined, undefined, pwidth, pwide);
-  const b = evalConst(range.lsb, params, psigned, undefined, undefined, pwidth, pwide);
-  return Math.abs(a - b) + 1;
-}
-
 const numNode = (value: number): Expr => ({
   type: 'num',
   width: 32,
@@ -233,45 +157,6 @@ function rebase(i: RtExpr, off: number, width: () => number, signed: () => boole
   if (!signed()) return minus(cut, off);
   const s = 2 ** (w - 1);
   return minus({ type: 'bin', op: '^', l: cut, r: numNode(s) }, s + off);
-}
-
-/** Selects of a ranged parameter inside a constant expression, rebased to
- * its declared range (F154). Returns the node itself when nothing applies. */
-function rebaseParams<T extends Expr | null>(
-  e: T,
-  scope: Pick<Scope, 'plsb' | 'psigned' | 'pwidth'>,
-): T {
-  if (!e || scope.plsb.size === 0) return e;
-  const ctx = {
-    design: EMPTY_DESIGN,
-    LW: Object.fromEntries(scope.pwidth),
-    LS: Object.fromEntries(scope.psigned),
-  };
-  const at = (x: Expr, off: number): Expr =>
-    rebase(
-      x,
-      off,
-      () => exprWidth(x, ctx),
-      () => exprSigned(x, ctx),
-    );
-  const walk = (x: Expr): Expr => {
-    const node = x as unknown as Record<string, unknown>;
-    const copy: Record<string, unknown> = { ...node };
-    for (const k of ['l', 'r', 'e', 'c', 't', 'f', 'count'])
-      if (node[k] && typeof node[k] === 'object') copy[k] = walk(node[k] as Expr);
-    if (Array.isArray(node.parts)) copy.parts = (node.parts as Expr[]).map(walk);
-    if (x.type === 'sel' && scope.plsb.has(x.name)) {
-      const off = scope.plsb.get(x.name)!;
-      if (off === null) throw new Error(`select on a parameter with an ascending range: ${x.name}`);
-      const sel = x.sel;
-      if (sel.type === 'bit') copy.sel = { type: 'bit', idx: at(walk(sel.idx), off) };
-      else if (sel.type === 'part')
-        copy.sel = { type: 'part', msb: at(walk(sel.msb), off), lsb: at(walk(sel.lsb), off) };
-      else throw new Error(`indexed part-select on a parameter: ${x.name}`);
-    }
-    return scrub(copy) as unknown as Expr;
-  };
-  return walk(e) as T;
 }
 
 /** honest x-init (D13) at the signal's width; SystemVerilog's 2-state types
@@ -335,7 +220,7 @@ function declareSignal(
 function instantiate(
   mod: Module,
   path: string,
-  overrides: Map<string, Override>,
+  overrides: Map<string, Expr>,
   modules: Map<string, Module>,
   out: Design,
   stack: Set<string>,
@@ -346,18 +231,11 @@ function instantiate(
   const scope: Scope = {
     path,
     params: new Map(),
-    psigned: new Map(),
-    pwide: new Map(),
-    pwidth: new Map(),
-    pbig: new Set(),
-    punsized: new Set(),
-    plsb: new Map(),
     lsb: new Map(),
     names: new Map(),
   };
-  const orderedParams: string[] = [];
 
-  // --- pass A: parameters ---
+  // --- pass A: parameters & enum constants ---
   // Declaration-ordered defs; overridable = `parameter` (header or item), not localparam.
   // An enum def carries its base type's width and signedness explicitly:
   // the members are constants OF the base type, not plain parameters (F120).
@@ -377,6 +255,7 @@ function instantiate(
       range: p.range ?? null,
       signed: p.signed,
     });
+
   // SystemVerilog enums (stage 2): every member is a module constant --
   // localparam-like, never overridable. Members and parameters share one
   // declaration-ordered list, so a localparam may use a member declared
@@ -384,9 +263,6 @@ function instantiate(
   // (the first from 0) in the base type's width and signedness.
   const pushEnum = (espec: EnumTypeSpec) => {
     const base = espec.base;
-    // default base is int (32-bit signed 2-state); a kwd base without a
-    // range is 1 bit (logic, bit) or 32 (int, integer); a ranged base
-    // takes its range's width. Sign comes from the base (F120).
     const en =
       !base || base.kind === 'int'
         ? { width: 32, signed: true }
@@ -395,13 +271,11 @@ function instantiate(
           : { width: 1, signed: !!base.signed };
     let prev: string | null = null;
     for (const m of espec.members) {
-      const one = { type: 'num', width: 32, value: 1, signed: true } as unknown as Expr;
-      const zero = { type: 'num', width: 32, value: 0, signed: true } as unknown as Expr;
+      const one: Expr = { type: 'num', width: 32, value: 1, signed: true, unsized: true };
+      const zero: Expr = { type: 'num', width: 32, value: 0, signed: true, unsized: true };
       const value: Expr =
         m.value ??
-        (prev === null
-          ? zero
-          : ({ type: 'bin', op: '+', l: { type: 'id', name: prev }, r: one } as unknown as Expr));
+        (prev === null ? zero : { type: 'bin', op: '+', l: { type: 'id', name: prev }, r: one });
       defs.push({
         name: m.name,
         value,
@@ -412,6 +286,7 @@ function instantiate(
       prev = m.name;
     }
   };
+
   for (const item of mod.items) {
     if (item.type === 'paramdecl') {
       for (const p of item.params)
@@ -429,7 +304,7 @@ function instantiate(
     }
   }
 
-  const resolvedOverrides = new Map<string, Override>();
+  const resolvedOverrides = new Map<string, Expr>();
   const overridable = defs.filter((d) => d.overridable);
   for (const [k, v] of overrides) {
     const name = k.startsWith('#') ? overridable[Number(k.slice(1))]?.name : k;
@@ -439,136 +314,30 @@ function instantiate(
       );
     resolvedOverrides.set(name, v);
   }
-  const psLW: Record<string, number> = {};
-  const psLS: Record<string, boolean> = {};
+
   for (const def of defs) {
-    const d = {
-      ...def,
-      value: rebaseParams(def.value, scope),
-      range: def.range && {
-        msb: rebaseParams(def.range.msb, scope),
-        lsb: rebaseParams(def.range.lsb, scope),
-      },
-    };
-    orderedParams.push(d.name);
-    const ov = resolvedOverrides.get(d.name);
-    // a ranged parameter is unsigned unless declared signed, and masked to
-    // its range (F13); an
-    // unranged one takes the signedness of its value -- the override's
-    // own, when overridden (F14), else the declared default's (F9).
-    // An enum member instead takes the width and sign of its BASE type:
-    // a signed base makes signed members, and a base without a range is
-    // 1 bit (logic) or 32 (int), never 32-bit-by-default (F120)
-    const ranged = d.range != null || (d.enum != null && d.enum.width != null);
-    const w =
-      d.range != null
-        ? Math.min(
-            paramRangeWidth(d.range, scope.params, scope.psigned, scope.pwidth, scope.pwide),
-            32,
-          )
-        : (d.enum?.width ?? 32);
-    const wFull =
-      d.range != null
-        ? paramRangeWidth(d.range, scope.params, scope.psigned, scope.pwidth, scope.pwide)
-        : (d.enum?.width ?? 32);
-    const sgn = d.enum
-      ? d.enum.signed
-      : ranged || d.signed
-        ? !!d.signed
-        : ov != null
-          ? ov.s
-          : exprSigned(d.value as RtExpr, { design: EMPTY_DESIGN, LW: psLW, LS: psLS });
-    // the value runs at the larger of its own and the declared width
-    // unless an arithmetic op carries to its top (then 32 bits), and
-    // extends by its own sign, matching Icarus for ~8'h0F, -8'sd1,
-    // narrow sums, and ~A into a wider range alike (F18/F20/F35/F37/F38)
-    const dw = ranged ? w : undefined;
-    let val =
-      ov != null
-        ? (ov.e ? evalConstParamValue(ov.e, new Map(), undefined, undefined, dw) : ov.v) >>> 0
-        : evalConstParamValue(
-            d.value,
-            scope.params,
-            scope.psigned,
-            scope.pwidth,
-            dw,
-            scope.pwide,
-          ) >>> 0;
-    if (ranged) val = (val & maskOf(w)) >>> 0;
-    const lk = (n: string) => {
-      const wide = scope.pwide.get(n);
-      const signed = scope.psigned.get(n) ?? false; // an unranged value has a sign too (F132)
-      const unsized = scope.punsized.has(n);
-      if (wide) return { words: wide.words, width: wide.width, signed, unsized };
-      if (scope.params.has(n))
-        return {
-          words: [scope.params.get(n)! >>> 0],
-          width: scope.pwidth.get(n) ?? 32,
-          signed,
-          unsized,
-        };
-      return null;
-    };
-    let pw = w;
-    let psgn = sgn;
-    const from = ov != null ? (ov.e ?? null) : d.value;
-    if (d.signed && !ranged && from && !carriesArith(from as RtExpr)) {
-      // `signed` with no range keeps the value's own width, so
-      // `localparam signed S = 8'hff` is -1 (LRM 12.2)
-      const design = EMPTY_DESIGN;
-      pw = Math.min(exprWidth(from as RtExpr, { design, LW: psLW }), 32);
-      val = signExtend((val & maskOf(pw)) >>> 0, pw) >>> 0;
+    let rangeWidth: number | null = null;
+    let paramLsb: number | null = 0;
+    if (def.range != null) {
+      // Parameters accept ascending ranges: `[0:7]` is 8 bits with `lsb = null` (F22, F154)
+      const msb = constPosition(evalConstant(def.range.msb, scope.params));
+      const lsb = constPosition(evalConstant(def.range.lsb, scope.params));
+      rangeWidth = Math.abs(msb - lsb) + 1;
+      paramLsb = lsb <= msb ? lsb : null;
+    } else if (def.enum != null) {
+      rangeWidth = def.enum.width;
     }
-    if (!ranged) {
-      // an unsized parameter whose value holds a 2^31+ decimal keeps the
-      // value's own width and sign, as Icarus does (F113): localparam
-      // P = 3000000000 + 5 is the positive 3000000005, not a negative
-      // 32-bit pattern, and P = 3000000000 * 5 keeps all 34 bits
-      const src = ov != null ? (ov.e ?? null) : d.value;
-      if (src && isUnsized(src as RtExpr, lk)) scope.punsized.add(d.name);
-      if (src && (containsBigLit(src as RtExpr) || refsBigParam(src as Expr, scope.pwide))) {
-        const r = evalBigLitWide(src as RtExpr, lk, true);
-        if (r) {
-          // a parameter is at least an integer wide, and no wider than it
-          // has to be when its value has no size: FREQ - FREQ - 1 is -1
-          const width = Math.max(r.w, 32);
-          const words: number[] = [];
-          let b = r.s ? BigInt.asUintN(width, BigInt.asIntN(r.w, r.big)) : r.big;
-          for (let i = 0; i < Math.ceil(width / 32); i++) {
-            words.push(Number(b & 0xffffffffn) >>> 0);
-            b >>= 32n;
-          }
-          if (width > 32) {
-            scope.pwide.set(d.name, { words, width });
-            scope.pbig.add(d.name);
-          }
-          val = words[0];
-          pw = width;
-          psgn = r.s;
-        }
-      }
-    }
-    if (wFull > 32) {
-      // a ranged parameter wider than 32 bits keeps its full value for
-      // wide-constant contexts (F47); the capped 32-bit value stays for
-      // every other use
-      const src = ov != null && ov.e ? ov.e : ov != null && !ov.e ? null : d.value;
-      const words = src ? evalWideConst(src as RtExpr, wFull, lk) : null;
-      if (words) scope.pwide.set(d.name, { words: Array.from(words), width: wFull });
-    }
-    if (d.range) {
-      const at = (e: Expr): number =>
-        evalConst(e, scope.params, scope.psigned, undefined, undefined, scope.pwidth, scope.pwide) |
-        0;
-      const [msb, lsb] = [at(d.range.msb), at(d.range.lsb)];
-      if (lsb !== 0) scope.plsb.set(d.name, lsb <= msb ? lsb : null);
-      else if (msb < 0) scope.plsb.set(d.name, null);
-    }
-    scope.params.set(d.name, val);
-    scope.psigned.set(d.name, psgn);
-    scope.pwidth.set(d.name, pw);
-    psLW[d.name] = pw;
-    psLS[d.name] = psgn;
+
+    const declSigned = def.enum ? def.enum.signed : !!def.signed;
+    const ovExpr = resolvedOverrides.get(def.name);
+    // Parent parameters in `ovExpr` are already substituted as typed `Num`s in
+    // the parent scope; evaluating `storeParam` here applies the child's range
+    // and `signed` declaration (F14, F18, F35, F37, F42, F125).
+    const c =
+      ovExpr !== undefined
+        ? storeParam(ovExpr, new Map(), { rangeWidth, declSigned })
+        : storeParam(def.value, scope.params, { rangeWidth, declSigned });
+    scope.params.set(def.name, { c, lsb: paramLsb });
   }
 
   // --- expand generate blocks ---
@@ -576,30 +345,15 @@ function instantiate(
   for (const item of mod.items) {
     if (item.type === 'genvar') for (const n of item.names) genvars.add(n);
   }
-  let items = expandGenerate(
-    mod.items,
-    scope.params,
-    genvars,
-    scope.psigned,
-    scope.pwidth,
-    scope.pwide,
-    (e) => rebaseParams(e, scope),
-  );
-  const constAt = (e: Expr): number =>
-    evalConst(
-      rebaseParams(e, scope),
-      scope.params,
-      scope.psigned,
-      undefined,
-      undefined,
-      scope.pwidth,
-      scope.pwide,
-    );
+  let items = expandGenerate(mod.items, scope.params, genvars);
+
+  const constAt = (e: Expr): number => constPosition(evalConstant(e, scope.params));
+
   /** width and lowest index of a vector (F154) */
   const vector = (range: Range | null): { width: number; lsb: number } => {
     if (!range) return { width: 1, lsb: 0 };
-    const lsb = constAt(range.lsb) | 0;
-    const width = (constAt(range.msb) | 0) - lsb + 1;
+    const lsb = constAt(range.lsb);
+    const width = constAt(range.msb) - lsb + 1;
     if (width < 1) throw new Error('invalid range width: ' + width);
     if (width > 1024) throw new Error('signal widths > 1024 are not supported');
     return { width, lsb };
@@ -607,8 +361,6 @@ function instantiate(
 
   // SystemVerilog typedefs (stage 2): resolve `name_t x, y;` and inline
   // enum variables into plain declarations before the declaration pass.
-  // An enum with no stated base is SV's default: int (32-bit signed,
-  // 2-state).
   const typedefs = new Map<string, TypeSpec>();
   for (const it of items) if (it.type === 'typedef') typedefs.set(it.name, it.base);
   const typeToDecl = (ts: TypeSpec, names: string[], inits?: Decl['inits']): Decl => {
@@ -660,9 +412,6 @@ function instantiate(
     twoState = false,
   ) => {
     const flat = flatName(path, name);
-    // SystemVerilog logic/bit are procedurally and continuously
-    // assignable alike; the kernel's reg already is, so they lower to
-    // it (bit is 2-state: it reads 0, never x, before any write)
     const k = kind === 'logic' || kind === 'bit' ? 'reg' : kind;
     declareSignal(out, flat, dir, k, width, signed, twoState || kind === 'bit');
     if (!scope.names.has(name)) scope.names.set(name, { kind: 'sig', flat });
@@ -678,11 +427,6 @@ function instantiate(
     }
   };
 
-  // Verilog-2001: in an ANSI port list, a bare identifier after a
-  // directed port inherits that port's direction, kind, range and sign
-  // (`input [7:0] a, b` makes b an 8-bit input). A bare name with no
-  // preceding directed port is an old-style port, resolved by the
-  // body's decl items as before.
   let prevAnsi: (typeof mod.ports)[number] | null = null;
   for (const p of mod.ports) {
     const eff = p.type === 'ansi' ? p : prevAnsi;
@@ -704,10 +448,10 @@ function instantiate(
       if (mdim && mdim.length > 1) {
         if (mdim.length > 2)
           throw new Error('arrays with more than 2 dimensions are not supported: ' + n);
-        const a0 = constAt(mdim[0].msb) | 0,
-          b0 = constAt(mdim[0].lsb) | 0;
-        const a1 = constAt(mdim[1].msb) | 0,
-          b1 = constAt(mdim[1].lsb) | 0;
+        const a0 = constAt(mdim[0].msb),
+          b0 = constAt(mdim[0].lsb);
+        const a1 = constAt(mdim[1].msb),
+          b1 = constAt(mdim[1].lsb);
         const base0 = Math.min(a0, b0),
           size0 = Math.abs(a0 - b0) + 1;
         const base1 = Math.min(a1, b1),
@@ -726,8 +470,8 @@ function instantiate(
         });
         scope.names.set(n, { kind: 'mem2d', flat, base0, size0, base1, size1 });
       } else if (dim) {
-        const a = constAt(dim.msb) | 0,
-          b = constAt(dim.lsb) | 0;
+        const a = constAt(dim.msb),
+          b = constAt(dim.lsb);
         const base = Math.min(a, b),
           size = Math.abs(a - b) + 1;
         const flat = flatName(path, n);
@@ -769,7 +513,6 @@ function instantiate(
     };
     const width = () => exprWidth(idx, ctx);
     const signed = () => exprSigned(idx, ctx);
-    // an index that joins other arithmetic needs the cut even at offset 0
     if (off === 0 && cut && !isConstNode(idx) && (signed() || width() < 32)) {
       const at = rebase(idx, 1, width, signed) as Extract<Expr, { type: 'bin' }>;
       return { ...at, r: numNode((at.r as { value: number }).value - 1) };
@@ -806,16 +549,8 @@ function instantiate(
       if (sig) return { kind: 'sig' as const, flat, lsb: sig.lsb ?? 0 };
       throw new Error('unknown hierarchical reference: ' + name);
     }
-    if (scope.params.has(name))
-      return {
-        kind: 'param' as const,
-        value: scope.params.get(name)!,
-        signed: scope.psigned.get(name) ?? false,
-        width: scope.pwidth.get(name) ?? 32,
-        wide: scope.pwide.get(name),
-        big: scope.pbig.has(name),
-        unsized: scope.punsized.has(name),
-      };
+    const paramEntry = scope.params.get(name);
+    if (paramEntry) return { kind: 'param' as const, entry: paramEntry };
     const ent = scope.names.get(name);
     if (ent) return ent.kind === 'sig' ? { ...ent, lsb: scope.lsb.get(name) ?? 0 } : ent;
     return { kind: 'sig' as const, flat: implicitDeclare(name), lsb: 0 };
@@ -831,44 +566,38 @@ function instantiate(
           width: e.width,
           value: e.value,
           ...(e.signed ? { signed: true } : {}),
+          ...(e.unsized ? { unsized: true } : {}),
+          ...(e.fromConst ? { fromConst: true } : {}),
+          ...(e.based ? { based: e.based } : {}),
+          ...(e.basedWidth ? { basedWidth: e.basedWidth } : {}),
+          ...(e.uwidth ? { uwidth: e.uwidth } : {}),
+          ...(e.fill ? { fill: e.fill } : {}),
           ...(e.xmask ? { xmask: e.xmask } : {}),
           ...(e.zmask ? { zmask: e.zmask } : {}),
-          ...((e as { wideWords?: number[] }).wideWords
-            ? { wideWords: (e as { wideWords?: number[] }).wideWords }
-            : {}),
-          ...((e as { wideX?: number[] }).wideX
-            ? { wideX: (e as { wideX?: number[] }).wideX }
-            : {}),
-          ...((e as { wideZ?: number[] }).wideZ
-            ? { wideZ: (e as { wideZ?: number[] }).wideZ }
-            : {}),
-          ...((e as { unsized?: boolean }).unsized ? { unsized: true } : {}),
-          ...((e as { fill?: string }).fill ? { fill: (e as { fill?: string }).fill } : {}),
-          ...((e as { uwidth?: number }).uwidth
-            ? { uwidth: (e as { uwidth?: number }).uwidth }
-            : {}),
+          ...(e.wideWords ? { wideWords: e.wideWords } : {}),
+          ...(e.wideX ? { wideX: e.wideX } : {}),
+          ...(e.wideZ ? { wideZ: e.wideZ } : {}),
         };
       case 'id': {
         const r = resolve(e.name, locals);
-        if (r.kind === 'param')
-          return {
-            type: 'num',
-            width: r.width,
-            value: r.value,
-            ...(r.signed ? { signed: true } : {}),
-            ...(r.wide ? { wideWords: r.wide.words, width: r.wide.width } : {}),
-            // the substituted literal behaves like the unsized decimal it
-            // came from: runtime expressions take the wide path (F113)
-            ...(r.unsized ? { unsized: true } : {}),
-            ...(r.big ? { uwidth: r.wide ? r.wide.width : r.width } : {}),
-          };
+        if (r.kind === 'param') return constToNum(r.entry.c);
         if (r.kind === 'mem' || r.kind === 'mem2d')
           throw new Error('memory used without an index: ' + e.name);
         return { type: 'id', name: r.flat };
       }
       case 'sel': {
         const r = resolve(e.name, locals);
-        if (r.kind === 'param') throw new Error('select on parameter: ' + e.name);
+        if (r.kind === 'param') {
+          if ((e as { sels?: unknown }).sels) throw new Error(`too many selects on ${e.name}`);
+          try {
+            return constToNum(evalConstant(e, scope.params));
+          } catch (err) {
+            if (err instanceof Error && err.message.startsWith('unknown constant identifier:')) {
+              throw new Error('select on parameter: ' + e.name);
+            }
+            throw err;
+          }
+        }
         if (r.kind === 'mem2d') {
           return {
             type: 'memread',
@@ -907,8 +636,9 @@ function instantiate(
       case 'concat':
         return scrub({ ...e, parts: e.parts.map((p) => cloneExpr(p, locals) as Expr) });
       case 'repl': {
-        const count = evalConst(cloneExpr(e.count, locals), new Map());
-        if (count < 1 || count > 1024) throw new Error('invalid replication count: ' + count);
+        const count = constAt(e.count);
+        if (!Number.isInteger(count) || count < 1 || count > 1024)
+          throw new Error('invalid replication count: ' + count);
         const inner = e.parts.map((p) => cloneExpr(p, locals) as Expr);
         const parts: Expr[] = [];
         for (let i = 0; i < count; i++) parts.push(...inner);
@@ -944,8 +674,8 @@ function instantiate(
       return { type: 'part', msb, lsb };
     }
     // [base +: w] / [base -: w] both become plus-form with a constant width
-    const w = evalConst(cloneExpr(sel.width, locals), new Map()) | 0;
-    if (w < 1) throw new Error('invalid part-select width: ' + w);
+    const w = constAt(sel.width);
+    if (!Number.isInteger(w) || w < 1) throw new Error('invalid part-select width: ' + w);
     const off = sel.type === 'plus' ? lsb0 : lsb0 + w - 1;
     return { type: 'plus', base: indexAt(sel.base, off, locals), width: numNode(w) };
   }
@@ -1123,18 +853,10 @@ function instantiate(
         const child = modules.get(item.mod);
         if (!child) throw new Error('unknown module: ' + item.mod);
         const childPath = flatName(path, item.inst);
-        const childOverrides = new Map<string, Override>();
+        const childOverrides = new Map<string, Expr>();
         item.params.forEach((c: Conn, i: number) => {
           if (!c.expr) return;
-          const oe = cloneExpr(c.expr);
-          const os = exprSigned(oe, { design: EMPTY_DESIGN, LW: {}, LS: {} });
-          childOverrides.set(c.name ?? '#' + i, {
-            // same width rule as a declared value (F18, F35, F37)
-            e: oe,
-            v: evalConstParamValue(oe, new Map()),
-            // the override brings its own signedness (F14)
-            s: os,
-          });
+          childOverrides.set(c.name ?? '#' + i, substConstExpr(c.expr, scope.params));
         });
         const ports = instantiate(child, childPath, childOverrides, modules, out, stack);
         connect(item.conns, ports, item.inst);
@@ -1166,12 +888,11 @@ function instantiate(
       conns.forEach((c, i) => pairs.push({ port: ports[i], expr: c.expr }));
     }
     for (const { port, expr } of pairs) {
-      if (!expr) continue; // unconnected: inputs stay 0, outputs float
+      if (!expr) continue;
       if (port.dir === 'inout') {
         const cloned = cloneExpr(expr);
         if (cloned.type !== 'id')
           throw new Error(`inout port .${port.name} must connect to a plain signal`);
-        // alias both names to one net (bidirectional bus)
         const parent = out.signals.get(cloned.name)!;
         const child = out.signals.get(port.flat)!;
         parent.width = Math.max(parent.width, child.width);
@@ -1204,7 +925,7 @@ function instantiate(
 
   // --- port info for the parent ---
   return mod.ports.map((p) => {
-    const name = p.type === 'ansi' ? p.name : p.name;
+    const name = p.name;
     const flat = scope.names.get(name)?.flat ?? flatName(path, name);
     const sig = out.signals.get(flat);
     const dir = sig?.dir;
@@ -1361,12 +1082,23 @@ export function collectWrites(s: RtStmt | null, into: Set<string>): Set<string> 
   return into;
 }
 
-function substExpr(e: Expr, env: Map<string, number>): Expr {
+function genvarEntry(v: number): ParamEntry {
+  return {
+    c: {
+      bits: BigInt.asUintN(32, BigInt(v | 0)),
+      width: 32,
+      signed: true,
+      sized: true,
+    },
+    lsb: 0,
+  };
+}
+
+function substExpr(e: Expr, env: Map<string, ParamEntry>): Expr {
   if (env.size === 0) return e;
   switch (e.type) {
     case 'id':
-      if (env.has(e.name))
-        return { type: 'num', width: 32, value: env.get(e.name)! >>> 0, signed: true };
+      if (env.has(e.name)) return constToNum(env.get(e.name)!.c);
       return e;
     case 'sel': {
       const sels = (e as any).sels ? (e as any).sels.map((s: any) => substSel(s, env)) : undefined;
@@ -1391,7 +1123,7 @@ function substExpr(e: Expr, env: Map<string, number>): Expr {
   }
 }
 
-function substSel(sel: any, env: Map<string, number>): any {
+function substSel(sel: any, env: Map<string, ParamEntry>): any {
   if (!sel) return sel;
   if (sel.type === 'bit') return { type: 'bit', idx: substExpr(sel.idx, env) };
   if (sel.type === 'part')
@@ -1399,7 +1131,7 @@ function substSel(sel: any, env: Map<string, number>): any {
   return { ...sel, base: substExpr(sel.base, env), width: substExpr(sel.width, env) };
 }
 
-function substStmt(s: Stmt, env: Map<string, number>): Stmt {
+function substStmt(s: Stmt, env: Map<string, ParamEntry>): Stmt {
   if (env.size === 0) return s;
   switch (s.type) {
     case 'block':
@@ -1454,12 +1186,12 @@ function substStmt(s: Stmt, env: Map<string, number>): Stmt {
   }
 }
 
-function substRange(r: Range | null, env: Map<string, number>): Range | null {
+function substRange(r: Range | null, env: Map<string, ParamEntry>): Range | null {
   if (!r || env.size === 0) return r;
   return { msb: substExpr(r.msb, env), lsb: substExpr(r.lsb, env) };
 }
 
-function substItem(item: Item, env: Map<string, number>, prefix: string): Item {
+function substItem(item: Item, env: Map<string, ParamEntry>, prefix: string): Item {
   switch (item.type) {
     case 'inst':
       return {
@@ -1501,61 +1233,54 @@ function substItem(item: Item, env: Map<string, number>, prefix: string): Item {
 
 function expandGenerate(
   rawItems: Item[],
-  params: Map<string, number>,
+  params: Map<string, ParamEntry>,
   genvars: Set<string>,
-  psigned: Map<string, boolean>,
-  pwidth?: Map<string, number>,
-  pwide?: Map<string, { words: number[]; width: number }>,
-  rebased: (e: Expr) => Expr = (e) => e,
 ): Item[] {
   const out: Item[] = [];
-  const evalGenExpr = (e: Expr, env: Map<string, number>): number => {
+  const mergedEnv = (genEnv: Map<string, ParamEntry>): Map<string, ParamEntry> => {
+    if (genEnv.size === 0) return params;
     const merged = new Map(params);
-    const sgn = new Map(psigned);
-    for (const [k, v] of env) {
-      merged.set(k, v);
-      sgn.set(k, true); // genvars are integers: signed (F15)
-    }
-    return evalConst(rebased(e), merged, sgn, undefined, undefined, pwidth, pwide);
+    for (const [k, v] of genEnv) merged.set(k, v);
+    return merged;
   };
-  // truth at the condition's own width: 4294967296 is true, though its low
-  // 32 bits are 0 (F127)
-  const holds = (e: Expr, env: Map<string, number>): boolean =>
-    evalGenExpr({ type: 'un', op: '!', e }, env) === 0;
-  const expandBody = (body: GenBody, env: Map<string, number>, prefix: string): void => {
+  const evalGenInt = (e: Expr, genEnv: Map<string, ParamEntry>): number =>
+    constPosition(evalConstant(e, mergedEnv(genEnv)));
+  // Truth at the condition's full width: 40'h100000000 and 4294967296 are true (F127)
+  const holds = (e: Expr, genEnv: Map<string, ParamEntry>): boolean =>
+    evalConstant(e, mergedEnv(genEnv)).bits !== 0n;
+  const expandBody = (body: GenBody, genEnv: Map<string, ParamEntry>, prefix: string): void => {
     const nextPrefix = body.label ? (prefix ? `${prefix}.${body.label}` : body.label) : prefix;
-    expandList(body.items, env, nextPrefix);
+    expandList(body.items, genEnv, nextPrefix);
   };
-  const expandList = (list: GenItem[], env: Map<string, number>, prefix: string): void => {
+  const expandList = (list: GenItem[], genEnv: Map<string, ParamEntry>, prefix: string): void => {
     for (const item of list) {
       if (item.type === 'genvar') continue;
       if (item.type === 'generate') {
-        expandList(item.items, env, prefix);
+        expandList(item.items, genEnv, prefix);
       } else if (item.type === 'genif') {
-        if (holds(item.cond, env)) expandBody(item.then, env, prefix);
-        else if (item.else) expandBody(item.else, env, prefix);
+        if (holds(item.cond, genEnv)) expandBody(item.then, genEnv, prefix);
+        else if (item.else) expandBody(item.else, genEnv, prefix);
       } else if (item.type === 'genfor') {
         const gname = item.init.lv.name;
         if (!genvars.has(gname)) throw new Error(`undeclared genvar: ${gname}`);
-        let v = evalGenExpr(item.init.expr, env) | 0;
+        let v = evalGenInt(item.init.expr, genEnv) | 0;
         let done = false;
         for (let iter = 0; iter <= 1024; iter++) {
-          const nextEnv = new Map(env);
-          nextEnv.set(gname, v);
+          const nextEnv = new Map(genEnv);
+          nextEnv.set(gname, genvarEntry(v));
           if (!holds(item.cond, nextEnv)) {
             done = true;
             break;
           }
-          if (iter === 1024) break; // the condition still holds past the cap
+          if (iter === 1024) break;
           const iterLabel = item.body.label ? `${item.body.label}[${v}]` : `g[${v}]`;
           const iterPrefix = prefix ? `${prefix}.${iterLabel}` : iterLabel;
           expandList(item.body.items, nextEnv, iterPrefix);
-          v = evalGenExpr(item.step.expr, nextEnv) | 0;
+          v = evalGenInt(item.step.expr, nextEnv) | 0;
         }
-        // a silent cap would drop iterations without a trace (F23, F36)
         if (!done) throw new Error('generate for exceeds 1024 iterations');
       } else {
-        out.push(substItem(item, env, prefix));
+        out.push(substItem(item, genEnv, prefix));
       }
     }
   };

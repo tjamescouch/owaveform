@@ -25,8 +25,8 @@ jobs:
       - run: pnpm lint
       - run: pnpm typecheck
       - run: pnpm test
-      - name: Parameter fuzzer report (D24, Phase 0)
-        run: pnpm diffuzz:params -- --report -n 200
+      - name: Parameter fuzzer (D24)
+        run: pnpm diffuzz:params -- -n 200
       - run: pnpm build
       - run: pnpm smoke:dist
       - run: pnpm build:single

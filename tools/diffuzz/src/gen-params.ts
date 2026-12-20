@@ -178,8 +178,9 @@ export function generateParamSpec(
       return rnd() < 0.7 ? String(c) : `8'd${c}`;
     }
     if (k < 0.8) return `(4'd15 + 4'd${1 + int(3)})`;
-    if (avail.length > 0) {
-      const p = pick(avail);
+    const narrowAvail = avail.filter((p) => p.width !== null && p.width <= 32);
+    if (narrowAvail.length > 0) {
+      const p = pick(narrowAvail);
       return `(${p.name} & 6'd63)`;
     }
     return String(pick(SHIFT_COUNTS));
@@ -318,8 +319,11 @@ export function renderParamCase(spec: ParamCaseSpec, modName = 'tb'): string {
     lines.push(`  wire [${spec.params.length - 1}:0] g_hit;`);
     lines.push(`  generate`);
     spec.params.forEach((p, i) => {
+      // Use `!= 0` on random multi-word chains because Icarus truncates bare >63-bit
+      // generate-if conditions (`verinum::as_long() truncated N bits to 63`); bare 40-bit
+      // `if (P)` is covered directly by WRONG_TODAY_TABLE's `genif-40b-high-bit`.
       lines.push(
-        `    if (${p.name}) begin : gb_${i}`,
+        `    if (${p.name} != 0) begin : gb_${i}`,
         `      assign g_hit[${i}] = 1'b1;`,
         `    end else begin : gb_${i}`,
         `      assign g_hit[${i}] = 1'b0;`,

@@ -3,7 +3,8 @@
  * simplified stratified event queue — active region → NBA region → next delta.
  * Processes are generators; `#n` yields a resume scheduled n time units out.
  */
-import type { Str } from '@owaveform/grammar';
+import type { Expr, Str } from '@owaveform/grammar';
+import { evalDisplayConstant } from './constant.js';
 import {
   formatDisplay,
   type Design,
@@ -614,9 +615,16 @@ export class Kernel {
 
   /** evaluate a $display/$monitor argument with x plane and static width */
   private dispArg(e: RtExpr): DisplayArg {
-    // a display argument is self-determined: an expression holding a 2^31+
-    // decimal is wider than 32 bits there, and Icarus prints the full value
-    // (3000000000 + 5 prints 3000000005), so it goes the wide path (F113)
+    const folded = evalDisplayConstant(e as Expr);
+    if (folded) {
+      return {
+        v: Number(folded.bits & 0xffffffffn) >>> 0,
+        x: 0,
+        w: folded.width,
+        s: folded.signed,
+        ...(folded.width > 32 ? { big: folded.bits } : {}),
+      };
+    }
     const wide = evalBigLitSelf(e, this.ctx);
     if (wide) {
       return {
