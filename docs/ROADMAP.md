@@ -1,6 +1,6 @@
 # owaveform — roadmap: from simulation to synthesis
 
-**Status (2026-12-16):** stages 1–3 shipped; stage 4 (techmap) is next. The product plan
+**Status (2026-12-20):** stages 1–5 shipped; stage 6 (browser-native place-and-route and bitstream) is the long-horizon summit. The product plan
 (`plan.md`) is the historical record of v0.1 ("not a synthesis tool" was the
 honest v1 scope line); this file is the forward arc that supersedes it.
 Decisions land in `DECISIONS.md` as they are made; LRM deviations stay in
@@ -78,10 +78,16 @@ Each stage is useful on its own; none requires the next.
    memory reads map to DP16KD _(stage 4.5, 2026-12-19, D21)_; asynchronous
    reads are refused by name. sel2rtl's board Makefile still drives the
    yosys `synth_ecp5` flow, because its top instantiates submodules.
-5. **Timing and resources in the viewer.** Static timing on the mapped
-   netlist is graph traversal with cell delays. The browser feature nothing
-   else offers: paste RTL, see LUT/FF/DSP counts and the critical path,
-   zero install, next to the waveforms.
+5. **Timing and resources in the viewer** _(done, 2026-12-20, D26)_. Static
+   timing on the mapped netlist (`packages/synth/src/timing.ts`) propagates
+   fanout-aware wire and ECP5-6 cell delays across `LUT4`, `TRELLIS_FF`,
+   `MULT18X18D`, and `DP16KD` primitives, reporting resource and logic-level
+   counts, reg-to-reg $f_{\max}$, named RTL hop-by-hop critical paths, and
+   setup/hold slack in `#timingBar` right above the waveforms. Toggling
+   `GATE TIMING` runs a picosecond 4-state inertial event simulator
+   (`packages/synth/src/timed-sim.ts`) over the mapped network so combinational
+   bounces and overclocked setup/hold `X`-injection appear directly on the
+   `ps`/`ns`/`us` waveform ruler.
 6. **The summit.** Browser-native place-and-route and an iCE40 bitstream
    (the format is fully documented, thanks to IceStorm). Year-scale, not
    week-scale; stages 1–5 do not wait for it, and WASM-nextpnr covers the

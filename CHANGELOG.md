@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- **Static timing and picosecond gate-delay simulation** (D26). Synthesizable
+  designs show live ECP5 `LUT4`/`FF`/`DSP`/`BRAM` counts, $f_{\max}$, named
+  critical-path hops, and setup/hold slack in `#timingBar` above the waveforms,
+  with no extra top-level header buttons. Toggling `GATE TIMING` switches the
+  viewer to a `1 ps` 4-state inertial gate simulator over the mapped netlist
+  (`ps`/`ns`/`us` ruler and `Δ` readouts), surfacing combinational bounces and
+  injecting red `X` metastability onto registers that violate setup or hold
+  windows when overclocked.
+
+- **Multi-file Verilog projects and `#proj=` sharing** (D25). `@owaveform/project`
+  compiles multi-file designs and `` `include `` trees from an `owaveform.json`
+  manifest or plain folder discovery. `IMPORT ▾` opens project folders, `.zip`
+  archives, `.v`/`.sv` files, `.vcd` dumps, and built-in examples; sharing
+  emits pruned `#proj=` links up to `8,192` characters and falls back to
+  SHA-256-verified `.owave-project.json` bundles. A 50-module, 3,105-signal
+  project elaborates in <100 ms locally, gated under a 1,000 ms budget in
+  `pnpm bench` and CI.
+
+- **Verilog-2001 language gaps closed across 12/12 `Verilog-Projects`**:
+  left-hand concatenations (`{a, b} = expr` and `assign {c, s} = ...`),
+  gate primitives (`and`, `nand`, `or`, `nor`, `xor`, `xnor`, `not`, `buf`),
+  `**` exponentiation, `while` and `repeat` loops, static `task` declarations
+  and calls, `#` delays inside level-sensitive and free-running `always`
+  blocks, and constant bit-select edge sensitivity (`always @(negedge count[0])`).
+
 - **The app works on a phone.** WAVE or CODE fills the screen and the rest is
   behind a menu. FOCUS leaves only the traces: the names float over them, and
   both the names and the controls fade while you pan. A tap reads the values
