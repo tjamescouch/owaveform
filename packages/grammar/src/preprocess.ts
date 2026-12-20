@@ -34,6 +34,8 @@ export interface PreprocessOptions {
     fromFile: string,
     fromLine: number,
     includeStack: readonly string[],
+    currentDefines?: ReadonlyMap<string, string>,
+    entryDefinesStack?: readonly ReadonlyMap<string, string>[],
   ) => string | ResolvedInclude | null;
   /** predefined macros */
   defines?: Record<string, string>;
@@ -50,23 +52,30 @@ export interface PreprocessResult {
 }
 
 const STRIP = new Set(['timescale', 'default_nettype', 'celldefine', 'endcelldefine', 'resetall']);
+const MAX_INCLUDE_DEPTH = 64;
 
 function stripLineComment(s: string): string {
   return s.replace(/\s*\/\/.*$/, '').trim();
 }
 
 export function preprocess(source: string, opts: PreprocessOptions = {}): PreprocessResult {
-  return preprocessInternal(source, opts, []);
+  return preprocessInternal(source, opts, [], []);
 }
 
 function preprocessInternal(
   source: string,
   opts: PreprocessOptions,
   parentStack: readonly string[],
+  parentDefinesStack: readonly ReadonlyMap<string, string>[],
 ): PreprocessResult {
   const file = opts.file ?? '<input>';
   const stack = [...parentStack, file];
-  const defines = new Map<string, string>(Object.entries(opts.defines ?? {}));
+  if (stack.length > MAX_INCLUDE_DEPTH) {
+    throw new Error(`${file}: maximum include depth (${MAX_INCLUDE_DEPTH}) exceeded`);
+  }
+  const entryDefines = new Map<string, string>(Object.entries(opts.defines ?? {}));
+  const definesStack = [...parentDefinesStack, entryDefines];
+  const defines = new Map<string, string>(entryDefines);
   const warnings: string[] = [];
   const out: string[] = [];
   const lineMap: SourceLine[] = [];
@@ -156,7 +165,9 @@ function preprocessInternal(
           const m = /^"([^"]+)"/.exec(rest);
           const incPath = m?.[1];
           const resolved =
-            incPath != null ? (opts.include?.(incPath, file, lineNum, stack) ?? null) : null;
+            incPath != null
+              ? (opts.include?.(incPath, file, lineNum, stack, defines, definesStack) ?? null)
+              : null;
           if (resolved != null) {
             const subFile = typeof resolved === 'string' ? (incPath ?? '<include>') : resolved.path;
             const subText = typeof resolved === 'string' ? resolved : resolved.content;
@@ -168,6 +179,7 @@ function preprocessInternal(
                 defines: Object.fromEntries(defines),
               },
               stack,
+              definesStack,
             );
             defines.clear();
             sub.defines.forEach((v, k) => defines.set(k, v));

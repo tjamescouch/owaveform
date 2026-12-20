@@ -14,6 +14,7 @@ import {
   type Design as AstDesign,
   type GenItem,
   type Inst,
+  type Loc,
   type Module,
   type SourceLine,
 } from '@owaveform/grammar';
@@ -79,7 +80,7 @@ function toFileMap(
   return out;
 }
 
-function definesEqual(a: Map<string, string>, b: Map<string, string>): boolean {
+function definesEqual(a: ReadonlyMap<string, string>, b: ReadonlyMap<string, string>): boolean {
   if (a.size !== b.size) return false;
   for (const [k, v] of a) {
     if (!b.has(k) || b.get(k) !== v) return false;
@@ -146,7 +147,7 @@ export function compileProject(input: ProjectInput, opts: CompileOptions = {}): 
     const res = preprocess(content, {
       file,
       defines: Object.fromEntries(defines),
-      include: (incPath, fromFile, fromLine, includeStack) => {
+      include: (incPath, fromFile, fromLine, includeStack, currentDefines, entryDefinesStack) => {
         const fromDir = dirnamePosix(fromFile);
         const searchDirs = [fromDir, ...includeDirs];
         const tried: string[] = [];
@@ -160,7 +161,16 @@ export function compileProject(input: ProjectInput, opts: CompileOptions = {}): 
 
           const incContent = fileMap.get(candidate);
           if (incContent !== undefined) {
-            if (includeStack.includes(candidate)) {
+            const isCycle =
+              includeStack.length >= 64 ||
+              includeStack.some(
+                (anc, idx) =>
+                  anc === candidate &&
+                  (!currentDefines ||
+                    !entryDefinesStack ||
+                    definesEqual(entryDefinesStack[idx], currentDefines)),
+              );
+            if (isCycle) {
               const chain = [...includeStack, candidate].join(' -> ');
               throw new ProjectError(`${fromFile}:${fromLine}: include cycle detected: ${chain}`, {
                 code: 'INCLUDE_CYCLE',
@@ -275,11 +285,18 @@ export function compileProject(input: ProjectInput, opts: CompileOptions = {}): 
     design = elaborate(ast, rootModule);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    const errLoc = (err as { loc?: Loc })?.loc;
     const missingModMatch = /^unknown module: (.+)$/.exec(msg);
     if (missingModMatch) {
       const missingName = missingModMatch[1];
-      const site = findInstSite(astModules, rootModule, (inst) => inst.mod === missingName);
-      const orig = site?.loc ? mapLine(lineMap, site.loc.start.line) : undefined;
+      const site = errLoc
+        ? undefined
+        : findInstSite(astModules, rootModule, (inst) => inst.mod === missingName);
+      const orig = errLoc
+        ? mapLine(lineMap, errLoc.start.line)
+        : site?.loc
+          ? mapLine(lineMap, site.loc.start.line)
+          : undefined;
       const prefix = orig ? `${orig.file}:${orig.line}: ` : '';
       throw new ProjectError(
         `${prefix}missing module "${missingName}" (searched files: ${loadedFiles.join(', ')})`,
@@ -299,8 +316,14 @@ export function compileProject(input: ProjectInput, opts: CompileOptions = {}): 
       const targetMod = astModules.get(modName);
       const targetLoc = modules.get(modName);
       const avail = targetMod ? overridableParamsOf(targetMod) : [];
-      const site = findInstSite(astModules, rootModule, (inst) => inst.mod === modName);
-      const orig = site?.loc ? mapLine(lineMap, site.loc.start.line) : undefined;
+      const site = errLoc
+        ? undefined
+        : findInstSite(astModules, rootModule, (inst) => inst.mod === modName);
+      const orig = errLoc
+        ? mapLine(lineMap, errLoc.start.line)
+        : site?.loc
+          ? mapLine(lineMap, site.loc.start.line)
+          : undefined;
       const prefix = orig ? `${orig.file}:${orig.line}: ` : '';
       const defInfo = targetLoc ? `defined in ${targetLoc.file}:${targetLoc.line}; ` : '';
       const availInfo = avail.length ? avail.join(', ') : 'none';
@@ -315,6 +338,14 @@ export function compileProject(input: ProjectInput, opts: CompileOptions = {}): 
       );
     }
 
+    if (errLoc) {
+      const orig = mapLine(lineMap, errLoc.start.line);
+      throw new ProjectError(`${orig.file}:${orig.line}: ${msg}`, {
+        code: 'ELABORATION_ERROR',
+        file: orig.file,
+        line: orig.line,
+      });
+    }
     throw new ProjectError(msg, { code: 'ELABORATION_ERROR' });
   }
 
