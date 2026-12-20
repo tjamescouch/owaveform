@@ -29,15 +29,38 @@ export interface Mismatch {
   source: string;
 }
 
+export const PINNED_ICARUS_VERSION = '13.0';
+
+export function parseIcarusVersion(output: string): string | null {
+  const m = /Icarus Verilog version\s+(\d+\.\d+)/.exec(output);
+  return m ? m[1] : null;
+}
+
+export function assertIcarusVersion(output: string): string {
+  const version = parseIcarusVersion(output);
+  if (version !== PINNED_ICARUS_VERSION) {
+    throw new Error(
+      `iverilog version ${version ?? 'unknown'} found, but this suite requires Icarus Verilog ${PINNED_ICARUS_VERSION} (v13_0)`,
+    );
+  }
+  return version;
+}
+
 export function hasIcarus(): boolean {
+  let out: string;
   try {
-    execFileSync('iverilog', ['-V'], { stdio: 'pipe' });
-    return true;
+    out = execFileSync('iverilog', ['-V'], { stdio: 'pipe', encoding: 'utf8' });
   } catch {
     // in CI an absent oracle is a broken build, not a shorter test run
-    if (process.env.CI) throw new Error('iverilog is required in CI: no differential test can run');
+    if (process.env.CI) {
+      throw new Error(
+        `iverilog ${PINNED_ICARUS_VERSION} is required in CI: no differential test can run`,
+      );
+    }
     return false;
   }
+  assertIcarusVersion(out);
+  return true;
 }
 
 function pairAt(list: [number, number, number?][] | undefined, t: number): [number, number] {

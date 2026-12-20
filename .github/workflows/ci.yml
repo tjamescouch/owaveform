@@ -19,8 +19,22 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           cache: pnpm
-      - name: Install Icarus Verilog (differential-test oracle)
-        run: sudo apt-get update && sudo apt-get install -y iverilog
+      - name: Cache Icarus Verilog 13.0
+        id: iverilog-cache
+        uses: actions/cache@v4
+        with:
+          path: /opt/iverilog-13.0
+          key: iverilog-v13_0-${{ runner.os }}
+      - name: Install Icarus Verilog 13.0 (differential-test oracle)
+        run: |
+          if [ "${{ steps.iverilog-cache.outputs.cache-hit }}" != "true" ]; then
+            sudo apt-get update && sudo apt-get install -y autoconf gperf bison flex build-essential
+            git clone --depth 1 --branch v13_0 https://github.com/steveicarus/iverilog.git /tmp/iverilog
+            cd /tmp/iverilog && sh autoconf.sh && ./configure --prefix=/opt/iverilog-13.0
+            make -j"$(nproc)" && sudo make install
+          fi
+          echo "/opt/iverilog-13.0/bin" >> "$GITHUB_PATH"
+          /opt/iverilog-13.0/bin/iverilog -V | head -n 1
       - run: pnpm install --frozen-lockfile
       - run: pnpm lint
       - run: pnpm typecheck
