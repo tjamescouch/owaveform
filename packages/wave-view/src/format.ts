@@ -1,7 +1,17 @@
 export type Radix = 'hex' | 'dec' | 'bin' | 'signed' | 'ascii';
-export type TimeAxis = 'cycles' | 'time';
+export type TimeAxis = 'cycles' | 'time' | 'ps';
 
 export const RADIXES: Radix[] = ['hex', 'dec', 'bin', 'signed', 'ascii'];
+
+/** Format picoseconds into compact engineering units (`ps`, `ns`, `us`). */
+export function fmtPs(ps: number): string {
+  if (ps === 0) return '0 ps';
+  const sign = ps < 0 ? '-' : '';
+  const a = Math.abs(ps);
+  if (a < 1_000) return `${sign}${Math.round(a)} ps`;
+  if (a < 1_000_000) return `${sign}${parseFloat((a / 1_000).toFixed(3))} ns`;
+  return `${sign}${parseFloat((a / 1_000_000).toFixed(3))} us`;
+}
 
 export function fmtVal(v: number, w: number, radix: Radix, x = 0): string {
   if (w === 1) return x & 1 ? 'x' : String(v);
@@ -38,11 +48,13 @@ export function fmtVal(v: number, w: number, radix: Radix, x = 0): string {
 }
 
 export function fmtT(step: number, axis: TimeAxis = 'cycles'): string {
+  if (axis === 'ps') return fmtPs(step);
   if (axis === 'time') return 't=' + step;
   return (step / 2).toFixed(1) + ' cyc';
 }
 
 export function fmtDelta(delta: number, axis: TimeAxis = 'cycles'): string {
+  if (axis === 'ps') return 'Δ' + fmtPs(delta);
   if (axis === 'time') return 'Δ' + delta;
   return (delta / 2).toFixed(1) + ' cyc';
 }

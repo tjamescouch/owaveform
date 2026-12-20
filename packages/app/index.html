@@ -73,7 +73,7 @@
           aria-label="More options"
           aria-expanded="false"
           aria-controls="more"
-          title="Share, save session, fit waveform, and simulation cycles"
+          title="Share, save session, fit waveform, gate timing, and simulation cycles"
         >
           &#8943;
         </button>
@@ -116,6 +116,10 @@
             <label for="cycles">Max Cycles</label>
             <input id="cycles" type="number" min="1" max="4000" value="96" />
           </div>
+          <div class="ctrl menuCtrl">
+            <label for="clockMhz">Target Clock (MHz)</label>
+            <input id="clockMhz" type="number" min="1" max="2000" value="100" />
+          </div>
         </div>
       </div>
       <input id="vcdFile" type="file" multiple hidden />
@@ -144,7 +148,36 @@
         <div id="parseErr"></div>
       </section>
       <div id="dragbar" role="separator" aria-orientation="vertical"></div>
-      <section id="wavePane"></section>
+      <section id="wavePane">
+        <div id="timingBar" aria-label="Static timing and gate-delay simulation" hidden>
+          <span id="staResources" class="tbChip"></span>
+          <span id="staFmax" class="tbChip"></span>
+          <span id="staCrit" class="tbChip"></span>
+          <span id="staSlack" class="tbChip"></span>
+          <span id="gateStats" class="tbChip" hidden></span>
+          <span class="tbRight">
+            <label for="timingMhz">CLK</label>
+            <input
+              id="timingMhz"
+              type="number"
+              min="1"
+              max="2000"
+              value="100"
+              aria-label="Target clock MHz"
+            />
+            <span class="tbUnit">MHz</span>
+            <button
+              id="gateModeBtn"
+              type="button"
+              class="ghost"
+              aria-pressed="false"
+              title="Simulate techmapped ECP5 LUT4/FF netlist with picosecond gate delays, combinational glitches, and setup/hold X-injection"
+            >
+              GATE TIMING
+            </button>
+          </span>
+        </div>
+      </section>
     </main>
     <script type="module" src="/src/main.ts"></script>
   </body>

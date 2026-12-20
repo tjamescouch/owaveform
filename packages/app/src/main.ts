@@ -9,7 +9,18 @@ import {
   type ProjectBundle,
   type ProjectManifest,
 } from '@owaveform/project';
-import { WaveView, type WaveSession, type WaveSignal } from '@owaveform/wave-view';
+import {
+  analyzeTiming,
+  optimize,
+  simulateTimedMapped,
+  synthesize,
+  SynthError,
+  techmap,
+  type MappedNetlist,
+  type TimedSimResult,
+  type TimingReport,
+} from '@owaveform/synth';
+import { fmtPs, WaveView, type WaveSession, type WaveSignal } from '@owaveform/wave-view';
 import { VcdParser, type VcdDoc } from '@owaveform/vcd';
 import { compressToEncodedURIComponent, decompressFromEncodedURIComponent } from 'lz-string';
 import { createEditor } from './editor.js';
@@ -66,6 +77,16 @@ const projectBarEl = document.getElementById('projectBar')!,
   projectTreeEl = document.getElementById('projectTree')!,
   closeProjectBtn = document.getElementById('closeProject')!;
 
+const timingBarEl = document.getElementById('timingBar')!,
+  staResourcesEl = document.getElementById('staResources')!,
+  staFmaxEl = document.getElementById('staFmax')!,
+  staCritEl = document.getElementById('staCrit')!,
+  staSlackEl = document.getElementById('staSlack')!,
+  gateStatsEl = document.getElementById('gateStats')!,
+  timingMhzEl = document.getElementById('timingMhz') as HTMLInputElement,
+  clockMhzEl = document.getElementById('clockMhz') as HTMLInputElement,
+  gateModeBtn = document.getElementById('gateModeBtn') as HTMLButtonElement;
+
 interface LastSimSnapshot {
   changes: Map<string, Change[]>;
   steps: number;
@@ -74,8 +95,41 @@ interface LastSimSnapshot {
   finished: boolean;
 }
 
+interface LastTimingSnapshot {
+  gateTimingOn: boolean;
+  targetMhz: number;
+  periodPs: number;
+  sta: TimingReport | null;
+  timed: TimedSimResult | null;
+  synthError: string | null;
+}
+
 let activeProject: LoadedProject | null = null;
 let lastSim: LastSimSnapshot | null = null;
+let gateTimingOn = false;
+let lastTiming: LastTimingSnapshot | null = null;
+
+function syncTargetClockMhz(raw?: number | string): number {
+  const parsed = typeof raw === 'number' ? raw : parseFloat(raw ?? timingMhzEl.value);
+  const mhz = Math.max(1, Math.min(2000, Number.isFinite(parsed) && parsed > 0 ? parsed : 100));
+  const str = String(Math.round(mhz * 10) / 10);
+  timingMhzEl.value = str;
+  clockMhzEl.value = str;
+  return mhz;
+}
+
+function setGateModeUi(on: boolean): void {
+  gateTimingOn = on;
+  gateModeBtn.setAttribute('aria-pressed', String(on));
+  gateModeBtn.classList.toggle('on', on);
+}
+
+function fmtDelay(ps: number, signed = false): string {
+  const prefix = signed && ps >= 0 ? '+' : '';
+  const abs = Math.abs(ps);
+  if (abs >= 1_000) return `${prefix}${(ps / 1_000).toFixed(2)} ns`;
+  return `${prefix}${Math.round(ps)} ps`;
+}
 
 /* ---------- boot source: #src= fragment > saved session > demo ---------- */
 function initialSource(): string {
@@ -380,6 +434,164 @@ function displaySimResult(
   cycles: number,
   saveSingleSession: boolean,
 ): void {
+  const targetMhz = syncTargetClockMhz();
+  const periodPs = Math.max(100, Math.round(1_000_000 / targetMhz));
+  const wasTimingHidden = timingBarEl.hidden;
+
+  let mapped: MappedNetlist | null = null;
+  let sta: TimingReport | null = null;
+  let synthError: string | null = null;
+  try {
+    mapped = techmap(optimize(synthesize(design)));
+    sta = analyzeTiming(mapped, { periodPs });
+  } catch (e: unknown) {
+    synthError = e instanceof SynthError || e instanceof Error ? e.message : String(e);
+  }
+
+  if (sta && mapped) {
+    timingBarEl.hidden = false;
+    const resParts = [`${sta.resources.luts} LUT4`, `${sta.resources.ffs} FF`];
+    if (sta.resources.muls > 0) resParts.push(`${sta.resources.muls} DSP`);
+    if (sta.resources.brams > 0) resParts.push(`${sta.resources.brams} BRAM`);
+    staResourcesEl.className = 'tbChip';
+    staResourcesEl.textContent = resParts.join(' · ');
+    staResourcesEl.title = `ECP5 techmap: ${resParts.join(', ')} (${sta.resources.maxLogicLevels} max logic levels)`;
+
+    staFmaxEl.hidden = false;
+    if (sta.fmaxMhz !== null) {
+      staFmaxEl.textContent = `fmax ${sta.fmaxMhz.toFixed(1)} MHz`;
+      staFmaxEl.className = 'tbChip ' + (targetMhz <= sta.fmaxMhz ? 'ok' : 'bad');
+    } else {
+      staFmaxEl.textContent = `${sta.resources.maxLogicLevels} LUT lvl`;
+      staFmaxEl.className = 'tbChip';
+    }
+
+    const crit = sta.criticalClockedPath ?? sta.criticalPath;
+    if (crit) {
+      staCritEl.hidden = false;
+      staCritEl.textContent = `crit ${fmtDelay(crit.requiredPeriodPs)} (${crit.startpoint} → ${crit.endpoint})`;
+      staCritEl.title = crit.hops
+        .map((h) => `${h.label} [${h.kind} @ ${fmtDelay(h.arrivalPs)}]`)
+        .join(' → ');
+    } else {
+      staCritEl.hidden = true;
+      staCritEl.textContent = '';
+    }
+
+    if (sta.criticalClockedPath) {
+      const suSlack = sta.criticalClockedPath.slackPs;
+      const hoSlack = sta.worstHold?.slackPs ?? Infinity;
+      staSlackEl.hidden = false;
+      if (hoSlack < 0) {
+        staSlackEl.textContent = `hold ${fmtDelay(hoSlack, true)}`;
+        staSlackEl.className = 'tbChip bad';
+      } else {
+        staSlackEl.textContent = `slack ${fmtDelay(suSlack, true)}`;
+        staSlackEl.className = 'tbChip ' + (suSlack >= 0 ? 'ok' : 'bad');
+      }
+      staSlackEl.title =
+        `Setup slack: ${fmtDelay(suSlack, true)} @ ${targetMhz} MHz` +
+        (sta.worstHold ? ` · Hold slack: ${fmtDelay(sta.worstHold.slackPs, true)}` : '');
+    } else {
+      staSlackEl.hidden = true;
+      staSlackEl.textContent = '';
+    }
+  } else if (gateTimingOn) {
+    timingBarEl.hidden = false;
+    staResourcesEl.className = 'tbChip warn';
+    staResourcesEl.textContent =
+      'Behavioral / testbench top — select a synthesizable DUT for gate timing';
+    staResourcesEl.title = synthError ?? '';
+    staFmaxEl.hidden = true;
+    staCritEl.hidden = true;
+    staSlackEl.hidden = true;
+    gateStatsEl.hidden = true;
+  } else {
+    timingBarEl.hidden = true;
+  }
+
+  if (gateTimingOn && mapped && sta) {
+    const timed = simulateTimedMapped(mapped, { periodPs, cycles, resetCycles: 2 });
+    const timedSigs: WaveSignal[] = timed.signals.map((s) => ({
+      name: s.name,
+      width: design.signals.get(s.name)?.width ?? s.width,
+      lsb: design.signals.get(s.name)?.lsb,
+      isClk: s.isClk,
+    }));
+    lastSim = {
+      changes: timed.changes,
+      steps: timed.endTimePs + 1,
+      output: sim.output,
+      endTime: timed.endTimePs,
+      finished: false,
+    };
+    lastTiming = {
+      gateTimingOn: true,
+      targetMhz,
+      periodPs,
+      sta,
+      timed,
+      synthError: null,
+    };
+    setView(document.body.dataset.view === 'split' ? 'split' : 'wave');
+    waveView.setData(
+      { changes: timed.changes, steps: timed.endTimePs + 1, timeAxis: 'ps' },
+      timedSigs,
+    );
+    if (wasTimingHidden !== timingBarEl.hidden) waveView.resize();
+
+    gateStatsEl.hidden = false;
+    const vCount = timed.violations.length;
+    if (vCount > 0) {
+      const su = timed.violations.filter((v) => v.kind === 'setup').length;
+      const ho = vCount - su;
+      const parts = [su ? `${su} setup` : '', ho ? `${ho} hold` : ''].filter(Boolean);
+      gateStatsEl.textContent = `${timed.glitchTransitions} bounces · ${parts.join(' + ')} viol (X)`;
+      gateStatsEl.className = 'tbChip bad';
+    } else {
+      gateStatsEl.textContent = `${timed.glitchTransitions} bounces · setup/hold OK`;
+      gateStatsEl.className = 'tbChip ' + (timed.glitchTransitions > 0 ? 'warn' : 'ok');
+    }
+
+    const violLines = timed.violations
+      .slice(0, 16)
+      .map(
+        (v) =>
+          `[${v.kind.toUpperCase()} @ ${fmtPs(v.timePs)}] ${v.target} <- ${v.dataBit} (${Math.round(v.observedSkewPs)} ps vs ${v.requiredPs} ps req, slack ${Math.round(v.slackPs)} ps) -> X`,
+      );
+    if (timed.violations.length > 16) {
+      violLines.push(`... and ${timed.violations.length - 16} more timing violations`);
+    }
+    const lines = [...sim.output, ...violLines];
+    if (lines.length) {
+      consoleEl.textContent = lines.join('\n');
+      consoleEl.insertAdjacentHTML('afterbegin', '<span class="consoleHead">CONSOLE</span>');
+      consoleEl.className = 'show';
+    } else {
+      consoleEl.className = '';
+      consoleEl.textContent = '';
+    }
+    setStatus(
+      vCount > 0
+        ? `${design.name}: gate @ ${targetMhz} MHz — ${vCount} timing violation${vCount === 1 ? '' : 's'} (X injected)`
+        : `${design.name}: gate @ ${targetMhz} MHz, ${timed.glitchTransitions} bounces, setup/hold OK`,
+      vCount > 0 ? 'err' : 'ok',
+    );
+    if (saveSingleSession) autosave();
+    return;
+  }
+
+  gateStatsEl.hidden = true;
+  gateStatsEl.textContent = '';
+  lastTiming = {
+    gateTimingOn,
+    targetMhz,
+    periodPs,
+    sta,
+    timed: null,
+    synthError,
+  };
+
   const rest = design.order.filter(
     (n) => n !== sim.clkName && n !== sim.rstName && !sim.inputs.includes(n),
   );
@@ -401,6 +613,7 @@ function displaySimResult(
   };
   setView(document.body.dataset.view === 'split' ? 'split' : 'wave');
   waveView.setData({ changes: sim.changes, steps: sim.steps, timeAxis: 'cycles' }, sigs);
+  if (wasTimingHidden !== timingBarEl.hidden) waveView.resize();
   if (sim.output.length) {
     consoleEl.textContent = sim.output.join('\n');
     consoleEl.insertAdjacentHTML('afterbegin', '<span class="consoleHead">CONSOLE</span>');
@@ -449,6 +662,7 @@ function runProject(cycles: number): void {
     displaySimResult(res.compiled.design, res.sim, cycles, false);
   } catch (err: any) {
     lastSim = null;
+    lastTiming = null;
     if (err instanceof ProjectError) {
       const loc = err.file
         ? `${err.file}${err.line ? `:${err.line}${err.column ? `:${err.column}` : ''}` : ''}\n`
@@ -512,6 +726,7 @@ function run(): void {
     editor.setDiagnostics([]);
   } catch (err: any) {
     lastSim = null;
+    lastTiming = null;
     const loc = err.location
       ? ` (line ${err.location.start.line}, col ${err.location.start.column})`
       : '';
@@ -541,6 +756,7 @@ function run(): void {
     displaySimResult(design, sim, cycles, true);
   } catch (err: any) {
     lastSim = null;
+    lastTiming = null;
     errEl.textContent = 'elaboration/simulation error:\n' + err.message;
     errEl.className = 'show';
     setView('code');
@@ -554,6 +770,31 @@ const cyclesEl = document.getElementById('cycles') as HTMLInputElement;
 cyclesEl.addEventListener('change', () => run());
 cyclesEl.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') {
+    setMenu(false);
+    run();
+  }
+});
+gateModeBtn.addEventListener('click', () => {
+  setGateModeUi(!gateTimingOn);
+  run();
+});
+timingMhzEl.addEventListener('change', () => {
+  syncTargetClockMhz(timingMhzEl.value);
+  run();
+});
+timingMhzEl.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    syncTargetClockMhz(timingMhzEl.value);
+    run();
+  }
+});
+clockMhzEl.addEventListener('change', () => {
+  syncTargetClockMhz(clockMhzEl.value);
+  run();
+});
+clockMhzEl.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    syncTargetClockMhz(clockMhzEl.value);
     setMenu(false);
     run();
   }
@@ -733,6 +974,8 @@ function displayVcd(name: string, doc: VcdDoc): void {
   errEl.textContent = '';
   consoleEl.className = '';
   consoleEl.textContent = '';
+  timingBarEl.hidden = true;
+  lastTiming = null;
   if (doc.vars.length === 0) {
     errEl.textContent = `no $var declarations found in ${name}`;
     errEl.className = 'show';
@@ -902,6 +1145,12 @@ hooks.__owaveformOpenZip = async (data: ArrayBuffer | Uint8Array, name?: string)
   openLoadedProject(await loadProjectFromZip(data, name));
 };
 hooks.__owaveformGetLastSim = () => lastSim;
+hooks.__owaveformGetLastTiming = () => lastTiming;
+hooks.__owaveformSetGateTiming = (on: boolean, mhz?: number) => {
+  if (mhz !== undefined) syncTargetClockMhz(mhz);
+  setGateModeUi(on);
+  run();
+};
 hooks.__owaveformShareProject = () => buildProjectShare();
 hooks.__owaveformOpenBundleJson = (text: string) => openBundlePayload(text);
 

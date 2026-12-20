@@ -9,6 +9,7 @@ export {
   fmtVal,
   fmtT,
   fmtDelta,
+  fmtPs,
   valueAt,
   gridSpacing,
   RADIXES,
