@@ -143,16 +143,46 @@ header .first {
 #status {
   order: 4;
 }
-#tabs,
+#tabs {
+  display: flex;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  overflow: hidden;
+}
+#tabs button {
+  background: transparent;
+  color: var(--dim);
+  border-radius: 0;
+  padding: 5px 10px;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+}
+#tabs button:hover {
+  color: var(--ink);
+  filter: none;
+}
+body[data-view='wave'] #tabs [data-view='wave'],
+body[data-view='code'] #tabs [data-view='code'],
+body[data-view='split'] #tabs [data-view='split'] {
+  background: var(--panel2);
+  color: var(--blue);
+}
 #menuBtn,
 #touchBar {
   display: none;
 }
-/* ---------- main split ---------- */
+/* ---------- main split & view tabs ---------- */
 main {
   flex: 1;
   display: flex;
   min-height: 0;
+}
+body[data-view='wave'] #editorPane,
+body[data-view='wave'] #dragbar,
+body[data-view='code'] #wavePane,
+body[data-view='code'] #dragbar {
+  display: none;
 }
 #editorPane {
   width: 420px;
@@ -163,6 +193,12 @@ main {
   flex-direction: column;
   border-right: 1px solid var(--line);
   background: var(--panel);
+}
+body[data-view='code'] #editorPane {
+  width: 100% !important;
+  max-width: none;
+  flex: 1;
+  border-right: none;
 }
 .paneHead {
   padding: 7px 12px;
@@ -713,22 +749,10 @@ main {
     font-size: 16px !important;
   }
   #tabs {
-    display: flex;
     margin-right: auto;
-    border: 1px solid var(--line);
-    border-radius: 4px;
-    overflow: hidden;
   }
-  #tabs button {
-    background: transparent;
-    color: var(--dim);
-    border-radius: 0;
-    font-weight: 500;
-  }
-  body[data-view='wave'] #tabs [data-view='wave'],
-  body[data-view='code'] #tabs [data-view='code'] {
-    background: var(--panel2);
-    color: var(--blue);
+  #tabs [data-view='split'] {
+    display: none;
   }
   #menuBtn {
     display: block;

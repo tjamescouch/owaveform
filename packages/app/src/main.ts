@@ -145,15 +145,18 @@ function setMenu(open: boolean): void {
   menuBtn.setAttribute('aria-expanded', String(open));
 }
 
-/** Which pane fills a phone's screen. Wide screens show both regardless. */
-function setView(view: 'wave' | 'code'): void {
-  document.body.dataset.view = view;
+type ViewMode = 'wave' | 'code' | 'split';
+
+/** Which pane(s) fill the screen: WAVE (default), CODE, or desktop SPLIT. */
+function setView(view: ViewMode): void {
+  const next: ViewMode = view === 'split' && phone.matches ? 'wave' : view;
+  document.body.dataset.view = next;
   document
     .querySelectorAll('#tabs button')
     .forEach((b) =>
-      b.setAttribute('aria-pressed', String((b as HTMLElement).dataset.view === view)),
+      b.setAttribute('aria-pressed', String((b as HTMLElement).dataset.view === next)),
     );
-  if (view === 'code') setFocus(false);
+  if (next === 'code') setFocus(false);
   waveView.resize();
 }
 
@@ -171,7 +174,7 @@ function setFocus(on: boolean): void {
 document
   .querySelectorAll('#tabs button')
   .forEach((b) =>
-    b.addEventListener('click', () => setView((b as HTMLElement).dataset.view as 'wave' | 'code')),
+    b.addEventListener('click', () => setView((b as HTMLElement).dataset.view as ViewMode)),
   );
 menuBtn.addEventListener('click', () => setMenu(!moreEl.classList.contains('open')));
 // a menu that did its job, or was tapped away from, closes
@@ -373,7 +376,7 @@ function displaySimResult(
     endTime: sim.endTime,
     finished: sim.finished,
   };
-  setView('wave');
+  setView(document.body.dataset.view === 'split' ? 'split' : 'wave');
   waveView.setData({ changes: sim.changes, steps: sim.steps, timeAxis: 'cycles' }, sigs);
   if (sim.output.length) {
     consoleEl.textContent = sim.output.join('\n');
@@ -805,12 +808,16 @@ const folderInput = document.getElementById('folderInput') as HTMLInputElement;
 openFolderBtn.addEventListener('click', () => {
   const picker = (window as unknown as { showDirectoryPicker?: () => Promise<any> })
     .showDirectoryPicker;
-  if (typeof picker === 'function') {
+  if (typeof picker === 'function' && window.isSecureContext) {
     picker()
       .then((dirHandle) => loadProjectFromDirectoryHandle(dirHandle))
       .then((proj) => openLoadedProject(proj))
       .catch((err: any) => {
         if (err?.name === 'AbortError') return;
+        if (err?.name === 'SecurityError' || err?.name === 'NotAllowedError') {
+          folderInput.click();
+          return;
+        }
         showLoadError(err);
       });
     return;
@@ -890,6 +897,7 @@ dragbar.addEventListener('pointermove', (e) => {
 });
 phone.addEventListener?.('change', () => {
   if (!phone.matches) setFocus(false);
+  if (phone.matches && document.body.dataset.view === 'split') setView('wave');
   waveView.stretchLanes = phone.matches;
   waveView.resize();
 });

@@ -19,9 +19,12 @@
         verilog subset &middot; peggy-generated parser &middot; three.js raster
       </div>
       <div class="spacer"></div>
-      <div id="tabs" role="group" aria-label="What fills the screen">
+      <div id="tabs" role="group" aria-label="View mode">
         <button type="button" data-view="wave">WAVE</button>
         <button type="button" data-view="code">CODE</button>
+        <button type="button" data-view="split" title="Show code and waveform side by side">
+          SPLIT
+        </button>
       </div>
       <button id="run" title="Ctrl+Enter">RUN</button>
       <button
@@ -66,14 +69,8 @@
           SHARE
         </button>
       </div>
-      <input
-        id="vcdFile"
-        type="file"
-        accept=".v,.sv,.vh,.svh,.zip,.vcd,.dump,.json"
-        multiple
-        hidden
-      />
-      <input id="folderInput" type="file" webkitdirectory multiple hidden />
+      <input id="vcdFile" type="file" multiple hidden />
+      <input id="folderInput" type="file" webkitdirectory directory multiple hidden />
       <div id="status"></div>
     </header>
     <main>

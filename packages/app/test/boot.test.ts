@@ -148,6 +148,19 @@ b101 "
     (document.querySelector('#tabs [data-view=wave]') as HTMLElement).click();
   });
 
+  it('defaults to zoom selection drag mode and WAVE tab, with CODE and SPLIT tabs', () => {
+    expect(
+      document.querySelector('#dragMode button[data-mode=zoom]')!.classList.contains('on'),
+    ).toBe(true);
+    expect(
+      document.querySelector('#dragMode button[data-mode=pan]')!.classList.contains('on'),
+    ).toBe(false);
+    (document.querySelector('#tabs [data-view=split]') as HTMLElement).click();
+    expect(document.body.dataset.view).toBe('split');
+    (document.querySelector('#tabs [data-view=wave]') as HTMLElement).click();
+    expect(document.body.dataset.view).toBe('wave');
+  });
+
   it('focus hides everything but the waveform, and the code tab ends it', () => {
     const button = document.querySelector('[data-do=focus]') as HTMLElement;
     const overlay = () => document.getElementById('waveBody')!.classList.contains('overlay');
