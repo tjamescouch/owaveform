@@ -23,6 +23,19 @@ export {
 export type { ProjectErrorCode, ProjectErrorInfo, ProjectManifest } from './manifest.js';
 export { compileProject };
 export type { CompiledProject, CompileOptions, ModuleLocation, ProjectInput };
+export {
+  computeBundleHash,
+  createProjectBundle,
+  parseProjectBundle,
+  PROJECT_BUNDLE_VERSION,
+  sha256Hex,
+} from './bundle.js';
+export type {
+  CreateBundleOptions,
+  CreatedProjectBundle,
+  ParsedProjectBundle,
+  ProjectBundle,
+} from './bundle.js';
 
 export interface SimulateProjectOptions extends CompileOptions {
   sim?: SimOptions;

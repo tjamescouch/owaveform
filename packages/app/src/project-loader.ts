@@ -11,7 +11,9 @@ import {
   normalizeProjectPath,
   OWAVEFORM_VERSION,
   parseManifest,
+  parseProjectBundle,
   ProjectError,
+  type ProjectBundle,
   type ProjectManifest,
 } from '@owaveform/project';
 import { readZipArchive } from './zip.js';
@@ -298,4 +300,22 @@ export async function loadProjectFromDataTransfer(dt: DataTransfer): Promise<Loa
     for (const child of batch) await readEntry(child, '');
   }
   return buildLoadedProject(files, dirEntry.name || 'project');
+}
+
+/**
+ * Load a shareable `ProjectBundle` (from `#proj=` or a downloaded `.json`
+ * bundle) into a `LoadedProject`, returning any version or content-hash
+ * mismatch warnings.
+ */
+export function loadProjectFromBundle(raw: string | unknown): {
+  project: LoadedProject;
+  bundle: ProjectBundle;
+  warnings: string[];
+} {
+  const { bundle, warnings } = parseProjectBundle(raw);
+  const files = new Map<string, string>(Object.entries(bundle.files));
+  files.set('owaveform.json', JSON.stringify(bundle.manifest, null, 2));
+  const project = buildLoadedProject(files, bundle.name || bundle.manifest.top || 'shared-project');
+  project.selectedRoot = bundle.manifest.top;
+  return { project, bundle, warnings };
 }
