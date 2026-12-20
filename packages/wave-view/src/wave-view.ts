@@ -109,7 +109,7 @@ export class WaveView {
   private filterEl!: HTMLInputElement;
   private markerPanel!: HTMLElement;
   private dragSel!: HTMLElement;
-  private dragMode: 'pan' | 'zoom' = 'pan';
+  private dragMode: 'pan' | 'zoom' = 'zoom';
   /** notified after any user change to session state (markers, radix, …) */
   onSessionChange: (() => void) | null = null;
   /** the focus button was pressed; the host hides its own chrome and calls setFocus */
@@ -144,8 +144,8 @@ export class WaveView {
       'beforeend',
       `<div id="measure">
         <span id="dragMode" role="group" aria-label="Drag mode">
-          <button type="button" data-mode="pan" class="on" title="drag moves the view">PAN</button>
-          <button type="button" data-mode="zoom" title="drag selects a range to zoom into (shift-drag: other mode)">ZOOM</button>
+          <button type="button" data-mode="zoom" class="on" title="drag selects a range to zoom into (shift-drag: pan)">ZOOM</button>
+          <button type="button" data-mode="pan" title="drag moves the view (shift-drag: zoom)">PAN</button>
         </span>
         <span id="readout">
           <span><span class="lbl">CURSOR </span><span id="tCursor">—</span></span>
@@ -159,7 +159,7 @@ export class WaveView {
           <button type="button" data-do="fit" aria-label="Fit the whole run">FIT</button>
           <button type="button" data-do="focus" aria-label="Only the waveform" aria-pressed="false"><span class="enter">FOCUS</span><span class="leave">&#10005;</span></button>
         </span>
-        <span class="hint">wheel: zoom &middot; drag: pan/zoom &middot; click: marker &middot; n/p: next edge &middot; m: mark &middot; f: fit</span>
+        <span class="hint">wheel: zoom &middot; drag: zoom (shift: pan) &middot; click: marker &middot; n/p: next edge &middot; m: mark &middot; f: fit</span>
       </div>
       <div id="waveBody">
         <div id="gutter">
