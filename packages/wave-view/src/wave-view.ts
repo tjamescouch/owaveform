@@ -20,6 +20,7 @@
 import * as THREE from 'three';
 import {
   fmtDelta,
+  fmtPs,
   fmtT,
   fmtVal,
   gridSpacing,
@@ -562,7 +563,8 @@ export class WaveView {
         const d = document.createElement('div');
         d.className = 'ruleLbl';
         d.style.left = x + 3 + 'px';
-        d.textContent = this.axis === 'cycles' ? String((s / 2) | 0) : String(s);
+        d.textContent =
+          this.axis === 'cycles' ? String((s / 2) | 0) : this.axis === 'ps' ? fmtPs(s) : String(s);
         this.labelsEl.appendChild(d);
       }
       for (const m of this.markers) {

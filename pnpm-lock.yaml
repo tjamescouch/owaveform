@@ -50,6 +50,9 @@ importers:
       '@owaveform/project':
         specifier: workspace:*
         version: link:../project
+      '@owaveform/synth':
+        specifier: workspace:*
+        version: link:../synth
       '@owaveform/vcd':
         specifier: workspace:^
         version: link:../vcd

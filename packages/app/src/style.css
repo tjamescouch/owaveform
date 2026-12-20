@@ -379,6 +379,69 @@ body[data-view='code'] #editorPane {
   flex-direction: column;
   min-width: 0;
 }
+#timingBar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 4px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel2);
+  font-size: 11px;
+}
+#timingBar[hidden],
+#timingBar [hidden] {
+  display: none;
+}
+.tbChip {
+  color: var(--dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 340px;
+}
+.tbChip.ok {
+  color: var(--green);
+}
+.tbChip.warn {
+  color: var(--amber);
+}
+.tbChip.bad {
+  color: var(--pink);
+  font-weight: 700;
+}
+.tbRight {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.tbRight label,
+.tbUnit {
+  color: var(--faint);
+  font-size: 10px;
+  letter-spacing: 0.1em;
+}
+#timingMhz {
+  width: 58px;
+  padding: 2px 6px;
+  font-size: 11px;
+}
+#gateModeBtn {
+  padding: 2px 9px;
+  font-size: 10px;
+  letter-spacing: 0.1em;
+}
+#gateModeBtn.on,
+#gateModeBtn[aria-pressed='true'] {
+  background: rgba(134, 174, 255, 0.14);
+  border-color: var(--blue);
+  color: var(--blue);
+}
+body.focus #timingBar {
+  display: none;
+}
 #measure {
   flex: none;
   display: flex;
@@ -965,6 +1028,13 @@ body[data-view='code'] #editorPane {
     display: none;
   }
 
+  #timingBar {
+    padding: 4px 8px;
+    gap: 6px 8px;
+  }
+  #staCrit {
+    display: none;
+  }
   /* focus: the traces get the whole screen. Names float over them and let
      fingers through; the controls shrink to one floating strip; both fade
      while the view is moving */

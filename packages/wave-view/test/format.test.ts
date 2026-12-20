@@ -46,6 +46,12 @@ describe('fmtT', () => {
   it('shows raw ticks on the time axis', () => {
     expect(fmtT(1234, 'time')).toBe('t=1234');
   });
+  it('formats picoseconds with ps/ns/us units on the ps axis', () => {
+    expect(fmtT(0, 'ps')).toBe('0 ps');
+    expect(fmtT(580, 'ps')).toBe('580 ps');
+    expect(fmtT(10_580, 'ps')).toBe('10.58 ns');
+    expect(fmtT(1_250_000, 'ps')).toBe('1.25 us');
+  });
 });
 
 describe('valueAt', () => {
