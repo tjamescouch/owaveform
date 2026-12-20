@@ -1,0 +1,47 @@
+{
+  "name": "@owaveform/project",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "owaveform-dist": "./dist/index.js",
+      "default": "./src/index.ts"
+    },
+    "./node": {
+      "owaveform-dist": "./dist/node.js",
+      "default": "./src/node.ts"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@owaveform/grammar": "workspace:*",
+    "@owaveform/kernel": "workspace:*",
+    "@owaveform/vcd": "workspace:*"
+  },
+  "devDependencies": {
+    "tsx": "^4.19.2",
+    "typescript": "^5.6.3",
+    "vitest": "^2.1.9"
+  },
+  "description": "Multi-file Verilog project manifest, preprocessor/compiler, and CLI runner",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/tjamescouch/owaveform"
+  },
+  "keywords": [
+    "verilog",
+    "simulator",
+    "waveform",
+    "project",
+    "eda",
+    "rtl"
+  ],
+  "files": [
+    "dist",
+    "src"
+  ]
+}

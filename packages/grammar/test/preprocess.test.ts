@@ -51,4 +51,36 @@ describe('preprocessor', () => {
     expect(r.source.split('\n').length).toBe(src.split('\n').length);
     expect(() => parse(r.source)).not.toThrow();
   });
+
+  it('tracks lineMap through nested includes and propagates `undef out of includes', () => {
+    const files: Record<string, string> = {
+      'inc/a.vh': '`include "b.vh"\nwire a_line = `VAL;\n`undef VAL',
+      'inc/b.vh': '`define VAL 7\nwire b_line = 1;',
+    };
+    const r = preprocess('`include "a.vh"\nwire top_line = `VAL;', {
+      file: 'src/top.v',
+      include: (p, fromFile) => {
+        const key = p.startsWith('inc/') ? p : `inc/${p}`;
+        const content = files[key];
+        if (!content) return null;
+        expect(fromFile === 'src/top.v' || fromFile === 'inc/a.vh').toBe(true);
+        return { path: key, content };
+      },
+    });
+    const lines = r.source.split('\n');
+    expect(r.lineMap.length).toBe(lines.length);
+    const bIdx = lines.findIndex((l) => l.includes('wire b_line'));
+    const aIdx = lines.findIndex((l) => l.includes('wire a_line = 7;'));
+    const tIdx = lines.findIndex((l) => l.includes('wire top_line'));
+    expect(r.lineMap[bIdx]).toEqual({ file: 'inc/b.vh', line: 2 });
+    expect(r.lineMap[aIdx]).toEqual({ file: 'inc/a.vh', line: 2 });
+    expect(r.lineMap[tIdx]).toEqual({ file: 'src/top.v', line: 2 });
+    // `undef VAL inside inc/a.vh took effect in src/top.v
+    expect(r.warnings.some((w) => w.includes('`VAL'))).toBe(true);
+  });
+
+  it('records start location on parsed modules', () => {
+    const ast = parse('\n\nmodule m; endmodule\n');
+    expect(ast.modules[0].loc?.start.line).toBe(3);
+  });
 });

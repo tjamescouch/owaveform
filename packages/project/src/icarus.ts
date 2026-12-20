@@ -1,0 +1,234 @@
+/*
+ * Differential check of a multi-file project against pinned Icarus Verilog 13.0.
+ *
+ * Runs Icarus with the exact same ordered file list, `-I` include directories,
+ * `-D` defines, and `-s` top module, then compares both `$display` output lines
+ * and (when the testbench dumps `dump.vcd`) 4-state signal waveforms including
+ * the `xmask` plane across both compiled and interpreted kernel modes.
+ */
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { parseVcd } from '@owaveform/vcd';
+import { simulateProject } from './index.js';
+import type { ProjectInput } from './compile.js';
+
+export const PINNED_ICARUS_VERSION = '13.0';
+
+export function parseIcarusVersion(output: string): string | null {
+  const m = /Icarus Verilog version\s+(\d+\.\d+)/.exec(output);
+  return m ? m[1] : null;
+}
+
+export function assertIcarusVersion(output: string): string {
+  const version = parseIcarusVersion(output);
+  if (version !== PINNED_ICARUS_VERSION) {
+    throw new Error(
+      `iverilog version ${version ?? 'unknown'} found, but this suite requires Icarus Verilog ${PINNED_ICARUS_VERSION} (v13_0)`,
+    );
+  }
+  return version;
+}
+
+export function hasIcarus(): boolean {
+  let out: string;
+  try {
+    out = execFileSync('iverilog', ['-V'], { stdio: 'pipe', encoding: 'utf8' });
+  } catch {
+    if (process.env.CI) {
+      throw new Error(
+        `iverilog ${PINNED_ICARUS_VERSION} is required in CI: no differential test can run`,
+      );
+    }
+    return false;
+  }
+  assertIcarusVersion(out);
+  return true;
+}
+
+export interface SignalMismatch {
+  mode: 'compiled' | 'interpreted';
+  signal: string;
+  time: number;
+  ours: number;
+  icarus: number;
+  oursX: number;
+  icarusX: number;
+}
+
+export interface OutputMismatch {
+  mode: 'compiled' | 'interpreted';
+  line: number;
+  ours: string | undefined;
+  icarus: string | undefined;
+}
+
+export interface IcarusDiffResult {
+  ok: boolean;
+  rootModule: string;
+  icarusVersion: string;
+  icarusOutput: string[];
+  oursOutput: string[];
+  outputMismatches: OutputMismatch[];
+  signalMismatches: SignalMismatch[];
+  comparedSignals: number;
+}
+
+export interface IcarusDiffOptions {
+  /** Override root module (e.g. a testbench). */
+  top?: string;
+  /** Maximum simulation time for owaveform kernel (default: 1_000_000). */
+  maxTime?: number;
+  /**
+   * Optional list of flat signal names (without root prefix) to compare against
+   * dump.vcd when produced. If omitted, compares every non-wide signal present
+   * in both owaveform and dump.vcd.
+   */
+  signals?: string[];
+}
+
+function pairAt(list: [number, number, number?][] | undefined, t: number): [number, number] {
+  if (!list) return [0, 0];
+  let v = 0;
+  let x = 0;
+  for (const e of list) {
+    if (e[0] > t) break;
+    v = e[1];
+    x = e[2] ?? 0;
+  }
+  return [v, x];
+}
+
+function filterVvpOutput(raw: string): string[] {
+  return raw
+    .split(/\r?\n/)
+    .filter((l) => l.length > 0 && !l.includes('$finish called') && !l.startsWith('VCD info:'));
+}
+
+/**
+ * Materialize `input` to a temporary directory, compile and run it with pinned
+ * Icarus Verilog 13.0 using identical file order, `-I` dirs, `-D` defines, and
+ * `-s` root module, and compare against owaveform (both compiled and
+ * interpreted modes).
+ */
+export function diffProjectWithIcarus(
+  input: ProjectInput,
+  opts: IcarusDiffOptions = {},
+): IcarusDiffResult {
+  const versionOut = execFileSync('iverilog', ['-V'], { stdio: 'pipe', encoding: 'utf8' });
+  const icarusVersion = assertIcarusVersion(versionOut);
+
+  const rootModule = opts.top?.trim() || input.manifest.top;
+  const maxTime = opts.maxTime ?? 1_000_000;
+
+  const workDir = mkdtempSync(join(tmpdir(), 'owaveform-project-'));
+  try {
+    const entries =
+      input.files instanceof Map ? input.files.entries() : Object.entries(input.files);
+    for (const [relPath, content] of entries) {
+      const dst = join(workDir, relPath);
+      mkdirSync(dirname(dst), { recursive: true });
+      writeFileSync(dst, content, 'utf8');
+    }
+
+    const args: string[] = ['-g2005-sv', '-grelative-include', '-s', rootModule];
+    for (const dir of input.manifest.includeDirs ?? []) {
+      args.push('-I', dir ? join(workDir, dir) : workDir);
+    }
+    for (const [k, v] of Object.entries(input.manifest.defines ?? {})) {
+      args.push(v === '' ? `-D${k}` : `-D${k}=${v}`);
+    }
+    const vvpPath = join(workDir, 'sim.vvp');
+    args.push('-o', vvpPath);
+    for (const f of input.manifest.files) {
+      args.push(join(workDir, f));
+    }
+
+    execFileSync('iverilog', args, { stdio: 'pipe', cwd: workDir });
+    const vvpRaw = execFileSync('vvp', [vvpPath], {
+      stdio: 'pipe',
+      cwd: workDir,
+      encoding: 'utf8',
+    });
+    const icarusOutput = filterVvpOutput(vvpRaw);
+
+    const vcdPath = join(workDir, 'dump.vcd');
+    const vcdDoc = existsSync(vcdPath) ? parseVcd(readFileSync(vcdPath, 'utf8')) : null;
+
+    const outputMismatches: OutputMismatch[] = [];
+    const signalMismatches: SignalMismatch[] = [];
+    let oursOutput: string[] = [];
+    let comparedSignals = 0;
+
+    for (const mode of ['compiled', 'interpreted'] as const) {
+      const { compiled, sim } = simulateProject(input, {
+        top: rootModule,
+        sim: { maxTime, interpret: mode === 'interpreted' },
+      });
+      if (mode === 'compiled') oursOutput = sim.output;
+
+      const maxLen = Math.max(sim.output.length, icarusOutput.length);
+      for (let i = 0; i < maxLen; i++) {
+        if (sim.output[i] !== icarusOutput[i]) {
+          outputMismatches.push({
+            mode,
+            line: i,
+            ours: sim.output[i],
+            icarus: icarusOutput[i],
+          });
+          break;
+        }
+      }
+
+      if (vcdDoc) {
+        const endTime = Math.min(sim.endTime, vcdDoc.endTime);
+        const targetSignals =
+          opts.signals ??
+          [...sim.changes.keys()].filter((name) => {
+            const sig = compiled.design.signals.get(name);
+            return sig && sig.width <= 32 && vcdDoc.changes.has(`${rootModule}.${name}`);
+          });
+        if (mode === 'compiled') comparedSignals = targetSignals.length;
+
+        for (const sig of targetSignals) {
+          const ours = sim.changes.get(sig) ?? [];
+          const icarus = vcdDoc.changes.get(`${rootModule}.${sig}`) ?? [];
+          const times = new Set<number>();
+          for (const [t] of ours) if (t >= 1 && t <= endTime) times.add(t);
+          for (const [t] of icarus) if (t >= 1 && t <= endTime) times.add(t);
+          times.add(endTime);
+          for (const t of [...times].sort((a, b) => a - b)) {
+            const [av, ax] = pairAt(ours, t);
+            const [bv, bx] = pairAt(icarus, t);
+            if (av !== bv || ax !== bx) {
+              signalMismatches.push({
+                mode,
+                signal: sig,
+                time: t,
+                ours: av,
+                icarus: bv,
+                oursX: ax,
+                icarusX: bx,
+              });
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    return {
+      ok: outputMismatches.length === 0 && signalMismatches.length === 0,
+      rootModule,
+      icarusVersion,
+      icarusOutput,
+      oursOutput,
+      outputMismatches,
+      signalMismatches,
+      comparedSignals,
+    };
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+}
