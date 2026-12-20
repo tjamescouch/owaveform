@@ -6,5 +6,10 @@
     "emitDeclarationOnly": true
   },
   "include": ["src"],
-  "references": [{ "path": "../grammar" }, { "path": "../kernel" }, { "path": "../wave-view" }]
+  "references": [
+    { "path": "../grammar" },
+    { "path": "../kernel" },
+    { "path": "../project" },
+    { "path": "../wave-view" }
+  ]
 }

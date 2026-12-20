@@ -563,6 +563,116 @@ main {
   outline: 1px solid var(--blue);
 }
 
+/* ---------- project panel (multi-file folders & zips) ---------- */
+#projectBar {
+  flex: none;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel2);
+}
+#projectBar[hidden] {
+  display: none;
+}
+#projectHead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+  font-size: 11px;
+}
+#projectName {
+  color: var(--green);
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin-right: auto;
+}
+#projectHead label {
+  color: var(--dim);
+  font-size: 10px;
+  letter-spacing: 0.12em;
+}
+#projectRoot {
+  background: var(--panel);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 2px 6px;
+  font: inherit;
+  font-size: 11px;
+  max-width: 170px;
+}
+#projectRoot:focus-visible {
+  outline: 1px solid var(--blue);
+}
+#closeProject {
+  padding: 1px 7px;
+  font-size: 13px;
+  line-height: 1.2;
+}
+#projectTree {
+  max-height: 140px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  padding: 3px 0;
+}
+.projFile {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  color: var(--dim);
+  border: none;
+  border-radius: 0;
+  padding: 3px 10px;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+.projFile:hover {
+  background: rgba(134, 174, 255, 0.07);
+  color: var(--ink);
+  filter: none;
+}
+.projFile.active {
+  background: rgba(134, 174, 255, 0.12);
+  color: var(--ink);
+  box-shadow: inset 2px 0 0 var(--blue);
+}
+.projFile .pfPath {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.projFile .pfTag {
+  flex: none;
+  font-size: 9px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  padding: 1px 4px;
+  border-radius: 3px;
+  border: 1px solid var(--line);
+  color: var(--dim);
+}
+.projFile .pfTag.inc {
+  color: var(--amber);
+  border-color: rgba(230, 174, 82, 0.35);
+}
+.projFile .pfMods {
+  margin-left: auto;
+  color: var(--faint);
+  font-size: 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 45%;
+}
+
 /* ---------- phones: one thing at a time ----------
    Narrow, or a phone on its side. WAVE or CODE fills the screen, everything
    used now and then is behind the menu, and the controls sit under the thumb.

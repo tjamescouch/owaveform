@@ -1,11 +1,25 @@
 import './style.css';
 import { parse, preprocess, SyntaxError as ParseError } from '@owaveform/grammar';
-import { elaborate, simulate } from '@owaveform/kernel';
+import { elaborate, simulate, type Change } from '@owaveform/kernel';
+import {
+  parseManifest,
+  ProjectError,
+  simulateProject,
+  type ProjectManifest,
+} from '@owaveform/project';
 import { WaveView, type WaveSession, type WaveSignal } from '@owaveform/wave-view';
 import { VcdParser, type VcdDoc } from '@owaveform/vcd';
 import { compressToEncodedURIComponent, decompressFromEncodedURIComponent } from 'lz-string';
 import { createEditor } from './editor.js';
 import { EXAMPLES } from './examples.js';
+import {
+  buildLoadedProject,
+  loadProjectFromDataTransfer,
+  loadProjectFromDirectoryHandle,
+  loadProjectFromFileList,
+  loadProjectFromZip,
+  type LoadedProject,
+} from './project-loader.js';
 
 const DEMO = `// WAVE/FORM demo — counter, gray encoder, tiny FSM, PWM.
 // clk & rst are driven automatically (rst high for 2 cycles).
@@ -42,6 +56,23 @@ const errEl = document.getElementById('parseErr')!,
   consoleEl = document.getElementById('console')!,
   statusEl = document.getElementById('status')!;
 
+const projectBarEl = document.getElementById('projectBar')!,
+  projectNameEl = document.getElementById('projectName')!,
+  projectRootEl = document.getElementById('projectRoot') as HTMLSelectElement,
+  projectTreeEl = document.getElementById('projectTree')!,
+  closeProjectBtn = document.getElementById('closeProject')!;
+
+interface LastSimSnapshot {
+  changes: Map<string, Change[]>;
+  steps: number;
+  output: string[];
+  endTime: number;
+  finished: boolean;
+}
+
+let activeProject: LoadedProject | null = null;
+let lastSim: LastSimSnapshot | null = null;
+
 /* ---------- boot source: #src= fragment > saved session > demo ---------- */
 function initialSource(): string {
   const m = location.hash.match(/^#src=(.+)$/);
@@ -69,6 +100,7 @@ window.addEventListener('hashchange', () => {
   if (!m) return;
   const src = decompressFromEncodedURIComponent(m[1]);
   if (!src) return;
+  closeProject(false);
   editor.setValue(src);
   run();
 });
@@ -141,11 +173,128 @@ document.addEventListener('fullscreenchange', () => {
   if (!document.fullscreenElement) setFocus(false); // left with the system's back gesture
 });
 
+/* ---------- multi-file project panel ---------- */
+function syncActiveProjectFile(): void {
+  if (activeProject && activeProject.activeFile) {
+    activeProject.files.set(activeProject.activeFile, editor.getValue());
+  }
+}
+
+function selectProjectFile(path: string): void {
+  if (!activeProject || !activeProject.files.has(path)) return;
+  syncActiveProjectFile();
+  activeProject.activeFile = path;
+  editor.setValue(activeProject.files.get(path) ?? '');
+  editor.setDiagnostics([]);
+  renderProjectTree();
+}
+
+function renderProjectTree(): void {
+  if (!activeProject) {
+    projectTreeEl.innerHTML = '';
+    return;
+  }
+  projectTreeEl.innerHTML = '';
+  for (const entry of activeProject.tree) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'projFile' + (entry.path === activeProject.activeFile ? ' active' : '');
+    btn.setAttribute('role', 'treeitem');
+    btn.dataset.path = entry.path;
+
+    const pathSpan = document.createElement('span');
+    pathSpan.className = 'pfPath';
+    pathSpan.textContent = entry.path;
+    btn.appendChild(pathSpan);
+
+    if (entry.kind === 'include') {
+      const tag = document.createElement('span');
+      tag.className = 'pfTag inc';
+      tag.textContent = 'inc';
+      btn.appendChild(tag);
+    } else if (entry.kind === 'manifest') {
+      const tag = document.createElement('span');
+      tag.className = 'pfTag';
+      tag.textContent = 'json';
+      btn.appendChild(tag);
+    }
+
+    if (entry.modules.length) {
+      const mods = document.createElement('span');
+      mods.className = 'pfMods';
+      mods.textContent = entry.modules.join(', ');
+      btn.appendChild(mods);
+    }
+
+    btn.addEventListener('click', () => selectProjectFile(entry.path));
+    projectTreeEl.appendChild(btn);
+  }
+}
+
+function renderProjectBar(): void {
+  if (!activeProject) {
+    projectBarEl.hidden = true;
+    projectTreeEl.innerHTML = '';
+    return;
+  }
+  projectBarEl.hidden = false;
+  projectNameEl.textContent = activeProject.name;
+
+  const tbSet = new Set(activeProject.testbenches);
+  const ordered = [
+    ...activeProject.testbenches,
+    ...activeProject.modules.filter((m) => !tbSet.has(m)),
+  ];
+  if (!ordered.includes(activeProject.manifest.top)) {
+    ordered.push(activeProject.manifest.top);
+  }
+
+  projectRootEl.innerHTML = '';
+  for (const m of ordered) {
+    const opt = document.createElement('option');
+    opt.value = m;
+    opt.textContent = tbSet.has(m) ? `${m} (tb)` : m;
+    projectRootEl.appendChild(opt);
+  }
+  projectRootEl.value = activeProject.selectedRoot;
+  renderProjectTree();
+}
+
+function openLoadedProject(proj: LoadedProject): void {
+  activeProject = proj;
+  editor.setValue(proj.files.get(proj.activeFile) ?? '');
+  renderProjectBar();
+  run();
+}
+
+function closeProject(rerun = true): void {
+  if (!activeProject) return;
+  activeProject = null;
+  renderProjectBar();
+  if (rerun) run();
+}
+
+projectRootEl.addEventListener('change', () => {
+  if (!activeProject) return;
+  activeProject.selectedRoot = projectRootEl.value;
+  run();
+});
+closeProjectBtn.addEventListener('click', () => closeProject(true));
+
 /* ---------- live lint ---------- */
 let lintTimer: ReturnType<typeof setTimeout> | undefined;
 editor.onChange(() => {
+  syncActiveProjectFile();
   clearTimeout(lintTimer);
   lintTimer = setTimeout(() => {
+    if (
+      activeProject &&
+      (/\.(vh|svh)$/i.test(activeProject.activeFile) ||
+        activeProject.activeFile === 'owaveform.json')
+    ) {
+      editor.setDiagnostics([]);
+      return;
+    }
     try {
       parse(preprocess(editor.getValue()).source);
       editor.setDiagnostics([]);
@@ -166,17 +315,144 @@ editor.onChange(() => {
 });
 
 /* ---------- run ---------- */
-function run(): void {
+function displaySimResult(
+  design: ReturnType<typeof elaborate>,
+  sim: ReturnType<typeof simulate>,
+  cycles: number,
+  saveSingleSession: boolean,
+): void {
+  const rest = design.order.filter(
+    (n) => n !== sim.clkName && n !== sim.rstName && !sim.inputs.includes(n),
+  );
+  const names = [sim.clkName, sim.rstName, ...sim.inputs, ...rest].filter((n): n is string =>
+    Boolean(n),
+  );
+  const sigs: WaveSignal[] = names.map((n) => ({
+    name: n,
+    width: design.signals.get(n)!.width,
+    lsb: design.signals.get(n)!.lsb,
+    isClk: n === sim.clkName,
+  }));
+  lastSim = {
+    changes: sim.changes,
+    steps: sim.steps,
+    output: sim.output,
+    endTime: sim.endTime,
+    finished: sim.finished,
+  };
+  setView('wave');
+  waveView.setData({ changes: sim.changes, steps: sim.steps, timeAxis: 'cycles' }, sigs);
+  if (sim.output.length) {
+    consoleEl.textContent = sim.output.join('\n');
+    consoleEl.insertAdjacentHTML('afterbegin', '<span class="consoleHead">CONSOLE</span>');
+    consoleEl.className = 'show';
+  } else {
+    consoleEl.className = '';
+    consoleEl.textContent = '';
+  }
+  const w = sim.warnings.length ? ' — ' + sim.warnings[0] : '';
+  // when $finish ends the run before the CYCLES bound, say so — otherwise a
+  // large CYCLES value looks broken when the window stays short
+  const span =
+    sim.finished && sim.endTime < 2 * cycles ? `$finish @ t=${sim.endTime}` : `${cycles} cyc`;
+  setStatus(
+    `${design.name}: ${names.length} sigs, ${span}${w}`,
+    sim.warnings.length ? 'err' : 'ok',
+  );
+  if (saveSingleSession) autosave();
+}
+
+function runProject(cycles: number): void {
+  if (!activeProject) return;
+  syncActiveProjectFile();
   errEl.className = '';
   errEl.textContent = '';
+  errEl.onclick = null;
+
+  try {
+    let manifest: ProjectManifest = activeProject.manifest;
+    if (activeProject.hasManifest) {
+      const raw = activeProject.files.get('owaveform.json');
+      if (raw !== undefined) {
+        manifest = parseManifest(raw);
+        activeProject.manifest = manifest;
+      }
+    }
+    const effectiveManifest: ProjectManifest = {
+      ...manifest,
+      top: activeProject.selectedRoot || manifest.top,
+    };
+    const res = simulateProject(
+      { manifest: effectiveManifest, files: activeProject.files },
+      { top: effectiveManifest.top, sim: { cycles, resetCycles: 2, maxTime: 2 * cycles } },
+    );
+    editor.setDiagnostics([]);
+    displaySimResult(res.compiled.design, res.sim, cycles, false);
+  } catch (err: any) {
+    lastSim = null;
+    if (err instanceof ProjectError) {
+      const loc = err.file
+        ? `${err.file}${err.line ? `:${err.line}${err.column ? `:${err.column}` : ''}` : ''}\n`
+        : '';
+      errEl.textContent = loc + err.message;
+      errEl.className = 'show';
+      setView('code');
+      setStatus(err.code === 'PARSE_ERROR' ? 'PARSE ERROR' : 'PROJECT ERROR', 'err');
+      if (err.file) {
+        const targetFile = err.file;
+        const targetLine = err.line ?? 1;
+        const targetCol = err.column ?? 1;
+        if (targetFile === activeProject.activeFile && err.line) {
+          editor.setDiagnostics([
+            {
+              line: targetLine,
+              column: targetCol,
+              endLine: targetLine,
+              endColumn: targetCol + 1,
+              message: err.message,
+            },
+          ]);
+        }
+        errEl.onclick = () => {
+          if (activeProject?.files.has(targetFile) && activeProject.activeFile !== targetFile) {
+            selectProjectFile(targetFile);
+          }
+          editor.focusLine(targetLine, targetCol);
+        };
+      }
+      return;
+    }
+    errEl.textContent = 'elaboration/simulation error:\n' + err.message;
+    errEl.className = 'show';
+    setView('code');
+    setStatus('SIM ERROR', 'err');
+  }
+}
+
+function run(): void {
+  const cycles = Math.max(
+    1,
+    Math.min(
+      4000,
+      parseInt((document.getElementById('cycles') as HTMLInputElement).value, 10) || 96,
+    ),
+  );
+  if (activeProject) {
+    runProject(cycles);
+    return;
+  }
+
+  errEl.className = '';
+  errEl.textContent = '';
+  errEl.onclick = null;
   let ast;
   try {
-    // \`include resolves to nothing in the browser: paste all files into the
-    // buffer — their \`defines apply globally (preprocess keeps line numbers)
+    // single-file mode: `include resolves to nothing unless opened as a project
     const pre = preprocess(editor.getValue());
     ast = parse(pre.source);
     editor.setDiagnostics([]);
   } catch (err: any) {
+    lastSim = null;
     const loc = err.location
       ? ` (line ${err.location.start.line}, col ${err.location.start.column})`
       : '';
@@ -200,49 +476,12 @@ function run(): void {
   }
   try {
     const design = elaborate(ast);
-    const cycles = Math.max(
-      1,
-      Math.min(
-        4000,
-        parseInt((document.getElementById('cycles') as HTMLInputElement).value, 10) || 96,
-      ),
-    );
     // maxTime makes CYCLES bound testbench-mode runs too (one cycle = two time
     // units, matching auto mode); $finish still ends the run earlier
     const sim = simulate(design, { cycles, resetCycles: 2, maxTime: 2 * cycles });
-    const rest = design.order.filter(
-      (n) => n !== sim.clkName && n !== sim.rstName && !sim.inputs.includes(n),
-    );
-    const names = [sim.clkName, sim.rstName, ...sim.inputs, ...rest].filter((n): n is string =>
-      Boolean(n),
-    );
-    const sigs: WaveSignal[] = names.map((n) => ({
-      name: n,
-      width: design.signals.get(n)!.width,
-      lsb: design.signals.get(n)!.lsb,
-      isClk: n === sim.clkName,
-    }));
-    setView('wave');
-    waveView.setData({ changes: sim.changes, steps: sim.steps, timeAxis: 'cycles' }, sigs);
-    if (sim.output.length) {
-      consoleEl.textContent = sim.output.join('\n');
-      consoleEl.insertAdjacentHTML('afterbegin', '<span class="consoleHead">CONSOLE</span>');
-      consoleEl.className = 'show';
-    } else {
-      consoleEl.className = '';
-      consoleEl.textContent = '';
-    }
-    const w = sim.warnings.length ? ' — ' + sim.warnings[0] : '';
-    // when $finish ends the run before the CYCLES bound, say so — otherwise a
-    // large CYCLES value looks broken when the window stays short
-    const span =
-      sim.finished && sim.endTime < 2 * cycles ? `$finish @ t=${sim.endTime}` : `${cycles} cyc`;
-    setStatus(
-      `${design.name}: ${names.length} sigs, ${span}${w}`,
-      sim.warnings.length ? 'err' : 'ok',
-    );
-    autosave();
+    displaySimResult(design, sim, cycles, true);
   } catch (err: any) {
+    lastSim = null;
     errEl.textContent = 'elaboration/simulation error:\n' + err.message;
     errEl.className = 'show';
     setView('code');
@@ -261,6 +500,7 @@ examplesEl.innerHTML =
 examplesEl.addEventListener('change', () => {
   const ex = EXAMPLES[Number(examplesEl.value)];
   if (!ex) return;
+  closeProject(false);
   editor.setValue(ex.source);
   run();
   examplesEl.value = '';
@@ -293,6 +533,7 @@ waveView.onSessionChange = () => {
 };
 
 function restoreSession(s: SessionFile): void {
+  closeProject(false);
   editor.setValue(s.source);
   run();
   waveView.setSession(s.session);
@@ -326,7 +567,15 @@ document.getElementById('share')!.addEventListener('click', () => {
   }
 });
 
-/* ---------- open VCD or session ---------- */
+/* ---------- open VCD, session, Verilog, folder, or ZIP ---------- */
+function showLoadError(err: unknown): void {
+  const msg = err instanceof Error ? err.message : String(err);
+  errEl.textContent = msg;
+  errEl.className = 'show';
+  setView('code');
+  setStatus('LOAD ERROR', 'err');
+}
+
 function displayVcd(name: string, doc: VcdDoc): void {
   errEl.className = '';
   errEl.textContent = '';
@@ -358,6 +607,25 @@ function displayVcd(name: string, doc: VcdDoc): void {
 }
 
 async function openFile(file: File): Promise<void> {
+  if (/\.zip$/i.test(file.name)) {
+    try {
+      setStatus(`opening ${file.name}…`);
+      openLoadedProject(await loadProjectFromZip(await file.arrayBuffer(), file.name));
+    } catch (err) {
+      showLoadError(err);
+    }
+    return;
+  }
+  if (/\.(v|sv|vh|svh)$/i.test(file.name)) {
+    try {
+      closeProject(false);
+      editor.setValue(await file.text());
+      run();
+    } catch (err) {
+      showLoadError(err);
+    }
+    return;
+  }
   if (file.name.endsWith('.json')) {
     try {
       const s = JSON.parse(await file.text()) as SessionFile;
@@ -387,18 +655,72 @@ async function openFile(file: File): Promise<void> {
   displayVcd(file.name, parser.end());
 }
 
+async function openFiles(files: FileList | File[]): Promise<void> {
+  const arr = Array.from(files);
+  if (arr.length === 0) return;
+  if (arr.length === 1) {
+    await openFile(arr[0]);
+    return;
+  }
+  try {
+    openLoadedProject(await loadProjectFromFileList(arr));
+  } catch (err) {
+    showLoadError(err);
+  }
+}
+
 const vcdInput = document.getElementById('vcdFile') as HTMLInputElement;
 document.getElementById('openVcd')!.addEventListener('click', () => vcdInput.click());
 vcdInput.addEventListener('change', () => {
-  if (vcdInput.files?.[0]) void openFile(vcdInput.files[0]);
+  if (vcdInput.files?.length) void openFiles(vcdInput.files);
   vcdInput.value = '';
 });
-const wavePaneEl = document.getElementById('wavePane')!;
-wavePaneEl.addEventListener('dragover', (e) => e.preventDefault());
-wavePaneEl.addEventListener('drop', (e) => {
+
+const openFolderBtn = document.getElementById('openFolder')!;
+const folderInput = document.getElementById('folderInput') as HTMLInputElement;
+openFolderBtn.addEventListener('click', () => {
+  const picker = (window as unknown as { showDirectoryPicker?: () => Promise<any> })
+    .showDirectoryPicker;
+  if (typeof picker === 'function') {
+    picker()
+      .then((dirHandle) => loadProjectFromDirectoryHandle(dirHandle))
+      .then((proj) => openLoadedProject(proj))
+      .catch((err: any) => {
+        if (err?.name === 'AbortError') return;
+        showLoadError(err);
+      });
+    return;
+  }
+  folderInput.click();
+});
+folderInput.addEventListener('change', () => {
+  if (!folderInput.files?.length) return;
+  loadProjectFromFileList(folderInput.files)
+    .then((proj) => openLoadedProject(proj))
+    .catch((err) => showLoadError(err));
+  folderInput.value = '';
+});
+
+const mainEl = document.querySelector('main')!;
+mainEl.addEventListener('dragover', (e) => e.preventDefault());
+mainEl.addEventListener('drop', (e) => {
   e.preventDefault();
-  const f = e.dataTransfer?.files?.[0];
-  if (f) void openFile(f);
+  const dt = e.dataTransfer;
+  if (!dt) return;
+  void (async () => {
+    try {
+      const folderProj = await loadProjectFromDataTransfer(dt);
+      if (folderProj) {
+        openLoadedProject(folderProj);
+        return;
+      }
+      if (dt.files?.length) {
+        await openFiles(dt.files);
+      }
+    } catch (err) {
+      showLoadError(err);
+    }
+  })();
 });
 
 /* ---------- test hooks (jsdom cannot drive file inputs or CM) ---------- */
@@ -410,6 +732,13 @@ hooks.__owaveformOpenVcdText = (name: string, text: string) => {
 };
 hooks.__owaveformSetSource = (text: string) => editor.setValue(text);
 hooks.__owaveformGetSource = () => editor.getValue();
+hooks.__owaveformOpenProjectFiles = (files: Record<string, string>, name?: string) => {
+  openLoadedProject(buildLoadedProject(new Map(Object.entries(files)), name));
+};
+hooks.__owaveformOpenZip = async (data: ArrayBuffer | Uint8Array, name?: string) => {
+  openLoadedProject(await loadProjectFromZip(data, name));
+};
+hooks.__owaveformGetLastSim = () => lastSim;
 
 /* ---------- pane resize ---------- */
 const dragbar = document.getElementById('dragbar')!,

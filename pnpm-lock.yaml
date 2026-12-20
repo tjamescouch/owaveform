@@ -47,6 +47,9 @@ importers:
       '@owaveform/kernel':
         specifier: workspace:*
         version: link:../kernel
+      '@owaveform/project':
+        specifier: workspace:*
+        version: link:../project
       '@owaveform/vcd':
         specifier: workspace:^
         version: link:../vcd
