@@ -6,7 +6,8 @@
  *   - Cell & logic-level resource counts
  *   - Fanout-aware net & cell delays (configurable Lattice ECP5-6 defaults)
  *   - Combinational cycle checks
- *   - Worst-case max-delay paths (setup slack, critical path hops, fmax)
+ *   - Worst-case max-delay paths (setup slack, critical path hops, fmax),
+ *     including half-cycle opposite-edge (`posedge <-> negedge`) paths (F211)
  *   - Best-case min-delay synchronous paths (hold slack)
  */
 import { SynthError } from './ir.js';
@@ -86,13 +87,15 @@ export interface TimingPath {
   dataArrivalPs: number;
   /** Endpoint setup time (0 for primary output endpoints) (ps). */
   setupPs: number;
-  /** Minimum clock period required by this path (`dataArrivalPs + setupPs`) (ps). */
+  /** Minimum clock period required by this path (`dataArrivalPs + setupPs`, doubled for opposite-edge half-cycle paths) (ps). */
   requiredPeriodPs: number;
-  /** Setup slack against `targetPeriodPs` (`targetPeriodPs - requiredPeriodPs`) (ps). */
+  /** Setup slack against the path's available clock budget (`targetPeriodPs - requiredPeriodPs` for full-cycle, `targetPeriodPs / 2 - (dataArrivalPs + setupPs)` for half-cycle) (ps). */
   slackPs: number;
   /** Number of combinational cells (LUT4 / MULT18X18D) along the path. */
   logicLevels: number;
   hops: TimingHop[];
+  /** True when launch and capture sequential elements use opposite edges of the same clock. */
+  halfCycle?: boolean;
 }
 
 export interface HoldCheck {
@@ -192,6 +195,8 @@ interface StartDriver {
   kind: 'input' | 'ff' | 'bram';
   cellDelayPs: number;
   isReg: boolean;
+  edge?: 'posedge' | 'negedge';
+  clk?: BitId;
 }
 
 export function analyzeTiming(m: MappedNetlist, opts: TimingOptions = {}): TimingReport {
@@ -240,12 +245,24 @@ export function analyzeTiming(m: MappedNetlist, opts: TimingOptions = {}): Timin
     }
   }
   for (const f of m.ffs) {
-    startDrivers.set(f.q, { kind: 'ff', cellDelayPs: model.ffClkToQPs, isReg: true });
+    startDrivers.set(f.q, {
+      kind: 'ff',
+      cellDelayPs: model.ffClkToQPs,
+      isReg: true,
+      edge: f.edge,
+      clk: f.clk,
+    });
   }
   for (const r of m.brams) {
     for (const b of r.do) {
       if (b > 1) {
-        startDrivers.set(b, { kind: 'bram', cellDelayPs: model.bramClkToOutPs, isReg: true });
+        startDrivers.set(b, {
+          kind: 'bram',
+          cellDelayPs: model.bramClkToOutPs,
+          isReg: true,
+          edge: r.edge,
+          clk: r.clk,
+        });
       }
     }
   }
@@ -294,9 +311,6 @@ export function analyzeTiming(m: MappedNetlist, opts: TimingOptions = {}): Timin
   };
   for (const b of combDrivers.keys()) dfs(b);
 
-  // Run DAG propagation twice:
-  //   Pass A (`allStarts`): all startpoints (primary inputs + FFs + BRAMs)
-  //   Pass B (`regOnly`):   synchronous register/BRAM startpoints only (for exact reg2reg fmax & hold)
   interface PropTable {
     active: Uint8Array;
     maxLoadArr: Float64Array;
@@ -308,7 +322,7 @@ export function analyzeTiming(m: MappedNetlist, opts: TimingOptions = {}): Timin
     minStartBit: Int32Array;
   }
 
-  const propagate = (regOnly: boolean): PropTable => {
+  const propagate = (filter: 'all' | 'reg' | 'posedge' | 'negedge'): PropTable => {
     const active = new Uint8Array(m.nBits);
     const maxPinArr = new Float64Array(m.nBits);
     const maxLoadArr = new Float64Array(m.nBits);
@@ -319,7 +333,9 @@ export function analyzeTiming(m: MappedNetlist, opts: TimingOptions = {}): Timin
     const minStartBit = new Int32Array(m.nBits).fill(-1);
 
     for (const [b, sd] of startDrivers) {
-      if (regOnly && !sd.isReg) continue;
+      if (filter === 'reg' && !sd.isReg) continue;
+      if (filter === 'posedge' && (!sd.isReg || sd.edge !== 'posedge')) continue;
+      if (filter === 'negedge' && (!sd.isReg || sd.edge !== 'negedge')) continue;
       active[b] = 1;
       const w = wireDelayPs(fanout[b], model);
       maxPinArr[b] = sd.cellDelayPs;
@@ -377,8 +393,10 @@ export function analyzeTiming(m: MappedNetlist, opts: TimingOptions = {}): Timin
     };
   };
 
-  const allTab = propagate(false);
-  const regTab = propagate(true);
+  const allTab = propagate('all');
+  const regTab = propagate('reg');
+  const posRegTab = propagate('posedge');
+  const negRegTab = propagate('negedge');
 
   let maxLogicLevels = 0;
   for (let b = 2; b < m.nBits; b++) {
@@ -434,39 +452,64 @@ export function analyzeTiming(m: MappedNetlist, opts: TimingOptions = {}): Timin
   const recordSyncEndpoint = (
     dBit: BitId,
     endpointLabel: string,
+    captureEdge: 'posedge' | 'negedge',
+    captureClk: BitId,
     setupPs: number,
     holdPs: number,
   ): void => {
     if (dBit <= 1) return;
-    // 1. Register-to-register path (if reachable from a register/BRAM)
-    if (regTab.active[dBit]) {
-      const arr = regTab.maxLoadArr[dBit];
-      const req = arr + setupPs;
-      const sb = regTab.startBit[dBit];
-      allPaths.push({
+    // 1. Register-to-register paths: evaluate same-edge (full-cycle) and opposite-edge (half-cycle, F211)
+    const candidates: { tab: PropTable; halfCycle: boolean }[] = [
+      { tab: captureEdge === 'posedge' ? posRegTab : negRegTab, halfCycle: false },
+      { tab: captureEdge === 'posedge' ? negRegTab : posRegTab, halfCycle: true },
+    ];
+    let bestPath: TimingPath | null = null;
+    for (const { tab, halfCycle: oppEdge } of candidates) {
+      if (!tab.active[dBit]) continue;
+      const sb = tab.startBit[dBit];
+      const sd = startDrivers.get(sb);
+      const isHalfCycle = oppEdge && sd?.clk === captureClk;
+      const arr = tab.maxLoadArr[dBit];
+      const rawReq = arr + setupPs;
+      const req = isHalfCycle ? 2 * rawReq : rawReq;
+      const budget = isHalfCycle ? Math.floor(targetPeriodPs / 2) : targetPeriodPs;
+      const slackPs = budget - rawReq;
+      const cand: TimingPath = {
         category: 'reg2reg',
         startpoint: labelOf(sb),
         endpoint: endpointLabel,
         dataArrivalPs: arr,
         setupPs,
         requiredPeriodPs: req,
-        slackPs: targetPeriodPs - req,
-        logicLevels: regTab.maxLevels[dBit],
-        hops: buildHops(regTab, dBit, endpointLabel, false),
-      });
+        slackPs,
+        logicLevels: tab.maxLevels[dBit],
+        hops: buildHops(tab, dBit, endpointLabel, false),
+        ...(isHalfCycle ? { halfCycle: true } : {}),
+      };
+      if (
+        !bestPath ||
+        cand.slackPs < bestPath.slackPs ||
+        (cand.slackPs === bestPath.slackPs && cand.requiredPeriodPs > bestPath.requiredPeriodPs)
+      ) {
+        bestPath = cand;
+      }
 
-      const minArr = regTab.minLoadArr[dBit];
+      const minSb = tab.minStartBit[dBit];
+      const minSd = startDrivers.get(minSb);
+      const minHalf = oppEdge && minSd?.clk === captureClk;
+      const minArr = tab.minLoadArr[dBit] + (minHalf ? Math.floor(targetPeriodPs / 2) : 0);
       const holdSlack = minArr - holdPs;
       if (!worstHold || holdSlack < worstHold.slackPs) {
         worstHold = {
-          startpoint: labelOf(regTab.minStartBit[dBit]),
+          startpoint: labelOf(minSb),
           endpoint: endpointLabel,
-          minArrivalPs: minArr,
+          minArrivalPs: tab.minLoadArr[dBit],
           holdPs,
           slackPs: holdSlack,
         };
       }
     }
+    if (bestPath) allPaths.push(bestPath);
 
     // 2. Overall worst path into this endpoint if it originates at a primary input
     if (allTab.active[dBit]) {
@@ -491,21 +534,21 @@ export function analyzeTiming(m: MappedNetlist, opts: TimingOptions = {}): Timin
   };
 
   m.ffs.forEach((f) => {
-    recordSyncEndpoint(f.d, labelOf(f.q), model.ffSetupPs, model.ffHoldPs);
+    recordSyncEndpoint(f.d, labelOf(f.q), f.edge, f.clk, model.ffSetupPs, model.ffHoldPs);
   });
 
   m.brams.forEach((r, k) => {
     const base = `ram${k}`;
-    recordSyncEndpoint(r.we, `${base}.we`, model.bramSetupPs, model.bramHoldPs);
-    recordSyncEndpoint(r.re, `${base}.re`, model.bramSetupPs, model.bramHoldPs);
+    recordSyncEndpoint(r.we, `${base}.we`, r.edge, r.clk, model.bramSetupPs, model.bramHoldPs);
+    recordSyncEndpoint(r.re, `${base}.re`, r.edge, r.clk, model.bramSetupPs, model.bramHoldPs);
     r.wa.forEach((b, i) =>
-      recordSyncEndpoint(b, `${base}.wa[${i}]`, model.bramSetupPs, model.bramHoldPs),
+      recordSyncEndpoint(b, `${base}.wa[${i}]`, r.edge, r.clk, model.bramSetupPs, model.bramHoldPs),
     );
     r.di.forEach((b, i) =>
-      recordSyncEndpoint(b, `${base}.di[${i}]`, model.bramSetupPs, model.bramHoldPs),
+      recordSyncEndpoint(b, `${base}.di[${i}]`, r.edge, r.clk, model.bramSetupPs, model.bramHoldPs),
     );
     r.ra.forEach((b, i) =>
-      recordSyncEndpoint(b, `${base}.ra[${i}]`, model.bramSetupPs, model.bramHoldPs),
+      recordSyncEndpoint(b, `${base}.ra[${i}]`, r.edge, r.clk, model.bramSetupPs, model.bramHoldPs),
     );
   });
 

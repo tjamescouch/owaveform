@@ -19,7 +19,7 @@ import {
   type TimedSimOptions,
   type TimedSimResult,
 } from './timed-sim.js';
-import { analyzeTiming, type TimingModel, type TimingReport } from './timing.js';
+import { analyzeTiming, ECP5_TIMING_MODEL, type TimingModel, type TimingReport } from './timing.js';
 
 export interface ExtractedTestbenchDut {
   /** Instance name inside the testbench (`dut`, `uut`). */
@@ -321,17 +321,71 @@ export function extractTestbenchDut(
     }
 
     const tickPs = detectTickScalePs(mapped, cand.inst, sim, periodPs);
+    const effModel: TimingModel = { ...ECP5_TIMING_MODEL, ...(opts.model ?? {}) };
+    const launchDelayPs = Math.min(
+      effModel.ffClkToQPs + effModel.wireBasePs,
+      Math.floor(periodPs / 2),
+    );
+
+    // F216: identify active clock-edge timestamps so testbench inputs driven via
+    // `always @(posedge clk) d <= ...` receive a realistic flop clk-to-Q offset
+    // instead of transitioning on the exact picosecond of the capture clock edge.
+    const clkEdgesByBit = new Map<number, { pos: boolean; neg: boolean }>();
+    for (const f of mapped.ffs) {
+      const cur = clkEdgesByBit.get(f.clk) ?? { pos: false, neg: false };
+      if (f.edge === 'posedge') cur.pos = true;
+      else cur.neg = true;
+      clkEdgesByBit.set(f.clk, cur);
+    }
+    for (const r of mapped.brams) {
+      const cur = clkEdgesByBit.get(r.clk) ?? { pos: false, neg: false };
+      if (r.edge === 'posedge') cur.pos = true;
+      else cur.neg = true;
+      clkEdgesByBit.set(r.clk, cur);
+    }
+    const clkPortNames = new Set<string>();
+    const activeClkTimesPs = new Set<number>();
+    for (const p of mapped.ports) {
+      if (p.dir !== 'input' || p.width !== 1) continue;
+      const bit = (mapped.portBits.get(p.name) ?? [])[0];
+      const pol = bit !== undefined ? clkEdgesByBit.get(bit) : undefined;
+      if (!pol) continue;
+      clkPortNames.add(p.name);
+      const ch = sim.changes.get(`${cand.inst}.${p.name}`) ?? [];
+      let prevVal: number | null = null;
+      let prevX = 1;
+      for (const [t, v, x = 0] of ch) {
+        const nv = v & 1;
+        const nx = x & 1;
+        if (t > 0 && prevVal !== null) {
+          const isPos =
+            pol.pos && prevVal !== 1 && (nv === 1 || nx === 1) && !(prevX === 1 && nx === 1);
+          const isNeg =
+            pol.neg && prevVal !== 0 && (nv === 0 || nx === 1) && !(prevX === 1 && nx === 1);
+          if (isPos || isNeg) activeClkTimesPs.add(Math.round(t * tickPs));
+        }
+        prevVal = nv;
+        prevX = nx;
+      }
+    }
+
     const stimulus: Record<string, StimulusPoint[]> = {};
     for (const p of mapped.ports) {
       if (p.dir !== 'input') continue;
+      const isClk = clkPortNames.has(p.name);
       const ch = sim.changes.get(`${cand.inst}.${p.name}`) ?? [];
-      stimulus[p.name] = ch.map(([t, value, xmask = 0, wideVal, wideX]) => ({
-        timePs: Math.round(t * tickPs),
-        value,
-        xmask,
-        ...(wideVal !== undefined ? { wideVal } : {}),
-        ...(wideX !== undefined ? { wideX } : {}),
-      }));
+      stimulus[p.name] = ch.map(([t, value, xmask = 0, wideVal, wideX]) => {
+        const rawPs = Math.round(t * tickPs);
+        const shift = !isClk && rawPs > 0 && activeClkTimesPs.has(rawPs);
+        return {
+          timePs: shift ? rawPs + launchDelayPs : rawPs,
+          ...(shift ? { clkEdgeBasePs: rawPs } : {}),
+          value,
+          xmask,
+          ...(wideVal !== undefined ? { wideVal } : {}),
+          ...(wideX !== undefined ? { wideX } : {}),
+        };
+      });
     }
 
     // Add one extra `periodPs` tail so the final combinational/clocked transition settles
@@ -364,13 +418,24 @@ export function simulateExtractedDutTimed(
   const basePeriodPs = Math.max(1, extracted.sta.targetPeriodPs);
   const periodPs = Math.max(10, Math.round(opts.periodPs ?? basePeriodPs));
   const scale = periodPs / basePeriodPs;
+  const effModel: TimingModel = { ...extracted.sta.model, ...(opts.model ?? {}) };
+  const launchDelayPs = Math.min(
+    effModel.ffClkToQPs + effModel.wireBasePs,
+    Math.floor(periodPs / 2),
+  );
   const stimulus: Record<string, StimulusPoint[]> =
-    scale === 1
+    scale === 1 && !opts.model
       ? extracted.stimulus
       : Object.fromEntries(
           Object.entries(extracted.stimulus).map(([port, pts]) => [
             port,
-            pts.map((pt) => ({ ...pt, timePs: Math.round(pt.timePs * scale) })),
+            pts.map((pt) => {
+              if (pt.clkEdgeBasePs !== undefined) {
+                const basePs = Math.round(pt.clkEdgeBasePs * scale);
+                return { ...pt, timePs: basePs + launchDelayPs, clkEdgeBasePs: basePs };
+              }
+              return { ...pt, timePs: Math.round(pt.timePs * scale) };
+            }),
           ]),
         );
   const maxTimePs =

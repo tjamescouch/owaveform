@@ -221,4 +221,35 @@ describe('testbench-driven DUT extraction and picosecond gate timing', () => {
     const accTrace = timedFast.changes.get('dut.acc')!;
     expect(accTrace.some(([, , x]) => (x ?? 0) !== 0)).toBe(true);
   });
+
+  it('offsets testbench DUT inputs driven on @(posedge clk) so capture flops count cleanly without setup violations (F216)', () => {
+    const src = `
+      module dff4(input clk, input [3:0] d, output reg [3:0] q);
+        always @(posedge clk) q <= d;
+      endmodule
+
+      module dff4_tb;
+        reg clk = 0;
+        reg [3:0] d = 0;
+        wire [3:0] q;
+        dff4 dut (.clk(clk), .d(d), .q(q));
+        always #5 clk = ~clk;
+        always @(posedge clk) d <= d + 4'd1;
+        initial #100 $finish;
+      endmodule
+    `;
+    const ast = parse(src);
+    const tbDesign = elaborate(ast, 'dff4_tb');
+    const sim = simulate(tbDesign);
+    const extracted = extractTestbenchDut(ast, tbDesign, sim, { periodPs: 10_000 })!;
+    expect(extracted).not.toBeNull();
+
+    const timed = simulateExtractedDutTimed(extracted);
+    expect(timed.violations).toEqual([]);
+    const qCh = timed.changes.get('dut.q')!;
+    // 1st edge at 5 ns captures initial d=0; 2nd edge at 15 ns captures 1; 3rd at 25 ns captures 2; 4th at 35 ns captures 3
+    expect(valueAt(qCh, 18_000)).toBe(1);
+    expect(valueAt(qCh, 28_000)).toBe(2);
+    expect(valueAt(qCh, 38_000)).toBe(3);
+  });
 });
