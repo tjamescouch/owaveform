@@ -38,3 +38,9 @@ export {
   type TimedSimResult,
   type TimingViolation,
 } from './timed-sim.js';
+export {
+  extractTestbenchDut,
+  simulateExtractedDutTimed,
+  type ExtractDutOptions,
+  type ExtractedTestbenchDut,
+} from './tb-extract.js';
