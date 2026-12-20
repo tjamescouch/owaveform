@@ -18,6 +18,7 @@
     "@codemirror/view": "^6.43.6",
     "@owaveform/grammar": "workspace:*",
     "@owaveform/kernel": "workspace:*",
+    "@owaveform/project": "workspace:*",
     "@owaveform/vcd": "workspace:^",
     "@owaveform/wave-view": "workspace:*",
     "codemirror": "^6.0.2",

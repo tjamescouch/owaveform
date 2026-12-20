@@ -19,9 +19,12 @@
         verilog subset &middot; peggy-generated parser &middot; three.js raster
       </div>
       <div class="spacer"></div>
-      <div id="tabs" role="group" aria-label="What fills the screen">
+      <div id="tabs" role="group" aria-label="View mode">
         <button type="button" data-view="wave">WAVE</button>
         <button type="button" data-view="code">CODE</button>
+        <button type="button" data-view="split" title="Show code and waveform side by side">
+          SPLIT
+        </button>
       </div>
       <button id="run" title="Ctrl+Enter">RUN</button>
       <button
@@ -43,13 +46,31 @@
           <input id="cycles" type="number" min="1" max="4000" value="96" />
         </div>
         <button id="fit" class="ghost">FIT</button>
-        <button id="openVcd" class="ghost" title="VCD or session .json — or drop on the waveform">
+        <button
+          id="openFolder"
+          class="ghost"
+          title="Open a Verilog project folder (or drop a folder / .zip)"
+        >
+          FOLDER
+        </button>
+        <button
+          id="openVcd"
+          class="ghost"
+          title="Open .v/.sv, .zip project, .vcd, or session .json — or drop anywhere"
+        >
           OPEN
         </button>
         <button id="saveSession" class="ghost" title="download session sidecar JSON">SAVE</button>
-        <button id="share" class="ghost" title="copy URL with source embedded">SHARE</button>
+        <button
+          id="share"
+          class="ghost"
+          title="copy share link (max 8,192 chars) or download full project bundle"
+        >
+          SHARE
+        </button>
       </div>
-      <input id="vcdFile" type="file" accept=".vcd,.dump,.json" hidden />
+      <input id="vcdFile" type="file" multiple hidden />
+      <input id="folderInput" type="file" webkitdirectory directory multiple hidden />
       <div id="status"></div>
     </header>
     <main>
@@ -60,6 +81,15 @@
             >— hierarchy / params / case / @(*) / memories / functions / initial + #n /
             $display</span
           >
+        </div>
+        <div id="projectBar" hidden>
+          <div id="projectHead">
+            <span id="projectName"></span>
+            <label for="projectRoot">TOP</label>
+            <select id="projectRoot" aria-label="Top or testbench module"></select>
+            <button id="closeProject" type="button" class="ghost" title="Close project">×</button>
+          </div>
+          <div id="projectTree" role="tree" aria-label="Project files"></div>
         </div>
         <div id="editor" aria-label="Verilog source editor"></div>
         <pre id="console" aria-label="Simulation output"></pre>

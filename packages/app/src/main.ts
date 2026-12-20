@@ -1,11 +1,28 @@
 import './style.css';
 import { parse, preprocess, SyntaxError as ParseError } from '@owaveform/grammar';
-import { elaborate, simulate } from '@owaveform/kernel';
+import { elaborate, simulate, type Change } from '@owaveform/kernel';
+import {
+  createProjectBundle,
+  parseManifest,
+  ProjectError,
+  simulateProject,
+  type ProjectBundle,
+  type ProjectManifest,
+} from '@owaveform/project';
 import { WaveView, type WaveSession, type WaveSignal } from '@owaveform/wave-view';
 import { VcdParser, type VcdDoc } from '@owaveform/vcd';
 import { compressToEncodedURIComponent, decompressFromEncodedURIComponent } from 'lz-string';
 import { createEditor } from './editor.js';
 import { EXAMPLES } from './examples.js';
+import {
+  buildLoadedProject,
+  loadProjectFromBundle,
+  loadProjectFromDataTransfer,
+  loadProjectFromDirectoryHandle,
+  loadProjectFromFileList,
+  loadProjectFromZip,
+  type LoadedProject,
+} from './project-loader.js';
 
 const DEMO = `// WAVE/FORM demo — counter, gray encoder, tiny FSM, PWM.
 // clk & rst are driven automatically (rst high for 2 cycles).
@@ -35,12 +52,30 @@ endmodule
 `;
 
 const SESSION_KEY = 'owaveform:session';
+const MAX_SHARE_URL_CHARS = 8_192;
 
 const waveView = new WaveView(document.getElementById('wavePane')!);
 
 const errEl = document.getElementById('parseErr')!,
   consoleEl = document.getElementById('console')!,
   statusEl = document.getElementById('status')!;
+
+const projectBarEl = document.getElementById('projectBar')!,
+  projectNameEl = document.getElementById('projectName')!,
+  projectRootEl = document.getElementById('projectRoot') as HTMLSelectElement,
+  projectTreeEl = document.getElementById('projectTree')!,
+  closeProjectBtn = document.getElementById('closeProject')!;
+
+interface LastSimSnapshot {
+  changes: Map<string, Change[]>;
+  steps: number;
+  output: string[];
+  endTime: number;
+  finished: boolean;
+}
+
+let activeProject: LoadedProject | null = null;
+let lastSim: LastSimSnapshot | null = null;
 
 /* ---------- boot source: #src= fragment > saved session > demo ---------- */
 function initialSource(): string {
@@ -65,10 +100,21 @@ const editor = createEditor(document.getElementById('editor')!, initialSource(),
 // without this listener the previous design stays on screen no matter
 // what the new URL carries.
 window.addEventListener('hashchange', () => {
+  const projMatch = location.hash.match(/^#proj=(.+)$/);
+  if (projMatch) {
+    const raw = decompressFromEncodedURIComponent(projMatch[1]);
+    if (!raw) {
+      showLoadError(new Error('invalid or corrupted #proj= share link'));
+      return;
+    }
+    openBundlePayload(raw);
+    return;
+  }
   const m = location.hash.match(/^#src=(.+)$/);
   if (!m) return;
   const src = decompressFromEncodedURIComponent(m[1]);
   if (!src) return;
+  closeProject(false);
   editor.setValue(src);
   run();
 });
@@ -99,15 +145,18 @@ function setMenu(open: boolean): void {
   menuBtn.setAttribute('aria-expanded', String(open));
 }
 
-/** Which pane fills a phone's screen. Wide screens show both regardless. */
-function setView(view: 'wave' | 'code'): void {
-  document.body.dataset.view = view;
+type ViewMode = 'wave' | 'code' | 'split';
+
+/** Which pane(s) fill the screen: WAVE (default), CODE, or desktop SPLIT. */
+function setView(view: ViewMode): void {
+  const next: ViewMode = view === 'split' && phone.matches ? 'wave' : view;
+  document.body.dataset.view = next;
   document
     .querySelectorAll('#tabs button')
     .forEach((b) =>
-      b.setAttribute('aria-pressed', String((b as HTMLElement).dataset.view === view)),
+      b.setAttribute('aria-pressed', String((b as HTMLElement).dataset.view === next)),
     );
-  if (view === 'code') setFocus(false);
+  if (next === 'code') setFocus(false);
   waveView.resize();
 }
 
@@ -125,7 +174,7 @@ function setFocus(on: boolean): void {
 document
   .querySelectorAll('#tabs button')
   .forEach((b) =>
-    b.addEventListener('click', () => setView((b as HTMLElement).dataset.view as 'wave' | 'code')),
+    b.addEventListener('click', () => setView((b as HTMLElement).dataset.view as ViewMode)),
   );
 menuBtn.addEventListener('click', () => setMenu(!moreEl.classList.contains('open')));
 // a menu that did its job, or was tapped away from, closes
@@ -141,11 +190,147 @@ document.addEventListener('fullscreenchange', () => {
   if (!document.fullscreenElement) setFocus(false); // left with the system's back gesture
 });
 
+/* ---------- multi-file project panel ---------- */
+function syncActiveProjectFile(): void {
+  if (activeProject && activeProject.activeFile) {
+    activeProject.files.set(activeProject.activeFile, editor.getValue());
+  }
+}
+
+function selectProjectFile(path: string): void {
+  if (!activeProject || !activeProject.files.has(path)) return;
+  syncActiveProjectFile();
+  activeProject.activeFile = path;
+  editor.setValue(activeProject.files.get(path) ?? '');
+  editor.setDiagnostics([]);
+  renderProjectTree();
+}
+
+function renderProjectTree(): void {
+  if (!activeProject) {
+    projectTreeEl.innerHTML = '';
+    return;
+  }
+  projectTreeEl.innerHTML = '';
+  for (const entry of activeProject.tree) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'projFile' + (entry.path === activeProject.activeFile ? ' active' : '');
+    btn.setAttribute('role', 'treeitem');
+    btn.dataset.path = entry.path;
+
+    const pathSpan = document.createElement('span');
+    pathSpan.className = 'pfPath';
+    pathSpan.textContent = entry.path;
+    btn.appendChild(pathSpan);
+
+    if (entry.kind === 'include') {
+      const tag = document.createElement('span');
+      tag.className = 'pfTag inc';
+      tag.textContent = 'inc';
+      btn.appendChild(tag);
+    } else if (entry.kind === 'manifest') {
+      const tag = document.createElement('span');
+      tag.className = 'pfTag';
+      tag.textContent = 'json';
+      btn.appendChild(tag);
+    }
+
+    if (entry.modules.length) {
+      const mods = document.createElement('span');
+      mods.className = 'pfMods';
+      mods.textContent = entry.modules.join(', ');
+      btn.appendChild(mods);
+    }
+
+    btn.addEventListener('click', () => selectProjectFile(entry.path));
+    projectTreeEl.appendChild(btn);
+  }
+}
+
+function renderProjectBar(): void {
+  if (!activeProject) {
+    projectBarEl.hidden = true;
+    projectTreeEl.innerHTML = '';
+    return;
+  }
+  projectBarEl.hidden = false;
+  projectNameEl.textContent = activeProject.name;
+
+  const tbSet = new Set(activeProject.testbenches);
+  const ordered = [
+    ...activeProject.testbenches,
+    ...activeProject.modules.filter((m) => !tbSet.has(m)),
+  ];
+  if (!ordered.includes(activeProject.manifest.top)) {
+    ordered.push(activeProject.manifest.top);
+  }
+
+  projectRootEl.innerHTML = '';
+  for (const m of ordered) {
+    const opt = document.createElement('option');
+    opt.value = m;
+    opt.textContent = tbSet.has(m) ? `${m} (tb)` : m;
+    projectRootEl.appendChild(opt);
+  }
+  projectRootEl.value = activeProject.selectedRoot;
+  renderProjectTree();
+}
+
+function openLoadedProject(proj: LoadedProject, extraWarnings: string[] = []): void {
+  activeProject = proj;
+  editor.setValue(proj.files.get(proj.activeFile) ?? '');
+  renderProjectBar();
+  run();
+  if (extraWarnings.length) {
+    const warnText = 'bundle warning: ' + extraWarnings.join('; ');
+    setStatus(`${statusEl.textContent} — ${warnText}`, 'err');
+    if (!errEl.classList.contains('show')) {
+      errEl.textContent = warnText;
+      errEl.className = 'show';
+    }
+  }
+}
+
+function openBundlePayload(raw: string | unknown): string[] {
+  try {
+    const { project, warnings } = loadProjectFromBundle(raw);
+    openLoadedProject(project, warnings);
+    return warnings;
+  } catch (err) {
+    showLoadError(err);
+    return [];
+  }
+}
+
+function closeProject(rerun = true): void {
+  if (!activeProject) return;
+  activeProject = null;
+  renderProjectBar();
+  if (rerun) run();
+}
+
+projectRootEl.addEventListener('change', () => {
+  if (!activeProject) return;
+  activeProject.selectedRoot = projectRootEl.value;
+  run();
+});
+closeProjectBtn.addEventListener('click', () => closeProject(true));
+
 /* ---------- live lint ---------- */
 let lintTimer: ReturnType<typeof setTimeout> | undefined;
 editor.onChange(() => {
+  syncActiveProjectFile();
   clearTimeout(lintTimer);
   lintTimer = setTimeout(() => {
+    if (
+      activeProject &&
+      (/\.(vh|svh)$/i.test(activeProject.activeFile) ||
+        activeProject.activeFile === 'owaveform.json')
+    ) {
+      editor.setDiagnostics([]);
+      return;
+    }
     try {
       parse(preprocess(editor.getValue()).source);
       editor.setDiagnostics([]);
@@ -166,17 +351,144 @@ editor.onChange(() => {
 });
 
 /* ---------- run ---------- */
-function run(): void {
+function displaySimResult(
+  design: ReturnType<typeof elaborate>,
+  sim: ReturnType<typeof simulate>,
+  cycles: number,
+  saveSingleSession: boolean,
+): void {
+  const rest = design.order.filter(
+    (n) => n !== sim.clkName && n !== sim.rstName && !sim.inputs.includes(n),
+  );
+  const names = [sim.clkName, sim.rstName, ...sim.inputs, ...rest].filter((n): n is string =>
+    Boolean(n),
+  );
+  const sigs: WaveSignal[] = names.map((n) => ({
+    name: n,
+    width: design.signals.get(n)!.width,
+    lsb: design.signals.get(n)!.lsb,
+    isClk: n === sim.clkName,
+  }));
+  lastSim = {
+    changes: sim.changes,
+    steps: sim.steps,
+    output: sim.output,
+    endTime: sim.endTime,
+    finished: sim.finished,
+  };
+  setView(document.body.dataset.view === 'split' ? 'split' : 'wave');
+  waveView.setData({ changes: sim.changes, steps: sim.steps, timeAxis: 'cycles' }, sigs);
+  if (sim.output.length) {
+    consoleEl.textContent = sim.output.join('\n');
+    consoleEl.insertAdjacentHTML('afterbegin', '<span class="consoleHead">CONSOLE</span>');
+    consoleEl.className = 'show';
+  } else {
+    consoleEl.className = '';
+    consoleEl.textContent = '';
+  }
+  const w = sim.warnings.length ? ' — ' + sim.warnings[0] : '';
+  // when $finish ends the run before the CYCLES bound, say so — otherwise a
+  // large CYCLES value looks broken when the window stays short
+  const span =
+    sim.finished && sim.endTime < 2 * cycles ? `$finish @ t=${sim.endTime}` : `${cycles} cyc`;
+  setStatus(
+    `${design.name}: ${names.length} sigs, ${span}${w}`,
+    sim.warnings.length ? 'err' : 'ok',
+  );
+  if (saveSingleSession) autosave();
+}
+
+function runProject(cycles: number): void {
+  if (!activeProject) return;
+  syncActiveProjectFile();
   errEl.className = '';
   errEl.textContent = '';
+  errEl.onclick = null;
+
+  try {
+    let manifest: ProjectManifest = activeProject.manifest;
+    if (activeProject.hasManifest) {
+      const raw = activeProject.files.get('owaveform.json');
+      if (raw !== undefined) {
+        manifest = parseManifest(raw);
+        activeProject.manifest = manifest;
+      }
+    }
+    const effectiveManifest: ProjectManifest = {
+      ...manifest,
+      top: activeProject.selectedRoot || manifest.top,
+    };
+    const res = simulateProject(
+      { manifest: effectiveManifest, files: activeProject.files },
+      { top: effectiveManifest.top, sim: { cycles, resetCycles: 2, maxTime: 2 * cycles } },
+    );
+    editor.setDiagnostics([]);
+    displaySimResult(res.compiled.design, res.sim, cycles, false);
+  } catch (err: any) {
+    lastSim = null;
+    if (err instanceof ProjectError) {
+      const loc = err.file
+        ? `${err.file}${err.line ? `:${err.line}${err.column ? `:${err.column}` : ''}` : ''}\n`
+        : '';
+      errEl.textContent = loc + err.message;
+      errEl.className = 'show';
+      setView('code');
+      setStatus(err.code === 'PARSE_ERROR' ? 'PARSE ERROR' : 'PROJECT ERROR', 'err');
+      if (err.file) {
+        const targetFile = err.file;
+        const targetLine = err.line ?? 1;
+        const targetCol = err.column ?? 1;
+        if (targetFile === activeProject.activeFile && err.line) {
+          editor.setDiagnostics([
+            {
+              line: targetLine,
+              column: targetCol,
+              endLine: targetLine,
+              endColumn: targetCol + 1,
+              message: err.message,
+            },
+          ]);
+        }
+        errEl.onclick = () => {
+          if (activeProject?.files.has(targetFile) && activeProject.activeFile !== targetFile) {
+            selectProjectFile(targetFile);
+          }
+          editor.focusLine(targetLine, targetCol);
+        };
+      }
+      return;
+    }
+    errEl.textContent = 'elaboration/simulation error:\n' + err.message;
+    errEl.className = 'show';
+    setView('code');
+    setStatus('SIM ERROR', 'err');
+  }
+}
+
+function run(): void {
+  const cycles = Math.max(
+    1,
+    Math.min(
+      4000,
+      parseInt((document.getElementById('cycles') as HTMLInputElement).value, 10) || 96,
+    ),
+  );
+  if (activeProject) {
+    runProject(cycles);
+    return;
+  }
+
+  errEl.className = '';
+  errEl.textContent = '';
+  errEl.onclick = null;
   let ast;
   try {
-    // \`include resolves to nothing in the browser: paste all files into the
-    // buffer — their \`defines apply globally (preprocess keeps line numbers)
+    // single-file mode: `include resolves to nothing unless opened as a project
     const pre = preprocess(editor.getValue());
     ast = parse(pre.source);
     editor.setDiagnostics([]);
   } catch (err: any) {
+    lastSim = null;
     const loc = err.location
       ? ` (line ${err.location.start.line}, col ${err.location.start.column})`
       : '';
@@ -200,49 +512,12 @@ function run(): void {
   }
   try {
     const design = elaborate(ast);
-    const cycles = Math.max(
-      1,
-      Math.min(
-        4000,
-        parseInt((document.getElementById('cycles') as HTMLInputElement).value, 10) || 96,
-      ),
-    );
     // maxTime makes CYCLES bound testbench-mode runs too (one cycle = two time
     // units, matching auto mode); $finish still ends the run earlier
     const sim = simulate(design, { cycles, resetCycles: 2, maxTime: 2 * cycles });
-    const rest = design.order.filter(
-      (n) => n !== sim.clkName && n !== sim.rstName && !sim.inputs.includes(n),
-    );
-    const names = [sim.clkName, sim.rstName, ...sim.inputs, ...rest].filter((n): n is string =>
-      Boolean(n),
-    );
-    const sigs: WaveSignal[] = names.map((n) => ({
-      name: n,
-      width: design.signals.get(n)!.width,
-      lsb: design.signals.get(n)!.lsb,
-      isClk: n === sim.clkName,
-    }));
-    setView('wave');
-    waveView.setData({ changes: sim.changes, steps: sim.steps, timeAxis: 'cycles' }, sigs);
-    if (sim.output.length) {
-      consoleEl.textContent = sim.output.join('\n');
-      consoleEl.insertAdjacentHTML('afterbegin', '<span class="consoleHead">CONSOLE</span>');
-      consoleEl.className = 'show';
-    } else {
-      consoleEl.className = '';
-      consoleEl.textContent = '';
-    }
-    const w = sim.warnings.length ? ' — ' + sim.warnings[0] : '';
-    // when $finish ends the run before the CYCLES bound, say so — otherwise a
-    // large CYCLES value looks broken when the window stays short
-    const span =
-      sim.finished && sim.endTime < 2 * cycles ? `$finish @ t=${sim.endTime}` : `${cycles} cyc`;
-    setStatus(
-      `${design.name}: ${names.length} sigs, ${span}${w}`,
-      sim.warnings.length ? 'err' : 'ok',
-    );
-    autosave();
+    displaySimResult(design, sim, cycles, true);
   } catch (err: any) {
+    lastSim = null;
     errEl.textContent = 'elaboration/simulation error:\n' + err.message;
     errEl.className = 'show';
     setView('code');
@@ -261,6 +536,7 @@ examplesEl.innerHTML =
 examplesEl.addEventListener('change', () => {
   const ex = EXAMPLES[Number(examplesEl.value)];
   if (!ex) return;
+  closeProject(false);
   editor.setValue(ex.source);
   run();
   examplesEl.value = '';
@@ -293,6 +569,7 @@ waveView.onSessionChange = () => {
 };
 
 function restoreSession(s: SessionFile): void {
+  closeProject(false);
   editor.setValue(s.source);
   run();
   waveView.setSession(s.session);
@@ -310,14 +587,98 @@ document.getElementById('saveSession')!.addEventListener('click', () => {
   setStatus('session saved', 'ok');
 });
 
-/* ---------- share URL ---------- */
+/* ---------- share URL or downloadable project bundle ---------- */
+interface ShareProjectResult {
+  mode: 'url' | 'bundle';
+  bundle: ProjectBundle;
+  urlLength: number;
+  limit: number;
+  url?: string;
+  fileName?: string;
+  json?: string;
+}
+
+function buildProjectShare(): ShareProjectResult {
+  if (!activeProject) {
+    throw new Error('no active project to share');
+  }
+  syncActiveProjectFile();
+  const effectiveManifest: ProjectManifest = {
+    ...activeProject.manifest,
+    top: activeProject.selectedRoot || activeProject.manifest.top,
+  };
+  const { bundle } = createProjectBundle(
+    { manifest: effectiveManifest, files: activeProject.files },
+    { top: effectiveManifest.top, name: activeProject.name },
+  );
+  const json = JSON.stringify(bundle, null, 2);
+  const compactJson = JSON.stringify(bundle);
+  const base = `${location.origin}${location.pathname}`;
+  const url = `${base}#proj=${compressToEncodedURIComponent(compactJson)}`;
+  const safeName = (activeProject.name || effectiveManifest.top || 'project').replace(
+    /[^a-zA-Z0-9._-]+/g,
+    '-',
+  );
+  const fileName = `${safeName}.owave-project.json`;
+  if (url.length <= MAX_SHARE_URL_CHARS) {
+    return { mode: 'url', bundle, url, urlLength: url.length, limit: MAX_SHARE_URL_CHARS };
+  }
+  return {
+    mode: 'bundle',
+    bundle,
+    fileName,
+    json,
+    urlLength: url.length,
+    limit: MAX_SHARE_URL_CHARS,
+  };
+}
+
+function downloadTextFile(fileName: string, content: string): void {
+  const blob = new Blob([content], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = fileName;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
 document.getElementById('share')!.addEventListener('click', () => {
-  const src = editor.getValue();
-  if (src.length > 30_000) {
-    setStatus('source too large to share via URL (~30 KB max)', 'err');
+  if (activeProject) {
+    try {
+      const res = buildProjectShare();
+      const fileCount = Object.keys(res.bundle.files).length;
+      if (res.mode === 'url' && res.url) {
+        const done = () =>
+          setStatus(
+            `project link copied (${fileCount} files, ${res.urlLength}/${res.limit} chars)`,
+            'ok',
+          );
+        if (navigator.clipboard?.writeText) navigator.clipboard.writeText(res.url).then(done, done);
+        else {
+          history.replaceState(null, '', res.url);
+          done();
+        }
+      } else if (res.fileName && res.json) {
+        downloadTextFile(res.fileName, res.json);
+        setStatus(
+          `exceeds ${res.limit}-char URL limit (${res.urlLength} chars) — downloaded ${res.fileName} (${fileCount} files)`,
+          'ok',
+        );
+      }
+    } catch (err) {
+      showLoadError(err);
+    }
     return;
   }
+  const src = editor.getValue();
   const url = `${location.origin}${location.pathname}#src=${compressToEncodedURIComponent(src)}`;
+  if (url.length > MAX_SHARE_URL_CHARS) {
+    setStatus(
+      `source exceeds ${MAX_SHARE_URL_CHARS}-char URL limit (${url.length} chars) — use SAVE instead`,
+      'err',
+    );
+    return;
+  }
   const done = () => setStatus('share URL copied to clipboard', 'ok');
   if (navigator.clipboard?.writeText) navigator.clipboard.writeText(url).then(done, done);
   else {
@@ -326,7 +687,15 @@ document.getElementById('share')!.addEventListener('click', () => {
   }
 });
 
-/* ---------- open VCD or session ---------- */
+/* ---------- open VCD, session, Verilog, folder, or ZIP ---------- */
+function showLoadError(err: unknown): void {
+  const msg = err instanceof Error ? err.message : String(err);
+  errEl.textContent = msg;
+  errEl.className = 'show';
+  setView('code');
+  setStatus('LOAD ERROR', 'err');
+}
+
 function displayVcd(name: string, doc: VcdDoc): void {
   errEl.className = '';
   errEl.textContent = '';
@@ -358,10 +727,36 @@ function displayVcd(name: string, doc: VcdDoc): void {
 }
 
 async function openFile(file: File): Promise<void> {
+  if (/\.zip$/i.test(file.name)) {
+    try {
+      setStatus(`opening ${file.name}…`);
+      openLoadedProject(await loadProjectFromZip(await file.arrayBuffer(), file.name));
+    } catch (err) {
+      showLoadError(err);
+    }
+    return;
+  }
+  if (/\.(v|sv|vh|svh)$/i.test(file.name)) {
+    try {
+      closeProject(false);
+      editor.setValue(await file.text());
+      run();
+    } catch (err) {
+      showLoadError(err);
+    }
+    return;
+  }
   if (file.name.endsWith('.json')) {
     try {
-      const s = JSON.parse(await file.text()) as SessionFile;
-      if (s.owaveform !== 1 || typeof s.source !== 'string') throw new Error('not a session file');
+      const parsed = JSON.parse(await file.text()) as Record<string, unknown>;
+      if (parsed && parsed.owaveformBundle === 1) {
+        openBundlePayload(parsed);
+        return;
+      }
+      const s = parsed as unknown as SessionFile;
+      if (s.owaveform !== 1 || typeof s.source !== 'string') {
+        throw new Error('not an owaveform session or project bundle');
+      }
       restoreSession(s);
       setStatus(`session ${file.name} restored`, 'ok');
     } catch (err: any) {
@@ -387,18 +782,76 @@ async function openFile(file: File): Promise<void> {
   displayVcd(file.name, parser.end());
 }
 
+async function openFiles(files: FileList | File[]): Promise<void> {
+  const arr = Array.from(files);
+  if (arr.length === 0) return;
+  if (arr.length === 1) {
+    await openFile(arr[0]);
+    return;
+  }
+  try {
+    openLoadedProject(await loadProjectFromFileList(arr));
+  } catch (err) {
+    showLoadError(err);
+  }
+}
+
 const vcdInput = document.getElementById('vcdFile') as HTMLInputElement;
 document.getElementById('openVcd')!.addEventListener('click', () => vcdInput.click());
 vcdInput.addEventListener('change', () => {
-  if (vcdInput.files?.[0]) void openFile(vcdInput.files[0]);
+  if (vcdInput.files?.length) void openFiles(vcdInput.files);
   vcdInput.value = '';
 });
-const wavePaneEl = document.getElementById('wavePane')!;
-wavePaneEl.addEventListener('dragover', (e) => e.preventDefault());
-wavePaneEl.addEventListener('drop', (e) => {
+
+const openFolderBtn = document.getElementById('openFolder')!;
+const folderInput = document.getElementById('folderInput') as HTMLInputElement;
+openFolderBtn.addEventListener('click', () => {
+  const picker = (window as unknown as { showDirectoryPicker?: () => Promise<any> })
+    .showDirectoryPicker;
+  if (typeof picker === 'function' && window.isSecureContext) {
+    picker()
+      .then((dirHandle) => loadProjectFromDirectoryHandle(dirHandle))
+      .then((proj) => openLoadedProject(proj))
+      .catch((err: any) => {
+        if (err?.name === 'AbortError') return;
+        if (err?.name === 'SecurityError' || err?.name === 'NotAllowedError') {
+          folderInput.click();
+          return;
+        }
+        showLoadError(err);
+      });
+    return;
+  }
+  folderInput.click();
+});
+folderInput.addEventListener('change', () => {
+  if (!folderInput.files?.length) return;
+  loadProjectFromFileList(folderInput.files)
+    .then((proj) => openLoadedProject(proj))
+    .catch((err) => showLoadError(err));
+  folderInput.value = '';
+});
+
+const mainEl = document.querySelector('main')!;
+mainEl.addEventListener('dragover', (e) => e.preventDefault());
+mainEl.addEventListener('drop', (e) => {
   e.preventDefault();
-  const f = e.dataTransfer?.files?.[0];
-  if (f) void openFile(f);
+  const dt = e.dataTransfer;
+  if (!dt) return;
+  void (async () => {
+    try {
+      const folderProj = await loadProjectFromDataTransfer(dt);
+      if (folderProj) {
+        openLoadedProject(folderProj);
+        return;
+      }
+      if (dt.files?.length) {
+        await openFiles(dt.files);
+      }
+    } catch (err) {
+      showLoadError(err);
+    }
+  })();
 });
 
 /* ---------- test hooks (jsdom cannot drive file inputs or CM) ---------- */
@@ -410,6 +863,15 @@ hooks.__owaveformOpenVcdText = (name: string, text: string) => {
 };
 hooks.__owaveformSetSource = (text: string) => editor.setValue(text);
 hooks.__owaveformGetSource = () => editor.getValue();
+hooks.__owaveformOpenProjectFiles = (files: Record<string, string>, name?: string) => {
+  openLoadedProject(buildLoadedProject(new Map(Object.entries(files)), name));
+};
+hooks.__owaveformOpenZip = async (data: ArrayBuffer | Uint8Array, name?: string) => {
+  openLoadedProject(await loadProjectFromZip(data, name));
+};
+hooks.__owaveformGetLastSim = () => lastSim;
+hooks.__owaveformShareProject = () => buildProjectShare();
+hooks.__owaveformOpenBundleJson = (text: string) => openBundlePayload(text);
 
 /* ---------- pane resize ---------- */
 const dragbar = document.getElementById('dragbar')!,
@@ -435,6 +897,7 @@ dragbar.addEventListener('pointermove', (e) => {
 });
 phone.addEventListener?.('change', () => {
   if (!phone.matches) setFocus(false);
+  if (phone.matches && document.body.dataset.view === 'split') setView('wave');
   waveView.stretchLanes = phone.matches;
   waveView.resize();
 });
@@ -446,17 +909,27 @@ if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
 }
 
 /* ---------- boot ---------- */
-// capture the saved session BEFORE run() — run()'s autosave overwrites it
-let bootSession: SessionFile | null = null;
-try {
-  const saved = localStorage.getItem(SESSION_KEY);
-  if (saved && !location.hash.startsWith('#src=')) bootSession = JSON.parse(saved) as SessionFile;
-} catch {
-  /* ignore */
-}
-run();
-// restore viewer session state (order, radices, markers, zoom) after first run
-if (bootSession?.session && bootSession.source === editor.getValue()) {
-  waveView.setSession(bootSession.session);
-  autosave();
+const bootProjMatch = location.hash.match(/^#proj=(.+)$/);
+if (bootProjMatch) {
+  const raw = decompressFromEncodedURIComponent(bootProjMatch[1]);
+  if (raw) {
+    openBundlePayload(raw);
+  } else {
+    showLoadError(new Error('invalid or corrupted #proj= share link'));
+  }
+} else {
+  // capture the saved session BEFORE run() — run()'s autosave overwrites it
+  let bootSession: SessionFile | null = null;
+  try {
+    const saved = localStorage.getItem(SESSION_KEY);
+    if (saved && !location.hash.startsWith('#src=')) bootSession = JSON.parse(saved) as SessionFile;
+  } catch {
+    /* ignore */
+  }
+  run();
+  // restore viewer session state (order, radices, markers, zoom) after first run
+  if (bootSession?.session && bootSession.source === editor.getValue()) {
+    waveView.setSession(bootSession.session);
+    autosave();
+  }
 }
