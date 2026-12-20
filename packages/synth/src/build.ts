@@ -276,7 +276,12 @@ class Builder {
  * shape: `if (rst) <constant NBAs> else <body>` (or `if (!rstn)` with a
  * negedge), every written register reset in the reset branch. */
 function execEdge(b: Builder, proc: ProcDef): void {
-  const sensStr = proc.sens.map((s) => `${s.edge ?? ''} ${s.sig}`).join(', ');
+  const sensStr = proc.sens
+    .map((s) => `${s.edge ?? ''} ${s.sig}${s.bit !== undefined ? `[${s.bit}]` : ''}`)
+    .join(', ');
+  if (proc.sens.some((s) => s.bit !== undefined)) {
+    throw new SynthError(`bit-select edge sensitivity '${sensStr}' is not supported in synth`);
+  }
   let body: RtStmt = proc.body;
   let arst: { sig: string; edge: Edge } | undefined;
   const resetVals = new Map<string, number>();

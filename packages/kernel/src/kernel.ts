@@ -223,7 +223,11 @@ export class Kernel {
       switch (def.kind) {
         case 'edge':
           for (const s of def.sens)
-            this.sigOrThrow(s.sig).listeners.push({ edge: s.edge, wake: proc });
+            this.sigOrThrow(s.sig).listeners.push({
+              edge: s.edge,
+              ...(s.bit !== undefined ? { bit: s.bit } : {}),
+              wake: proc,
+            });
           break;
         case 'comb': {
           const reads =
@@ -330,7 +334,7 @@ export class Kernel {
     sig.value = v;
     sig.xmask = x;
     this.recordChange(sig.name, v, x | sig.zmask);
-    this.wake(sig, oldV & 1, oldU & 1, v & 1, (x | sig.zmask) & 1);
+    this.wake(sig, oldV, oldU, v, x | sig.zmask);
   }
 
   /** tristate resolution result: value (x/z bits already 0) + xmask + zmask */
@@ -349,25 +353,31 @@ export class Kernel {
     sig.zmask = z;
     sig.xmask = x;
     this.recordChange(sig.name, v, x | z);
-    this.wake(sig, oldV & 1, oldU & 1, v & 1, (x | z) & 1);
+    this.wake(sig, oldV, oldU, v, x | z);
   }
 
   /** write bits [lo, lo+w) of a wide signal, w <= 32 and in range */
   private writeWide(sig: Signal, lo: number, w: number, value: number, xmask: number): void {
-    const oldV = sig.wide![0] & 1,
-      oldU = sig.wideX![0] & 1;
+    const oldV = sig.wide![0] >>> 0,
+      oldU = sig.wideX![0] >>> 0;
+    const needWide = sig.listeners.some((l) => l.edge !== null && (l.bit ?? 0) >= 32);
+    const oldWide = needWide ? sig.wide!.slice() : null;
+    const oldWideX = needWide ? sig.wideX!.slice() : null;
     const x = sig.twoState ? 0 : xmask;
     const dv = writeWideBits(sig.wide!, lo, w, value & ~xmask);
     const dx = writeWideBits(sig.wideX!, lo, w, x);
-    if (dv || dx) this.wideChanged(sig, oldV, oldU);
+    if (dv || dx) this.wideChanged(sig, oldV, oldU, oldWide, oldWideX);
   }
 
   /** whole write of a wide signal */
   private writePlanes(sig: Signal, r: VXB): void {
     const words = sig.wide!,
       xs = sig.wideX!;
-    const oldV = words[0] & 1,
-      oldU = xs[0] & 1;
+    const oldV = words[0] >>> 0,
+      oldU = xs[0] >>> 0;
+    const needWide = sig.listeners.some((l) => l.edge !== null && (l.bit ?? 0) >= 32);
+    const oldWide = needWide ? words.slice() : null;
+    const oldWideX = needWide ? xs.slice() : null;
     const m = maskB(sig.width);
     let v = r.v & m,
       x = sig.twoState ? 0n : r.x & m;
@@ -383,15 +393,21 @@ export class Kernel {
       v >>= 32n;
       x >>= 32n;
     }
-    if (changed) this.wideChanged(sig, oldV, oldU);
+    if (changed) this.wideChanged(sig, oldV, oldU, oldWide, oldWideX);
   }
 
   /** a wide signal changed: mirror word 0 for traces, then wake readers */
-  private wideChanged(sig: Signal, oldV: number, oldU: number): void {
+  private wideChanged(
+    sig: Signal,
+    oldV: number,
+    oldU: number,
+    oldWide?: Uint32Array | null,
+    oldWideX?: Uint32Array | null,
+  ): void {
     sig.value = sig.wide![0] >>> 0;
     sig.xmask = sig.wideX![0] >>> 0;
     this.recordChange(sig.name, sig.value, sig.xmask);
-    this.wake(sig, oldV, oldU, sig.value & 1, sig.xmask & 1);
+    this.wake(sig, oldV, oldU, sig.value, sig.xmask, oldWide, oldWideX);
   }
 
   /** does this assignment need more than 32 bits anywhere? */
@@ -467,15 +483,41 @@ export class Kernel {
   }
 
   /**
-   * LSB edge detection over the 4-state {0, 1, X} lattice (z counts as X):
-   * posedge is any transition toward 1 (0→1, 0→X, X→1), negedge toward 0.
+   * Edge detection over the 4-state {0, 1, X} lattice (z counts as X) on bit
+   * `l.bit ?? 0`: posedge is any transition toward 1 (0→1, 0→X, X→1), negedge toward 0.
    */
-  private wake(sig: Signal, oldV: number, oldU: number, newV: number, newU: number): void {
-    const o = oldU ? 2 : oldV;
-    const n = newU ? 2 : newV;
+  private wake(
+    sig: Signal,
+    oldV: number,
+    oldU: number,
+    newV: number,
+    newU: number,
+    oldWide?: Uint32Array | null,
+    oldWideX?: Uint32Array | null,
+  ): void {
     for (const l of sig.listeners) {
+      if (l.edge === null) {
+        this.enqueue(l.wake);
+        continue;
+      }
+      const bit = l.bit ?? 0;
+      let ov: number, ou: number, nv: number, nu: number;
+      if (bit >= 32 && sig.wide && oldWide && oldWideX) {
+        const w = bit >>> 5;
+        const b = bit & 31;
+        ov = (oldWide[w] >>> b) & 1;
+        ou = (oldWideX[w] >>> b) & 1;
+        nv = (sig.wide[w] >>> b) & 1;
+        nu = (sig.wideX![w] >>> b) & 1;
+      } else {
+        ov = (oldV >>> bit) & 1;
+        ou = (oldU >>> bit) & 1;
+        nv = (newV >>> bit) & 1;
+        nu = (newU >>> bit) & 1;
+      }
+      const o = ou ? 2 : ov;
+      const n = nu ? 2 : nv;
       if (
-        l.edge === null ||
         (l.edge === 'posedge' && o !== n && o !== 1 && n !== 0) ||
         (l.edge === 'negedge' && o !== n && o !== 0 && n !== 1)
       )
@@ -922,7 +964,13 @@ class Process implements Wakeable {
     const { kernel, def } = this;
     if (def.kind === 'freerun') {
       return (function* () {
-        for (;;) yield* kernel.exec(def.body);
+        for (;;) {
+          const t0 = kernel.time;
+          yield* kernel.exec(def.body);
+          if (kernel.time === t0) {
+            throw new Error('free-running always must advance time with a nonzero # delay');
+          }
+        }
       })();
     }
     return kernel.exec(def.body);
@@ -943,7 +991,6 @@ class Process implements Wakeable {
         return;
       }
       const delay = r.value;
-      if (this.def.kind === 'comb') throw new Error('# delay inside combinational always');
       this.kernel.scheduleAt(this.kernel.time + Math.max(1, delay), {
         queued: false,
         run: () => this.resume(),

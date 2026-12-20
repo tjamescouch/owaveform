@@ -127,11 +127,25 @@ export function buildLoadedProject(
   if (hasManifest) {
     manifest = parseManifest(manifestRaw);
   } else {
-    const sourceFiles = verilogPaths.filter((p) => SOURCE_EXT.test(p));
-    if (sourceFiles.length === 0) {
+    const allSourceFiles = verilogPaths.filter((p) => SOURCE_EXT.test(p));
+    if (allSourceFiles.length === 0) {
       throw new ProjectError('no .v or .sv files found in folder or archive', {
         code: 'MISSING_FILE',
       });
+    }
+    // Plain folder auto-discovery: if multiple sibling testbench files define
+    // the exact same module name (e.g. Traffic_Test_A..H.v all defining
+    // `module Traffic_Test`), include only the first one in `manifest.files`
+    // so the folder compiles out of the box (other files remain in the tree).
+    const seenMods = new Set<string>();
+    const sourceFiles: string[] = [];
+    for (const f of allSourceFiles) {
+      const mods = fileModules.get(f) ?? [];
+      const isDupTbOnly =
+        mods.length > 0 && mods.every((m) => seenMods.has(m) && detectedTbs.has(m));
+      if (isDupTbOnly) continue;
+      for (const m of mods) seenMods.add(m);
+      sourceFiles.push(f);
     }
     const incDirs = new Set<string>();
     for (const p of verilogPaths) {

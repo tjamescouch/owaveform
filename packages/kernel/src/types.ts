@@ -70,6 +70,8 @@ export type MemoryTable = Record<string, Memory>;
 
 export interface Listener {
   edge: 'posedge' | 'negedge' | null; // null = level (any change)
+  /** optional bit offset for edge sensitivity on a bit-select (defaults to 0) */
+  bit?: number;
   wake: Wakeable;
 }
 
@@ -102,7 +104,7 @@ export type ProcKind = 'edge' | 'comb' | 'initial' | 'freerun';
 export interface ProcDef {
   kind: ProcKind;
   /** edge processes: sensitivity items; comb: inferred level read set */
-  sens: { edge: 'posedge' | 'negedge' | null; sig: string }[];
+  sens: { edge: 'posedge' | 'negedge' | null; sig: string; bit?: number }[];
   body: RtStmt;
 }
 

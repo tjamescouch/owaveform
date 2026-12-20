@@ -1370,7 +1370,11 @@ function elaboratePass2(scope: LexScope, rootScope: LexScope, out: Design): void
     throw new Error('cannot elaborate statement: ' + (s as { type?: string })?.type);
   }
 
-  function resolveSig(s: SensItem): string {
+  function resolveSens(s: SensItem): {
+    edge: 'posedge' | 'negedge' | null;
+    sig: string;
+    bit?: number;
+  } {
     const r = resolve({ name: s.sig, path: s.path });
     if (
       r.kind === 'param' ||
@@ -1380,7 +1384,42 @@ function elaboratePass2(scope: LexScope, rootScope: LexScope, out: Design): void
       r.kind === 'task'
     )
       throw new Error('invalid sensitivity target: ' + s.sig);
-    return r.flat;
+    if (s.bit !== undefined) {
+      const rawIdx = constAt(scope, s.bit);
+      const bit = rawIdx - lsbOf(r);
+      const sig = out.signals.get(r.flat);
+      if (bit < 0 || (sig && bit >= sig.width)) {
+        throw new Error(`sensitivity bit-select ${s.sig}[${rawIdx}] out of range`);
+      }
+      return { edge: s.edge, sig: r.flat, bit };
+    }
+    return { edge: s.edge, sig: r.flat };
+  }
+
+  function hasNonzeroDelay(st: RtStmt | null, seenTasks = new Set<string>()): boolean {
+    if (!st) return false;
+    switch (st.type) {
+      case 'delay':
+        return st.n > 0 || hasNonzeroDelay(st.stmt, seenTasks);
+      case 'block':
+        return st.stmts.some((x) => hasNonzeroDelay(x, seenTasks));
+      case 'if':
+        return hasNonzeroDelay(st.then, seenTasks) || hasNonzeroDelay(st.else, seenTasks);
+      case 'case':
+        return st.items.some((it) => hasNonzeroDelay(it.body, seenTasks));
+      case 'for':
+      case 'while':
+      case 'repeat':
+        return hasNonzeroDelay(st.body, seenTasks);
+      case 'taskcall': {
+        if (seenTasks.has(st.name)) return false;
+        seenTasks.add(st.name);
+        const task = out.tasks?.get(st.name);
+        return task ? hasNonzeroDelay(task.body, seenTasks) : false;
+      }
+      default:
+        return false;
+    }
   }
 
   function connect(conns: Conn[], ports: PortInfo[], instName: string): void {
@@ -1488,8 +1527,8 @@ function elaboratePass2(scope: LexScope, rootScope: LexScope, out: Design): void
         const item = act.item;
         const body = cloneStmt(item.body);
         if (item.sens === null) {
-          if (body.type !== 'delay' || body.n === 0)
-            throw new Error('free-running always must start with a nonzero # delay');
+          if (!hasNonzeroDelay(body))
+            throw new Error('free-running always must contain a nonzero # delay');
           out.processes.push({ kind: 'freerun', sens: [], body });
         } else if (item.sens === '*') {
           if ((item as { sv?: string }).sv === 'ff')
@@ -1502,10 +1541,7 @@ function elaboratePass2(scope: LexScope, rootScope: LexScope, out: Design): void
             throw new Error('mixed edge and level sensitivity is not supported');
           if ((item as { sv?: string }).sv === 'ff' && !hasEdge)
             throw new Error('always_ff needs an edge (posedge/negedge) in its sensitivity list');
-          const sens = item.sens.map((s: SensItem) => ({
-            edge: s.edge,
-            sig: resolveSig(s),
-          }));
+          const sens = item.sens.map((s: SensItem) => resolveSens(s));
           out.processes.push({ kind: hasEdge ? 'edge' : 'comb', sens, body });
         }
         break;

@@ -267,7 +267,7 @@ AlwaysBlock
     { return { type: "always", sens: "*", sv: "latch", body, loc: location() }; }
   / ALWAYS _ "@" _ sens:SensSpec _ body:Stmt
     { return { type: "always", sens, body, loc: location() }; }
-  / ALWAYS _ body:DelayStmt
+  / ALWAYS _ body:Stmt
     { return { type: "always", sens: null, body, loc: location() }; }
 
 ForStmt
@@ -289,11 +289,13 @@ SensSpec
 
 SensItem
   = edge:(POSEDGE { return "posedge"; } / NEGEDGE { return "negedge"; }) __ h:HierChain
-    { if (h.sels.length) error("select in sensitivity list is not supported");
-      return { edge, sig: h.name, ...(h.path ? { path: h.path } : {}) }; }
+    { if (h.sels.length > 1 || (h.sels.length === 1 && h.sels[0].type !== "bit"))
+        error("part or multi select in sensitivity list is not supported");
+      return { edge, sig: h.name, ...(h.path ? { path: h.path } : {}), ...(h.sels.length === 1 ? { bit: h.sels[0].idx } : {}) }; }
   / h:HierChain
-    { if (h.sels.length) error("select in sensitivity list is not supported");
-      return { edge: null, sig: h.name, ...(h.path ? { path: h.path } : {}) }; }
+    { if (h.sels.length > 1 || (h.sels.length === 1 && h.sels[0].type !== "bit"))
+        error("part or multi select in sensitivity list is not supported");
+      return { edge: null, sig: h.name, ...(h.path ? { path: h.path } : {}), ...(h.sels.length === 1 ? { bit: h.sels[0].idx } : {}) }; }
 
 FunctionDecl
   = FUNCTION _ ("automatic" !IdChar __)? ret:FuncRet _ name:Ident _ "(" _ ports:FuncPortList? _ ")" _ ";" _ body:Stmt _ ENDFUNCTION

@@ -184,6 +184,8 @@ export interface SensItem {
   edge: 'posedge' | 'negedge' | null;
   sig: string;
   path?: HierSeg[];
+  /** optional constant bit-select index (e.g. `negedge count[0]`). */
+  bit?: Expr;
 }
 
 export interface FunctionDecl {

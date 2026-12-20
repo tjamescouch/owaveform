@@ -243,7 +243,72 @@ describe('G1.4 constructs (kernel + Icarus 13.0 differential)', () => {
     `);
   });
 
-  it('refuses automatic tasks and task calls inside functions explicitly by name', () => {
+  icarusIt(
+    'free-running always begin #n ... end, bit-select edge sensitivity, and #delay in level always',
+    () => {
+      expectIcarusMatch(`
+      module tb;
+        reg clk, rst;
+        reg [3:0] count;
+        initial begin
+          clk = 0;
+          rst = 0;
+          #1 rst = 1;
+          #2 rst = 0;
+          #19 $finish;
+        end
+        always begin
+          #1 clk = ~clk;
+        end
+        always @(negedge clk or posedge rst)
+          if (rst) count[0] <= 0; else count[0] <= ~count[0];
+        always @(negedge count[0] or posedge rst)
+          if (rst) count[1] <= 0; else count[1] <= ~count[1];
+        always @(negedge count[1] or posedge rst)
+          if (rst) count[2] <= 0; else count[2] <= ~count[2];
+        always @(negedge count[2] or posedge rst)
+          if (rst) count[3] <= 0; else count[3] <= ~count[3];
+        always @(posedge clk)
+          if (!rst) $display("t=%0t count=%b", $time, count);
+      endmodule
+    `);
+
+      expectIcarusMatch(`
+      module tb;
+        reg [1:0] a, b;
+        integer k;
+        wire [2:0] sum = a + b;
+        initial begin
+          a = 0;
+          b = 0;
+          k = 0;
+        end
+        always @(a or b) begin
+          for (k = 0; k < 8; k = k + 1) begin
+            #1 {a, b} = k;
+            #1 $display("t=%0t %0d+%0d=%0d", $time, a, b, sum);
+          end
+          #2 $finish;
+        end
+      endmodule
+    `);
+    },
+  );
+
+  it('refuses zero-delay free-running always, automatic tasks, and task calls inside functions', () => {
+    expect(() =>
+      elaborate(
+        parse(`
+          module m;
+            reg clk;
+            always begin
+              clk = ~clk;
+            end
+          endmodule
+        `),
+      ),
+    ).toThrow(/free-running always must contain a nonzero # delay/i);
+
     expect(() =>
       elaborate(
         parse(`
