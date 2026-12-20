@@ -26,6 +26,7 @@ import type {
   GenItem,
   HierSeg,
   Initial,
+  Loc,
   LValue,
   Module,
   Range,
@@ -37,6 +38,12 @@ import type {
   TypeSpec,
 } from '@owaveform/grammar';
 import type { Design, RtExpr, RtFunction, RtLValue, RtStmt, RtTask, Signal } from './types.js';
+
+function errWithLoc(msg: string, loc?: Loc): Error {
+  const err = new Error(msg) as Error & { loc?: Loc };
+  if (loc) err.loc = loc;
+  return err;
+}
 import {
   constPosition,
   constToNum,
@@ -505,8 +512,11 @@ function instantiatePass1(
   modules: Map<string, Module>,
   out: Design,
   stack: Set<string>,
+  instLoc?: Loc,
 ): { scope: LexScope; ports: PortInfo[] } {
-  if (stack.has(mod.name)) throw new Error('recursive instantiation of module ' + mod.name);
+  if (stack.has(mod.name)) {
+    throw errWithLoc('recursive instantiation of module ' + mod.name, instLoc);
+  }
   const nextStack = new Set(stack).add(mod.name);
 
   const modScope = createScope('module', path, null, mod.name);
@@ -546,8 +556,9 @@ function instantiatePass1(
   for (const [k, v] of overrides) {
     const name = k.startsWith('#') ? overridable[Number(k.slice(1))]?.name : k;
     if (name == null || !defs.some((d) => d.name === name && d.overridable)) {
-      throw new Error(
+      throw errWithLoc(
         `invalid parameter override ${k.startsWith('#') ? '#' + k.slice(1) : '.' + k} on module ${mod.name}`,
+        instLoc,
       );
     }
     resolvedOverrides.set(name, v);
@@ -881,7 +892,7 @@ function elaborateItemsPass1(
 
       case 'inst': {
         const childMod = modules.get(item.mod);
-        if (!childMod) throw new Error('unknown module: ' + item.mod);
+        if (!childMod) throw errWithLoc('unknown module: ' + item.mod, item.loc);
         const childPath = flatName(scope.path, item.inst);
         const childOverrides = new Map<string, Expr>();
         item.params.forEach((c: Conn, i: number) => {
@@ -895,9 +906,10 @@ function elaborateItemsPass1(
           modules,
           out,
           stack,
+          item.loc,
         );
         if (scope.children.has(item.inst)) {
-          throw new Error('duplicate scope name: ' + childPath);
+          throw errWithLoc('duplicate scope name: ' + childPath, item.loc);
         }
         scope.children.set(item.inst, childScope);
         scope.actions.push({ kind: 'conn', conns: item.conns, ports, instName: item.inst });

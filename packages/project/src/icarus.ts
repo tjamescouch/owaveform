@@ -51,10 +51,14 @@ export interface SignalMismatch {
   mode: 'compiled' | 'interpreted';
   signal: string;
   time: number;
-  ours: number;
-  icarus: number;
-  oursX: number;
-  icarusX: number;
+  ours: number | string;
+  icarus: number | string;
+  oursX: number | string;
+  icarusX: number | string;
+}
+
+function fmtMismatchPlane(v: bigint): number | string {
+  return v <= 0xffffffffn ? Number(v) : v.toString(10);
 }
 
 export interface OutputMismatch {
@@ -103,9 +107,9 @@ function pairAt(list: AnyChange[] | undefined, t: number): [bigint, bigint] {
 }
 
 function filterVvpOutput(raw: string): string[] {
-  return raw
-    .split(/\r?\n/)
-    .filter((l) => l.length > 0 && !l.includes('$finish called') && !l.startsWith('VCD info:'));
+  const lines = raw.split(/\r?\n/);
+  if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+  return lines.filter((l) => !l.includes('$finish called') && !l.startsWith('VCD info:'));
 }
 
 /**
@@ -139,7 +143,7 @@ export function diffProjectWithIcarus(
       args.push('-I', dir ? join(workDir, dir) : workDir);
     }
     for (const [k, v] of Object.entries(input.manifest.defines ?? {})) {
-      args.push(v === '' ? `-D${k}` : `-D${k}=${v}`);
+      args.push(`-D${k}=${v}`);
     }
     const vvpPath = join(workDir, 'sim.vvp');
     args.push('-o', vvpPath);
@@ -168,15 +172,16 @@ export function diffProjectWithIcarus(
         top: rootModule,
         sim: { maxTime, interpret: mode === 'interpreted' },
       });
-      if (mode === 'compiled') oursOutput = sim.output;
+      const oursLines = sim.output.flatMap((l) => l.split(/\r?\n/));
+      if (mode === 'compiled') oursOutput = oursLines;
 
-      const maxLen = Math.max(sim.output.length, icarusOutput.length);
+      const maxLen = Math.max(oursLines.length, icarusOutput.length);
       for (let i = 0; i < maxLen; i++) {
-        if (sim.output[i] !== icarusOutput[i]) {
+        if (oursLines[i] !== icarusOutput[i]) {
           outputMismatches.push({
             mode,
             line: i,
-            ours: sim.output[i],
+            ours: oursLines[i],
             icarus: icarusOutput[i],
           });
           break;
@@ -208,10 +213,10 @@ export function diffProjectWithIcarus(
                 mode,
                 signal: sig,
                 time: t,
-                ours: Number(av & 0xffffffffn) >>> 0,
-                icarus: Number(bv & 0xffffffffn) >>> 0,
-                oursX: Number(ax & 0xffffffffn) >>> 0,
-                icarusX: Number(bx & 0xffffffffn) >>> 0,
+                ours: fmtMismatchPlane(av),
+                icarus: fmtMismatchPlane(bv),
+                oursX: fmtMismatchPlane(ax),
+                icarusX: fmtMismatchPlane(bx),
               });
               break;
             }
