@@ -210,7 +210,7 @@ function stash<K extends keyof Cached>(o: object, key: K, value: Cached[K]): voi
   (o as Cached)[key] = value;
 }
 
-function exprCarriesLossless(e: RtExpr): boolean {
+export function exprCarriesLossless(e: RtExpr): boolean {
   switch (e.type) {
     case 'num': {
       if (e.fill) return false;
@@ -224,8 +224,10 @@ function exprCarriesLossless(e: RtExpr): boolean {
     case 'un':
       return exprCarriesLossless(e.e);
     case 'bin':
-      if (e.op === '&&' || e.op === '||' || CMP_OPS.has(e.op)) return false;
-      if (e.op === '<<' || e.op === '<<<' || e.op === '>>' || e.op === '>>>') {
+      if (e.op === '&&' || e.op === '||' || e.op === '>>' || e.op === '>>>' || CMP_OPS.has(e.op)) {
+        return false;
+      }
+      if (e.op === '<<' || e.op === '<<<') {
         return exprCarriesLossless(e.l);
       }
       return exprCarriesLossless(e.l) || exprCarriesLossless(e.r);
@@ -333,11 +335,13 @@ export function exprSize(e: RtExpr, mode: ConstMode, ctx: WidthCtx): ConstSize {
         const expandShift =
           (mode >= EXPAND && ls.mode >= UNSIZED) || (mode === SIZED && ls.mode >= LOSSLESS);
         const nextMode: ConstMode =
-          mode === SIZED && ls.mode >= LOSSLESS
-            ? EXPAND
-            : ls.mode >= UNSIZED
-              ? (Math.max(mode, UNSIZED) as ConstMode)
-              : mode;
+          ls.mode === UPSIZE && ls.width < 32
+            ? UPSIZE
+            : mode === SIZED && ls.mode >= LOSSLESS
+              ? EXPAND
+              : ls.mode >= UNSIZED
+                ? (Math.max(mode, UNSIZED) as ConstMode)
+                : mode;
         let w = ls.width;
         if (expandShift) {
           const sh = tryConstShiftCount(e.r);
@@ -354,11 +358,13 @@ export function exprSize(e: RtExpr, mode: ConstMode, ctx: WidthCtx): ConstSize {
             : SIZED;
         const ls = exprSize(e.l, subMode, ctx);
         let nextMode: ConstMode =
-          mode === SIZED && ls.mode >= LOSSLESS
-            ? EXPAND
-            : ls.mode >= UNSIZED
-              ? (Math.max(mode, UNSIZED) as ConstMode)
-              : mode;
+          ls.mode === UPSIZE && ls.width < 32
+            ? UPSIZE
+            : mode === SIZED && ls.mode >= LOSSLESS
+              ? EXPAND
+              : ls.mode >= UNSIZED
+                ? (Math.max(mode, UNSIZED) as ConstMode)
+                : mode;
         if (nextMode === LOSSLESS && ls.signed) nextMode = UPSIZE;
         return { width: ls.width, signed: ls.signed, mode: nextMode };
       }

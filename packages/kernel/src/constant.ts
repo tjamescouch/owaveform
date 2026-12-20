@@ -374,11 +374,13 @@ export function sizeConst(e: Expr, mode: ConstMode = SIZED, env: ConstEnv = new 
         const expandShift =
           (mode >= EXPAND && ls.mode >= UNSIZED) || (mode === SIZED && ls.mode >= LOSSLESS);
         const nextMode: ConstMode =
-          mode === SIZED && ls.mode >= LOSSLESS
-            ? EXPAND
-            : ls.mode >= UNSIZED
-              ? (Math.max(mode, UNSIZED) as ConstMode)
-              : mode;
+          ls.mode === UPSIZE && ls.width < 32
+            ? UPSIZE
+            : mode === SIZED && ls.mode >= LOSSLESS
+              ? EXPAND
+              : ls.mode >= UNSIZED
+                ? (Math.max(mode, UNSIZED) as ConstMode)
+                : mode;
         let w = ls.width;
         if (expandShift) {
           // IEEE 1364 §5.1.12: shift counts are unsigned self-determined values
@@ -400,11 +402,13 @@ export function sizeConst(e: Expr, mode: ConstMode = SIZED, env: ConstEnv = new 
         const ls = sizeConst(e.l, subMode, env);
         sizeConst(e.r, SIZED, env);
         let nextMode: ConstMode =
-          mode === SIZED && ls.mode >= LOSSLESS
-            ? EXPAND
-            : ls.mode >= UNSIZED
-              ? (Math.max(mode, UNSIZED) as ConstMode)
-              : mode;
+          ls.mode === UPSIZE && ls.width < 32
+            ? UPSIZE
+            : mode === SIZED && ls.mode >= LOSSLESS
+              ? EXPAND
+              : ls.mode >= UNSIZED
+                ? (Math.max(mode, UNSIZED) as ConstMode)
+                : mode;
         if (nextMode === LOSSLESS && ls.signed) nextMode = UPSIZE;
         return { width: ls.width, signed: ls.signed, mode: nextMode };
       }
@@ -880,6 +884,69 @@ function isPureConstAllowXZ(e: Expr): boolean {
  * `$display` / `$monitor`, or return `null` if it reads any runtime signal,
  * function, or x/z value.
  */
+function foldConstConds(e: Expr): Expr {
+  switch (e.type) {
+    case 'un': {
+      const sub = foldConstConds(e.e);
+      return sub === e.e ? e : { ...e, e: sub };
+    }
+    case 'bin': {
+      const l = foldConstConds(e.l);
+      const r = foldConstConds(e.r);
+      return l === e.l && r === e.r ? e : { ...e, l, r };
+    }
+    case 'cond': {
+      const c = foldConstConds(e.c);
+      if (isPure2StateConst(c)) {
+        const cc = evalConstant(c, new Map());
+        return foldConstConds(cc.bits !== 0n ? e.t : e.f);
+      }
+      const t = foldConstConds(e.t);
+      const f = foldConstConds(e.f);
+      return c === e.c && t === e.t && f === e.f ? e : { ...e, c, t, f };
+    }
+    case 'concat': {
+      const parts = e.parts.map(foldConstConds);
+      return parts.every((p, i) => p === e.parts[i]) ? e : { ...e, parts };
+    }
+    case 'repl': {
+      const count = foldConstConds(e.count);
+      const parts = e.parts.map(foldConstConds);
+      return count === e.count && parts.every((p, i) => p === e.parts[i])
+        ? e
+        : { ...e, count, parts };
+    }
+    case 'sys':
+      if ((e.name === 'signed' || e.name === 'unsigned') && e.args?.length === 1) {
+        const arg = foldConstConds(e.args[0]);
+        return arg === e.args[0] ? e : { ...e, args: [arg] };
+      }
+      return e;
+    default:
+      return e;
+  }
+}
+
+/**
+ * Fold constant-condition ternaries inside a LOSSLESS `$display` expression.
+ * If folding eliminates all runtime signals and leaves a pure 2-state constant,
+ * evaluate it in the full expression's `(w, signed)` context and trim to its
+ * minimal signed / zero-sign width (matching Icarus 13.0).
+ */
+export function evalFoldedLosslessDisplay(e: Expr, w: number, signed: boolean): Constant | null {
+  const folded = foldConstConds(e);
+  if (folded === e || !isPure2StateConst(folded)) return null;
+  if (folded.type === 'num' && folded.fromConst) {
+    return evalDisplayConstant(folded);
+  }
+  const raw = evalInContext(folded, w, signed, new Map());
+  const fit = signed
+    ? Math.min(w, minSignedBits(BigInt.asIntN(w, raw)))
+    : Math.min(w, minZeroSignBits(raw));
+  const bits = signed ? BigInt.asUintN(fit, BigInt.asIntN(w, raw)) : raw & maskConst(fit);
+  return { bits, width: fit, signed, sized: false };
+}
+
 export function evalDisplayConstant(e: Expr): Constant | null {
   if (!isPure2StateConst(e)) return null;
   if (e.type === 'num' && e.fromConst) {
