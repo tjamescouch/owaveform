@@ -16,9 +16,6 @@
  *     LOSSLESS leaf (Icarus aborts in expr_synth.cc:106 / truncates to 32 bits
  *     on unsized-LHS << runtime_var, and pads +65536 on >32-bit shift counts)
  *   - concatenations hold only sized operands (IEEE 1364 §5.1.14)
- *   - unsized signed based literals narrower than 32 bits with MSB set (e.g.
- *     'shff) are omitted: Icarus < 13.0 sign-extends them from digit width (-1),
- *     whereas Icarus 13.0 matches IEEE 1364/1800 (+255)
  */
 import { mulberry32 } from './gen.js';
 
@@ -60,6 +57,7 @@ const PLAIN_DECIMALS = [
 
 const UNSIZED_BASED = [
   "'hff",
+  "'shff",
   "'h7fff_ffff",
   "'sh7fff_ffff",
   "'h8000_0000",

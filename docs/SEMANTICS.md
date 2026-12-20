@@ -94,6 +94,13 @@ documented here. The seed differential corpus lives in
   different lowest indices is refused.
 - **A signed `case` selector against unsigned items** is zero-extended, as the LRM
   says and Icarus 13 does. Icarus 12 sign-extends it.
+- **Pinned oracle version (G0.1, 2026-12-20):** the differential suite is
+  developed and pinned against **Icarus Verilog 13.0 (`v13_0`)**. Unsized signed
+  based literals narrower than 32 bits with their MSB set (e.g. `'shff`) evaluate
+  to `255` in `owaveform`, the LRM, and Icarus 13.0 (matching `'sh0ff`); Icarus
+  12.0 and earlier sign-extend from digit width and evaluate `'shff` to `-1`.
+  `tools/diffuzz/src/run.ts` rejects any other installed `iverilog` version by
+  name.
 
 ## Scheduling (event-driven kernel, D2)
 

@@ -1,11 +1,36 @@
 import { describe, expect, it } from 'vitest';
 import { generateMixed } from '../src/gen-mixed.js';
 import { runIcarusLines, runOursLines } from '../src/gen-params.js';
-import { hasIcarus, runMixedCase } from '../src/run.js';
+import { assertIcarusVersion, hasIcarus, runMixedCase } from '../src/run.js';
+
+describe('Icarus oracle version guard (G0.1)', () => {
+  it('accepts pinned Icarus 13.0 and rejects other versions naming 13.0', () => {
+    expect(assertIcarusVersion('Icarus Verilog version 13.0 (stable) (v13_0)\n')).toBe('13.0');
+    expect(() => assertIcarusVersion('Icarus Verilog version 12.0 (stable) ()\n')).toThrow(/13\.0/);
+  });
+});
 
 describe.skipIf(!hasIcarus())(
   'mixed runtime-signal + large-constant fuzzer gate (D24, Phase 3)',
   () => {
+    it('reads unsized signed based literal with MSB set as 255 (Icarus 13.0 / LRM, G0.1)', () => {
+      const src = `
+      module tb;
+        localparam P1 = $signed(2147483648 + 'shff);
+        localparam P2 = $signed(2147483648 + 'sh0ff);
+        initial begin
+          $display("lits=%0d %0d", 'shff, 'sh0ff);
+          $display("params=%h %h", P1, P2);
+          $finish;
+        end
+      endmodule
+    `;
+      const want = runIcarusLines(src);
+      expect(want).toEqual(['lits=255 255', 'params=0800000ff 0800000ff']);
+      expect(runOursLines(src, false)).toEqual(want);
+      expect(runOursLines(src, true)).toEqual(want);
+    });
+
     it('matches Icarus on directed runtime-signal + large-constant edge cases (both compiled and interpreted)', () => {
       const src = `
       module tb;
