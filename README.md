@@ -9,13 +9,14 @@ Verilog, press run, read waveforms.
 
 The honest pitch: **the fastest path from RTL idea to waveform on a screen** — for
 education, interview prep, quick experiments, and embedding in docs and blog posts.
-Not SystemVerilog-complete (a first SV slice — `logic`, `always_ff`/`always_comb`/`always_latch`,
-`bit`/`int`, `'0`/`'1` fill literals — is in, Icarus-checked), not a Verilator
+Not SystemVerilog-complete (a focused SV subset — `logic`, `always_ff`/`always_comb`/`always_latch`,
+`bit`/`byte`/`shortint`/`int`/`longint`, `enum`/`typedef`, `unique`/`priority case`,
+`'0`/`'1`/`'x`/`'z` fill literals — is in, Icarus-checked), not a Verilator
 replacement. And it no longer stops at
 simulation: **the same engine synthesizes** (the sel2rtl-shaped subset:
-registered datapaths; combinational processes with control flow are
-stage 3) — the elaborated design lowers through
-a word-level netlist to 4-input LUTs and flops, emitted both as structural Verilog
+registered and hierarchical datapaths; combinational processes with control flow
+are not yet lowered) — the elaborated design lowers through
+a word-level netlist to 4-input LUTs, flops, DSPs, and block RAM, emitted both as structural Verilog
 and as the Yosys-format JSON that nextpnr places on a real FPGA, with every stage
 held to the simulator bit-for-bit ([the synthesis story](#synthesis-the-netlist-you-can-check)).
 
@@ -27,17 +28,19 @@ pasted straight into the editor — output matches Icarus Verilog exactly._
 
 ## Highlights
 
-- **Event-driven 4-state kernel** (~400k cycles/s on an M3; slower
-  machines scale down) with X propagation —
+- **Event-driven 4-state kernel** (~200k cycles/s on an M3; slower
+  machines scale down) with X propagation and full-width (`>32`-bit) vectors —
   uninitialized regs read x, render red in the viewer, and answer "why is my
-  output x?" honestly — plus parameters, hierarchy, memories, functions,
-  `initial`/`#n` testbenches, tristate `inout` buses, `signed` arithmetic,
-  `` `define``/`` `include`` preprocessing, and the SystemVerilog core —
-  `logic`, `always_ff`/`always_comb`/`always_latch`, `bit`/`int`, fill
-  literals (`s == '1` at `s`'s own width) — every deviation from IEEE 1364
-  documented in [SEMANTICS.md](docs/SEMANTICS.md)
-- **Icarus Verilog 13.0 as the oracle**: a 600-seed differential fuzz corpus
-  (plain, x, signed, wide, and SystemVerilog modes), parameter/mixed fuzzers,
+  output x?" honestly — plus parameters, hierarchy, memories, functions, tasks,
+  `while`/`repeat`, `initial`/`#n` testbenches, tristate `inout` buses, `signed`
+  arithmetic, `` `define``/`` `include`` preprocessing, and the SystemVerilog core —
+  `logic`, `always_ff`/`always_comb`/`always_latch`,
+  `bit`/`byte`/`shortint`/`int`/`longint`, `enum`/`typedef`,
+  `unique`/`priority case`, and `'0`/`'1`/`'x`/`'z` fill literals (`s == '1` at
+  `s`'s own width) — every deviation from IEEE 1364 documented in
+  [SEMANTICS.md](docs/SEMANTICS.md)
+- **Icarus Verilog 13.0 as the oracle**: a 708-seed differential fuzz corpus
+  (plain, x, signed, wide, and SystemVerilog stages 1 & 2), parameter/mixed fuzzers,
   and per-feature diff tests run in CI; date-seeded random suites fuzz nightly
 - **Multi-file projects**: open local folders, `.zip` archives, or multi-file
   bundles via `IMPORT ▾` (or drag and drop), switch top/testbench roots, and
@@ -72,8 +75,8 @@ simulator itself.**
   calculus at the bit level.
 - **Two backends, one mapped network**: structural Verilog over simulation
   primitives (so the mapped design runs right back in the simulator and in
-  Icarus), and Yosys-format JSON over ECP5 cells (`LUT4`, `TRELLIS_FF`)
-  that `nextpnr-ecp5` places.
+  Icarus), and Yosys-format JSON over ECP5 cells (`LUT4`, `TRELLIS_FF`,
+  `MULT18X18D`, `DP16KD`) that `nextpnr-ecp5` places.
 - **The house rule**: every in-subset fixture must simulate bit-identically
   against the original RTL — in our kernel and in Icarus — at every stage
   (raw netlist, optimized, mapped), and the differential fuzz corpora hold
@@ -94,14 +97,15 @@ and reach hardware through the yosys flow ([ROADMAP.md](docs/ROADMAP.md)).
 
 The libraries are on npm — `npm install @owaveform/kernel @owaveform/grammar`
 gives you parse → elaborate → simulate in plain node (plus
-`@owaveform/synth`, `@owaveform/vcd`, `@owaveform/wave-view`). The
-workspace:
+`@owaveform/project`, `@owaveform/synth`, `@owaveform/vcd`,
+`@owaveform/wave-view`). The workspace:
 
 ```sh
 pnpm install          # also generates the parser from verilog.pegjs
 pnpm dev              # app dev server
 pnpm test             # all test suites
 pnpm build:single     # dependency-free dist/waveform.html
+pnpm project <dir>    # multi-file project compile, sim & --diff-icarus
 pnpm bench            # perf budgets
 pnpm diffuzz -n 100   # differential fuzz vs Icarus Verilog 13.0 (v13_0)
 ```
