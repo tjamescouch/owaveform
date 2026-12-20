@@ -22,6 +22,7 @@ import {
 } from '@owaveform/kernel';
 import type { Cell, Dff, Edge, MemWrite, Net, Netlist } from './ir.js';
 import { SynthError } from './ir.js';
+import { cellIns } from './passes.js';
 
 const NO_PARAMS = new Map<string, number>();
 
@@ -509,15 +510,64 @@ function romInit(
   }
 }
 
+/** Top-level ports live in the root module scope and never contain `.`;
+ * flattened submodule ports (`rx0.clk`, `u0.y`) are internal nets driven by
+ * port-connection continuous assigns or child processes. */
+function isTopPort(name: string): boolean {
+  return !name.includes('.');
+}
+
+/** Topologically order cells across both direct net edges and named-wire
+ * `drive` edges so forward wire reads and parent/child port connections visit
+ * drivers before consumers, while catching combinational wire loops. */
+function topoSortCells(cells: Cell[], netCount: number, wires: Map<string, number>): Cell[] {
+  const prod = new Map<number, Cell>();
+  for (const c of cells) prod.set(c.out, c);
+  const state = new Uint8Array(netCount); // 0 = unvisited, 1 = visiting, 2 = done
+  const ordered: Cell[] = [];
+
+  const visit = (netId: number, trail?: string): void => {
+    if (state[netId] === 2) return;
+    if (state[netId] === 1) {
+      throw new SynthError(`combinational loop detected${trail ? ` through '${trail}'` : ''}`);
+    }
+    const c = prod.get(netId);
+    if (!c) {
+      state[netId] = 2;
+      return;
+    }
+    state[netId] = 1;
+    if (c.kind === 'sig' || c.kind === 'slice' || c.kind === 'bitsel') {
+      const drv = wires.get(c.name);
+      if (drv !== undefined) visit(drv, c.name);
+    }
+    for (const inp of cellIns(c)) visit(inp, trail);
+    state[netId] = 2;
+    ordered.push(c);
+  };
+
+  for (const c of cells) visit(c.out);
+  return ordered;
+}
+
 export function synthesize(design: Design): Netlist {
   const b = new Builder(design);
   const roms = new Map<string, { idx: number; value: number }[]>();
   const wires = new Map<string, number>();
 
+  for (const [name, s] of design.signals) {
+    if (s.dir === 'inout') throw new SynthError(`inout port '${name}' (tristate, stage 3+)`);
+  }
+  if (design.aliases.size > 0) {
+    const [first] = design.aliases.keys();
+    throw new SynthError(`inout port '${first}' (tristate, stage 3+)`);
+  }
+
   const drive = (name: string, net: number): void => {
     const s = design.signals.get(name);
     if (!s) throw new SynthError(`assignment to unknown signal '${name}'`);
-    if (s.dir === 'input') throw new SynthError(`assignment to input port '${name}'`);
+    if (isTopPort(name) && s.dir === 'input')
+      throw new SynthError(`assignment to input port '${name}'`);
     if (wires.has(name)) throw new SynthError(`'${name}' has two combinational drivers`);
     wires.set(name, net);
   };
@@ -559,10 +609,14 @@ export function synthesize(design: Design): Netlist {
   for (const f of b.dffs)
     if (wires.has(f.q)) throw new SynthError(`'${f.q}' has both a comb driver and a flop`);
 
-  // signals read by cells but never driven, flopped, or declared as ports
-  // still need declarations in the emitted module (F5)
+  const orderedCells = topoSortCells(b.cells, b.nets.length, wires);
+
+  // signals read by cells but never driven, flopped, or declared as top-level
+  // ports still need declarations in the emitted module (F5)
   const declared = new Set<string>([...wires.keys(), ...b.dffs.map((f) => f.q)]);
-  for (const sig of design.signals.values()) if (sig.dir) declared.add(sig.name);
+  for (const sig of design.signals.values()) {
+    if (isTopPort(sig.name) && sig.dir) declared.add(sig.name);
+  }
   const externs: { name: string; width: number; signed: boolean; reg: boolean }[] = [];
   const seen = new Set<string>();
   const extern = (name: string | null): void => {
@@ -572,7 +626,7 @@ export function synthesize(design: Design): Netlist {
     if (!s) throw new SynthError(`unknown signal '${name}'`);
     externs.push({ name, width: s.width, signed: s.signed, reg: s.kind === 'reg' });
   };
-  for (const c of b.cells)
+  for (const c of orderedCells)
     extern(c.kind === 'sig' || c.kind === 'slice' || c.kind === 'bitsel' ? c.name : null);
   // clocks and resets are read too, even when no cell mentions them (F16)
   for (const f of b.dffs) {
@@ -585,7 +639,9 @@ export function synthesize(design: Design): Netlist {
   for (const name of design.order) {
     const s = design.signals.get(name)!;
     if (s.dir === 'inout') throw new SynthError(`inout port '${name}' (tristate, stage 3+)`);
-    if (s.dir) ports.push({ name, dir: s.dir, width: s.width, signed: s.signed });
+    if (isTopPort(name) && s.dir) {
+      ports.push({ name, dir: s.dir, width: s.width, signed: s.signed });
+    }
   }
 
   return {
@@ -609,7 +665,7 @@ export function synthesize(design: Design): Netlist {
       init: roms.get(m.name) ?? [],
     })),
     nets: b.nets,
-    cells: b.cells,
+    cells: orderedCells,
     dffs: b.dffs,
     memWrites: b.memWrites,
   };

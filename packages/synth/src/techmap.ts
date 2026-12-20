@@ -710,7 +710,7 @@ class Mapper {
 
     const clk = this.clockBit(d.clk);
     const write = this.nl.memWrites.find((w) => w.mem === name);
-    if (write && (write.clk !== d.clk || write.edge !== d.edge))
+    if (write && (this.clockBit(write.clk) !== clk || write.edge !== d.edge))
       throw refuse(`on ${d.edge} ${d.clk} but it is written on ${write.edge} ${write.clk}`);
     const latch = (x: BitId): BitId => {
       if (x === ZERO) return ZERO;

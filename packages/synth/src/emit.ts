@@ -19,49 +19,72 @@ function literal(value: number, width: number, signed: boolean): string {
 }
 
 export function emitVerilog(nl: Netlist): string {
-  // generated net names must not collide with the design's own (F2)
-  const named = [
+  // Flattened submodule and generate-block names carry `.` or `[...]`
+  // (`rx0.state`, `loop[0].tap`). Map any non-identifier name to a collision-free
+  // legal Verilog identifier while leaving plain identifiers unchanged.
+  const rawNamed = [
     ...nl.ports.map((p) => p.name),
     ...nl.regs.map((r) => r.name),
     ...nl.wires.map((w) => w.name),
     ...nl.externs.map((x) => x.name),
     ...nl.memories.map((m) => m.name),
   ];
+  const plainRe = /^[a-zA-Z_][a-zA-Z0-9_$]*$/;
+  const usedNames = new Set<string>(rawNamed.filter((nm) => plainRe.test(nm)));
+  const idMap = new Map<string, string>();
+  const id = (raw: string): string => {
+    if (plainRe.test(raw)) return raw;
+    const hit = idMap.get(raw);
+    if (hit !== undefined) return hit;
+    let base = raw.replace(/[^a-zA-Z0-9_$]+/g, '__').replace(/^([0-9$])/, '_$1');
+    if (!base) base = '_sig';
+    let cand = base;
+    let suffix = 1;
+    while (usedNames.has(cand)) cand = `${base}_${suffix++}`;
+    usedNames.add(cand);
+    idMap.set(raw, cand);
+    return cand;
+  };
+  for (const nm of rawNamed) id(nm);
+
+  // generated net names must not collide with the design's own (F2)
+  const named = [...usedNames];
   let prefix = 'n';
   while (named.some((t) => new RegExp(`^${prefix}\\d+$`).test(t))) prefix += '_';
-  const n = (id: number): string => `${prefix}${id}`;
+  const n = (netId: number): string => `${prefix}${netId}`;
   const lines: string[] = [];
-  lines.push(`module ${nl.name}(${nl.ports.map((p) => p.name).join(', ')});`);
+  lines.push(`module ${nl.name}(${nl.ports.map((p) => id(p.name)).join(', ')});`);
 
-  for (const p of nl.ports) lines.push(decl(p.dir, p.width, p.signed, p.name));
+  for (const p of nl.ports) lines.push(decl(p.dir, p.width, p.signed, id(p.name)));
   const portNames = new Set(nl.ports.map((p) => p.name));
-  for (const r of nl.regs) lines.push(decl('reg', r.width, r.signed, r.name));
+  for (const r of nl.regs) lines.push(decl('reg', r.width, r.signed, id(r.name)));
   for (const w of nl.wires)
-    if (!portNames.has(w.name)) lines.push(decl('wire', w.width, w.signed, w.name));
+    if (!portNames.has(w.name)) lines.push(decl('wire', w.width, w.signed, id(w.name)));
   // signals that are read but never driven keep their declarations (F5)
-  for (const x of nl.externs) lines.push(decl(x.reg ? 'reg' : 'wire', x.width, x.signed, x.name));
+  for (const x of nl.externs)
+    lines.push(decl(x.reg ? 'reg' : 'wire', x.width, x.signed, id(x.name)));
   for (const m of nl.memories)
     lines.push(
-      `  reg ${m.signed ? 'signed ' : ''}${range(m.width)}${m.name} [${m.base}:${m.base + m.size - 1}];`,
+      `  reg ${m.signed ? 'signed ' : ''}${range(m.width)}${id(m.name)} [${m.base}:${m.base + m.size - 1}];`,
     );
   for (const net of nl.nets) lines.push(decl('wire', net.width, net.signed, n(net.id)));
   lines.push('');
 
   // a part reference is plain when the net is already exactly that width;
   // slicing a scalar (width-1) wire would be illegal Verilog
-  const part = (id: number, width: number): string =>
-    nl.nets[id].width === width ? n(id) : `${n(id)}[${width - 1}:0]`;
+  const part = (netId: number, width: number): string =>
+    nl.nets[netId].width === width ? n(netId) : `${n(netId)}[${width - 1}:0]`;
 
   const rhs = (c: Cell): string => {
     switch (c.kind) {
       case 'const':
         return literal(c.value, c.width, c.signed);
       case 'sig':
-        return c.name;
+        return id(c.name);
       case 'slice':
-        return `${c.name}[${c.msb}:${c.lsb}]`;
+        return `${id(c.name)}[${c.msb}:${c.lsb}]`;
       case 'bitsel':
-        return `${c.name}[${n(c.idx)}]`;
+        return `${id(c.name)}[${n(c.idx)}]`;
       case 'un':
         return `${c.op}${n(c.a)}`;
       case 'bin':
@@ -73,14 +96,14 @@ export function emitVerilog(nl: Netlist): string {
       case 'repl':
         return `{${c.count}{${part(c.part, c.partWidth)}}}`;
       case 'memrd':
-        return `${c.mem}[${n(c.addr)}]`;
+        return `${id(c.mem)}[${n(c.addr)}]`;
       case 'cast':
         return n(c.a);
     }
   };
   for (const c of nl.cells) lines.push(`  assign ${n(c.out)} = ${rhs(c)};`);
   lines.push('');
-  for (const w of nl.wires) lines.push(`  assign ${w.name} = ${n(w.drive)};`);
+  for (const w of nl.wires) lines.push(`  assign ${id(w.name)} = ${n(w.drive)};`);
 
   // one always block per clock domain (clock edge + async reset, if any);
   // flops first, then memory writes in source order (relative order among
@@ -95,14 +118,16 @@ export function emitVerilog(nl: Netlist): string {
   const regWidth = new Map(nl.regs.map((r) => [r.name, r.width]));
   const domains = new Map<string, Domain>();
   const domain = (clk: string, edge: string, arst?: { sig: string; edge: string }): Domain => {
-    const key = arst ? `${edge} ${clk} / ${arst.edge} ${arst.sig}` : `${edge} ${clk}`;
+    const cId = id(clk);
+    const aId = arst ? { sig: id(arst.sig), edge: arst.edge } : undefined;
+    const key = aId ? `${edge} ${cId} / ${aId.edge} ${aId.sig}` : `${edge} ${cId}`;
     let d = domains.get(key);
     if (!d)
       domains.set(
         key,
         (d = {
-          sens: arst ? `${edge} ${clk} or ${arst.edge} ${arst.sig}` : `${edge} ${clk}`,
-          arst,
+          sens: aId ? `${edge} ${cId} or ${aId.edge} ${aId.sig}` : `${edge} ${cId}`,
+          arst: aId,
           resets: [],
           flops: [],
           mems: [],
@@ -112,11 +137,12 @@ export function emitVerilog(nl: Netlist): string {
   };
   for (const f of nl.dffs) {
     const d = domain(f.clk, f.edge, f.arst);
-    if (f.arst) d.resets.push(`      ${f.q} <= ${regWidth.get(f.q) ?? 32}'d${f.arst.value >>> 0};`);
-    d.flops.push(`${f.q} <= ${n(f.d)};`);
+    if (f.arst)
+      d.resets.push(`      ${id(f.q)} <= ${regWidth.get(f.q) ?? 32}'d${f.arst.value >>> 0};`);
+    d.flops.push(`${id(f.q)} <= ${n(f.d)};`);
   }
   for (const m of nl.memWrites) {
-    const w = `${m.mem}[${n(m.addr)}] <= ${n(m.data)};`;
+    const w = `${id(m.mem)}[${n(m.addr)}] <= ${n(m.data)};`;
     domain(m.clk, m.edge, m.arst).mems.push(m.en === null ? w : `if (${n(m.en)}) ${w}`);
   }
   for (const d of domains.values()) {
@@ -140,7 +166,7 @@ export function emitVerilog(nl: Netlist): string {
     lines.push('');
     lines.push('  initial begin');
     for (const w of m.init)
-      lines.push(`    ${m.name}[${w.idx}] = ${literal(w.value, m.width, false)};`);
+      lines.push(`    ${id(m.name)}[${w.idx}] = ${literal(w.value, m.width, false)};`);
     lines.push('  end');
   }
 
