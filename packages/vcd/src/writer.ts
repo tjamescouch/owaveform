@@ -3,12 +3,13 @@
  * rebuilt from dotted names (u0.q -> $scope module u0). Streaming via the
  * optional onChunk sink; otherwise returns the whole text.
  */
+import type { VcdChange } from './reader.js';
 
 export interface WriteVcdInput {
   /** `lsb` is the declared lowest index of a vector, 0 when absent */
   signals: { name: string; width: number; lsb?: number }[];
-  /** per-signal [time, value, xmask?][] — times ascending; x bits emit as 'x' */
-  changes: Map<string, [number, number, number?][]>;
+  /** per-signal [time, value, xmask?, wideVal?, wideX?][] — times ascending; x bits emit as 'x' */
+  changes: Map<string, VcdChange[]>;
   endTime: number;
   timescale?: string; // e.g. "1ns"
   date?: string;
@@ -76,9 +77,23 @@ export function writeVcd(input: WriteVcdInput): string {
   emit(`$upscope $end\n`);
   emit(`$enddefinitions $end\n`);
 
-  const valChange = (name: string, width: number, value: number, xmask = 0): string => {
+  const valChange = (name: string, width: number, entry: VcdChange | null): string => {
     const id = ids.get(name)!;
+    const value = entry ? entry[1] : 0;
+    const xmask = entry ? (entry[2] ?? 0) : 0;
     if (width === 1) return `${xmask & 1 ? 'x' : value & 1}${id}\n`;
+    if (width > 32) {
+      const mask = (1n << BigInt(width)) - 1n;
+      const bv = (entry?.[3] ?? BigInt(value >>> 0)) & mask;
+      const bx = (entry?.[4] ?? BigInt(xmask >>> 0)) & mask;
+      if (bx === 0n) return `b${bv.toString(2)} ${id}\n`;
+      let bits = '';
+      for (let i = width - 1; i >= 0; i--) {
+        const bi = BigInt(i);
+        bits += (bx >> bi) & 1n ? 'x' : String((bv >> bi) & 1n);
+      }
+      return `b${bits} ${id}\n`;
+    }
     if (!xmask) return `b${(value >>> 0).toString(2)} ${id}\n`;
     let bits = '';
     for (let i = width - 1; i >= 0; i--) {
@@ -97,7 +112,7 @@ export function writeVcd(input: WriteVcdInput): string {
   for (const sig of input.signals) {
     const list = input.changes.get(sig.name) ?? [];
     const at0 = list.length && list[0][0] === 0 ? list[0] : null;
-    emit(valChange(sig.name, sig.width, at0 ? at0[1] : 0, at0 ? (at0[2] ?? 0) : 0));
+    emit(valChange(sig.name, sig.width, at0));
   }
   emit(`$end\n`);
   for (const c of cursors) if (c.list[0][0] === 0) c.i = 1;
@@ -111,7 +126,7 @@ export function writeVcd(input: WriteVcdInput): string {
     emit(`#${time}\n`);
     for (const c of cursors) {
       while (c.i < c.list.length && c.list[c.i][0] === time) {
-        emit(valChange(c.sig.name, c.sig.width, c.list[c.i][1], c.list[c.i][2] ?? 0));
+        emit(valChange(c.sig.name, c.sig.width, c.list[c.i]));
         c.i++;
       }
     }

@@ -25,10 +25,13 @@ import {
   fmtVal,
   gridSpacing,
   valueAt,
+  wideValueAt,
+  wideXmaskAt,
   xmaskAt,
   RADIXES,
   type Radix,
   type TimeAxis,
+  type TraceChange,
 } from './format.js';
 import { bitLaneGeom, busLaneGeom, nextChange, prevChange } from './geom.js';
 import { rows as buildRows, visibleSignals, type Row, type SignalDef } from './tree.js';
@@ -36,8 +39,8 @@ import { rows as buildRows, visibleSignals, type Row, type SignalDef } from './t
 export type WaveSignal = SignalDef;
 
 export interface WaveData {
-  /** per-signal change lists: ascending [time, value, xmask?] entries */
-  changes: Map<string, [number, number, number?][]>;
+  /** per-signal change lists: ascending [time, value, xmask?, wideVal?, wideX?] entries */
+  changes: Map<string, TraceChange[]>;
   /** total time span; the axis runs 0..steps-1 */
   steps: number;
   timeAxis?: TimeAxis;
@@ -136,6 +139,8 @@ export class WaveView {
     b: number;
     v: number;
     x: number;
+    wv?: bigint;
+    wx?: bigint;
     sig: SignalDef;
   }[] = [];
   private lblPool: HTMLElement[] = [];
@@ -447,7 +452,8 @@ export class WaveView {
         emitLine(g.line);
         emitLine(g.xline, xPts);
         emitBand(g.band);
-        for (const [a, bb, v, x] of g.labels) this.builtLabels.push({ lane, a, b: bb, v, x, sig });
+        for (const [a, bb, v, x, wv, wx] of g.labels)
+          this.builtLabels.push({ lane, a, b: bb, v, x, wv, wx, sig });
       }
     }
     for (const [color, pts] of linesByColor)
@@ -590,8 +596,15 @@ export class WaveView {
           d.style.display = 'block';
           d.style.left = (x0 + x1) / 2 + 'px';
           d.style.top = yPix + 'px';
-          d.textContent = fmtVal(lbl.v, lbl.sig.width, this.radix[lbl.sig.name] || 'hex', lbl.x);
-          d.style.color = lbl.x ? X_CSS : '';
+          d.textContent = fmtVal(
+            lbl.v,
+            lbl.sig.width,
+            this.radix[lbl.sig.name] || 'hex',
+            lbl.x,
+            lbl.wv,
+            lbl.wx,
+          );
+          d.style.color = lbl.x || (lbl.wx !== undefined && lbl.wx !== 0n) ? X_CSS : '';
           used++;
         }
       }
@@ -703,10 +716,12 @@ export class WaveView {
       const tc = Math.min(t, data.steps - 1);
       const v = valueAt(list, tc);
       const x = xmaskAt(list, tc);
+      const wv = row.sig.width > 32 ? wideValueAt(list, tc) : undefined;
+      const wx = row.sig.width > 32 ? wideXmaskAt(list, tc) : undefined;
       const el = rowEls[i]?.querySelector('.val') as HTMLElement | null;
       if (el) {
-        el.textContent = fmtVal(v, row.sig.width, this.radix[row.sig.name] || 'hex', x);
-        el.style.color = x ? X_CSS : '';
+        el.textContent = fmtVal(v, row.sig.width, this.radix[row.sig.name] || 'hex', x, wv, wx);
+        el.style.color = x || (wx !== undefined && wx !== 0n) ? X_CSS : '';
       }
     });
   }

@@ -86,11 +86,36 @@ describe('VCD reader', () => {
     ]);
   });
 
-  it('truncates >32-bit vectors to their low 32 bits and flags them', () => {
+  it('preserves full >32-bit vectors (low32 + wideVal) and flags only >4096-bit vectors as truncated', () => {
     const doc = parseVcd(QUIRKY);
-    expect(doc.truncated.has('top.u0.wide')).toBe(true);
-    const v = doc.changes.get('top.u0.wide')![0][1];
-    expect(v).toBe(0b10101010101010101010101010101010 >>> 0);
+    expect(doc.truncated.has('top.u0.wide')).toBe(false);
+    const entry = doc.changes.get('top.u0.wide')![0];
+    expect(entry[1]).toBe(0b10101010101010101010101010101010 >>> 0);
+    expect(entry[3]).toBe(0xaaaaaaaaaaaan);
+
+    const huge = parseVcd(
+      `$scope module top $end\n$var wire 5000 H huge [4999:0] $end\n$upscope $end\n$enddefinitions $end\n#0\nb1 H\n`,
+    );
+    expect(huge.truncated.has('top.huge')).toBe(true);
+  });
+
+  it('round-trips 64-bit vectors with upper-word transitions and x bits through writeVcd -> parseVcd', () => {
+    const signals = [{ name: 'acc', width: 64 }];
+    const changes = new Map([
+      [
+        'acc',
+        [
+          [0, 0xcafebabe, 0, 0xdeadbeef_cafebaben],
+          [5, 0xcafebabe, 0, 0x01234567_cafebaben],
+          [10, 0, 0, 0x00000000_00000000n, 0xffff0000_00000000n],
+        ] as [number, number, number?, bigint?, bigint?][],
+      ],
+    ]);
+    const text = writeVcd({ signals, changes, endTime: 15 });
+    const doc = parseVcd(text);
+    expect(doc.truncated.size).toBe(0);
+    expect(doc.sawXZ.has('top.acc')).toBe(true);
+    expect(doc.changes.get('top.acc')).toEqual(changes.get('acc'));
   });
 
   it('skips real-valued vars without desync', () => {

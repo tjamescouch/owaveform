@@ -7,6 +7,7 @@ import type { Expr, Str, TaskCall } from '@owaveform/grammar';
 import { evalDisplayConstant, evalFoldedLosslessDisplay } from './constant.js';
 import {
   formatDisplay,
+  type Change,
   type Design,
   type DisplayArg,
   type KernelApi,
@@ -84,7 +85,7 @@ export class Kernel {
     rd: readBits,
     wr: writeBits,
   };
-  readonly changes = new Map<string, [number, number, number][]>();
+  readonly changes = new Map<string, Change[]>();
   readonly output: string[] = [];
   readonly warnings: string[] = [];
   private readonly activeBudget: number;
@@ -112,7 +113,14 @@ export class Kernel {
     for (const [n, s] of design.signals) this.S[n] = s;
     for (const [n, m] of design.memories) this.M[n] = m;
     // seed t=0 entries so traces and VCD dumps are honest about initial x (D13)
-    for (const s of design.signals.values()) this.recordChange(s.name, s.value, s.xmask);
+    for (const s of design.signals.values()) {
+      if (s.wide) {
+        const p = signalPlanes(s);
+        this.recordChange(s.name, s.value, s.xmask, p.v, p.x);
+      } else {
+        this.recordChange(s.name, s.value, s.xmask);
+      }
+    }
     this.ctx = { S: this.S, M: this.M, K: this.K, design };
     for (const [n, fn] of design.functions) {
       if (fn.width > 32 || fn.inputs.some((i) => i.width > 32))
@@ -396,7 +404,7 @@ export class Kernel {
     if (changed) this.wideChanged(sig, oldV, oldU, oldWide, oldWideX);
   }
 
-  /** a wide signal changed: mirror word 0 for traces, then wake readers */
+  /** a wide signal changed: mirror word 0 + full wide planes for traces, then wake readers */
   private wideChanged(
     sig: Signal,
     oldV: number,
@@ -406,7 +414,8 @@ export class Kernel {
   ): void {
     sig.value = sig.wide![0] >>> 0;
     sig.xmask = sig.wideX![0] >>> 0;
-    this.recordChange(sig.name, sig.value, sig.xmask);
+    const p = signalPlanes(sig);
+    this.recordChange(sig.name, sig.value, sig.xmask, p.v, p.x);
     this.wake(sig, oldV, oldU, sig.value, sig.xmask, oldWide, oldWideX);
   }
 
@@ -632,7 +641,13 @@ export class Kernel {
     this.nba.push(() => this.writeSel(sig, lo, w, value, xmask));
   }
 
-  private recordChange(name: string, value: number, xmask: number): void {
+  private recordChange(
+    name: string,
+    value: number,
+    xmask: number,
+    wideVal?: bigint,
+    wideX?: bigint,
+  ): void {
     if (!this.traceEnabled || (this.traceFilter && !this.traceFilter.has(name))) return;
     xmask >>>= 0; // OR-ing planes can go negative in JS when bit 31 is set
     let arr = this.changes.get(name);
@@ -641,14 +656,33 @@ export class Kernel {
       this.changes.set(name, arr);
     }
     const last = arr[arr.length - 1];
+    if (wideVal === undefined) {
+      if (last && last[0] === this.time) {
+        last[1] = value;
+        last[2] = xmask;
+        // collapse glitches that return to the previous value within one time step
+        const prev = arr[arr.length - 2];
+        if (prev && prev[1] === value && prev[2] === xmask) arr.pop();
+      } else if (!last || last[1] !== value || last[2] !== xmask) {
+        arr.push([this.time, value, xmask]);
+      }
+      return;
+    }
+    const wx = wideX ?? 0n;
+    const sameAs = (e: Change): boolean =>
+      e[1] === value && (e[2] ?? 0) === xmask && e[3] === wideVal && (e[4] ?? 0n) === wx;
     if (last && last[0] === this.time) {
       last[1] = value;
       last[2] = xmask;
-      // collapse glitches that return to the previous value within one time step
+      last[3] = wideVal;
+      if (wx !== 0n) last[4] = wx;
+      else if (last.length > 4) last.length = 4;
       const prev = arr[arr.length - 2];
-      if (prev && prev[1] === value && prev[2] === xmask) arr.pop();
-    } else if (!last || last[1] !== value || last[2] !== xmask) {
-      arr.push([this.time, value, xmask]);
+      if (prev && sameAs(prev)) arr.pop();
+    } else if (!last || !sameAs(last)) {
+      arr.push(
+        wx !== 0n ? [this.time, value, xmask, wideVal, wx] : [this.time, value, xmask, wideVal],
+      );
     }
   }
 

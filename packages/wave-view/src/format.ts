@@ -1,5 +1,12 @@
 export type Radix = 'hex' | 'dec' | 'bin' | 'signed' | 'ascii';
 export type TimeAxis = 'cycles' | 'time' | 'ps';
+export type TraceChange = [
+  time: number,
+  value: number,
+  xmask?: number,
+  wideVal?: bigint,
+  wideX?: bigint,
+];
 
 export const RADIXES: Radix[] = ['hex', 'dec', 'bin', 'signed', 'ascii'];
 
@@ -13,10 +20,54 @@ export function fmtPs(ps: number): string {
   return `${sign}${parseFloat((a / 1_000_000).toFixed(3))} us`;
 }
 
-export function fmtVal(v: number, w: number, radix: Radix, x = 0): string {
+export function fmtVal(
+  v: number,
+  w: number,
+  radix: Radix,
+  x = 0,
+  wideVal?: bigint,
+  wideX?: bigint,
+): string {
   if (w === 1) return x & 1 ? 'x' : String(v);
+  if (w > 32) {
+    const mask = (1n << BigInt(w)) - 1n;
+    const bv = (wideVal ?? BigInt(v >>> 0)) & mask;
+    const bx = (wideX ?? BigInt(x >>> 0)) & mask;
+    if (bx !== 0n && (radix === 'dec' || radix === 'signed')) return 'x';
+    if (radix === 'dec') return bv.toString(10);
+    if (radix === 'signed') return BigInt.asIntN(w, bv).toString(10);
+    if (radix === 'bin') {
+      let s = '';
+      for (let i = w - 1; i >= 0; i--) {
+        const bi = BigInt(i);
+        s += (bx >> bi) & 1n ? 'x' : String((bv >> bi) & 1n);
+      }
+      return s;
+    }
+    if (radix === 'ascii') {
+      let s = '';
+      for (let i = Math.ceil(w / 8) - 1; i >= 0; i--) {
+        const sh = BigInt(i * 8);
+        if ((bx >> sh) & 0xffn) {
+          s += 'x';
+          continue;
+        }
+        const c = Number((bv >> sh) & 0xffn);
+        s += c >= 32 && c < 127 ? String.fromCharCode(c) : '·';
+      }
+      return s;
+    }
+    let s = '';
+    for (let i = Math.ceil(w / 4) - 1; i >= 0; i--) {
+      const sh = BigInt(i * 4);
+      const xn = (bx >> sh) & 0xfn;
+      s += xn !== 0n ? 'x' : ((bv >> sh) & 0xfn).toString(16);
+    }
+    return s;
+  }
+
   if (x !== 0 && (radix === 'dec' || radix === 'signed')) return 'x';
-  if (radix === 'dec') return String(v);
+  if (radix === 'dec') return String(v >>> 0);
   if (radix === 'bin') {
     let s = '';
     for (let i = w - 1; i >= 0; i--) s += (x >>> i) & 1 ? 'x' : String((v >>> i) & 1);
@@ -60,21 +111,30 @@ export function fmtDelta(delta: number, axis: TimeAxis = 'cycles'): string {
 }
 
 /** Value of a change list at time t (0 before the first change). */
-export function valueAt(list: [number, number, number?][] | undefined, t: number): number {
+export function valueAt(list: TraceChange[] | undefined, t: number): number {
   const e = entryAt(list, t);
   return e ? e[1] : 0;
 }
 
 /** xmask of a change list at time t (0 = fully defined). */
-export function xmaskAt(list: [number, number, number?][] | undefined, t: number): number {
+export function xmaskAt(list: TraceChange[] | undefined, t: number): number {
   const e = entryAt(list, t);
   return e ? (e[2] ?? 0) : 0;
 }
 
-function entryAt(
-  list: [number, number, number?][] | undefined,
-  t: number,
-): [number, number, number?] | null {
+/** Full BigInt value of a >32-bit change list at time t, if recorded. */
+export function wideValueAt(list: TraceChange[] | undefined, t: number): bigint | undefined {
+  const e = entryAt(list, t);
+  return e ? e[3] : undefined;
+}
+
+/** Full BigInt xmask of a >32-bit change list at time t, if recorded. */
+export function wideXmaskAt(list: TraceChange[] | undefined, t: number): bigint | undefined {
+  const e = entryAt(list, t);
+  return e ? e[4] : undefined;
+}
+
+export function entryAt(list: TraceChange[] | undefined, t: number): TraceChange | null {
   if (!list || list.length === 0 || t < list[0][0]) return null;
   let lo = 0,
     hi = list.length - 1;

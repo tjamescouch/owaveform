@@ -7,9 +7,19 @@
  *
  * 4-state mapping (D13): x and z bits land in the change entry's xmask (value
  * bits are 0 there); signals that ever carried x/z are also listed in sawXZ.
- * Vectors wider than 32 bits keep their low 32 bits and are listed in
- * truncated. (See SEMANTICS.md.)
+ * Vectors wider than 32 bits keep their low 32 bits at entry[1..2] AND their
+ * full BigInt value/xmask at entry[3..4] (up to MAX_VCD_WIDTH = 4096 bits).
  */
+
+export type VcdChange = [
+  time: number,
+  value: number,
+  xmask?: number,
+  wideVal?: bigint,
+  wideX?: bigint,
+];
+
+export const MAX_VCD_WIDTH = 4096;
 
 export interface VcdVar {
   id: string;
@@ -32,8 +42,8 @@ export interface VcdDoc {
   timescale: VcdTimescale | null;
   vars: VcdVar[];
   /** change lists keyed by var path (aliases each get a copy by reference);
-   *  entries are [time, value, xmask] with xmask omitted when 0 */
-  changes: Map<string, [number, number, number?][]>;
+   *  entries are [time, value, xmask?, wideVal?, wideX?] */
+  changes: Map<string, VcdChange[]>;
   sawXZ: Set<string>;
   truncated: Set<string>;
   endTime: number;
@@ -50,7 +60,7 @@ export class VcdParser {
   private scopeStack: string[] = [];
   private pendingVector: { kind: 'b' | 'r'; digits: string } | null = null;
   private time = 0;
-  private idChanges = new Map<string, [number, number, number?][]>();
+  private idChanges = new Map<string, VcdChange[]>();
   private idInfo = new Map<string, { width: number; paths: string[] }>();
   private idSawXZ = new Set<string>();
 
@@ -166,7 +176,7 @@ export class VcdParser {
         const path = [...this.scopeStack, name].join('.');
         const v: VcdVar = { id, name, path, width, type, scope: [...this.scopeStack] };
         this.doc.vars.push(v);
-        if (width > 32) this.doc.truncated.add(path);
+        if (width > MAX_VCD_WIDTH) this.doc.truncated.add(path);
         const info = this.idInfo.get(id);
         if (info) info.paths.push(path);
         else this.idInfo.set(id, { width, paths: [path] });
@@ -183,8 +193,8 @@ export class VcdParser {
       const { kind, digits } = this.pendingVector;
       this.pendingVector = null;
       if (kind === 'r') return; // real values: skipped (id consumed)
-      const [v, x] = this.parseBits(tok, digits);
-      this.record(tok, v, x);
+      const [v, x, wv, wx] = this.parseBits(tok, digits);
+      this.record(tok, v, x, wv, wx);
       return;
     }
     const c = tok[0];
@@ -218,45 +228,83 @@ export class VcdParser {
     this.doc.warnings.push(`unrecognized token: ${tok.slice(0, 20)}`);
   }
 
-  /** returns [value, xmask]; x and z digits set xmask bits (value bits 0) */
-  private parseBits(id: string, digits: string): [number, number] {
-    // VCD left-extension: short vectors extend with 0, or with the leftmost
-    // digit when it is x/z (so `bZ` on an 8-bit var is all-z)
-    const width = Math.min(32, this.idInfo.get(id)?.width ?? digits.length);
+  /** returns [value, xmask, wideVal?, wideX?]; x/z digits set xmask bits (value bits 0) */
+  private parseBits(id: string, digits: string): [number, number, bigint?, bigint?] {
+    const declW = this.idInfo.get(id)?.width ?? digits.length;
+    const effW = Math.min(MAX_VCD_WIDTH, declW);
     const lead = digits[0]?.toLowerCase();
-    if (digits.length < width && (lead === 'x' || lead === 'z'))
-      digits = digits[0].repeat(width - digits.length) + digits;
+    // VCD left-extension: short vectors extend with 0, or with the leftmost
+    // digit when it is x/z (so `bZ` on an 8-bit or 64-bit var is all-z)
+    if (digits.length < effW && (lead === 'x' || lead === 'z')) {
+      digits = digits[0].repeat(effW - digits.length) + digits;
+    }
+    if (effW <= 32) {
+      let sawXZ = false;
+      let v = 0,
+        x = 0;
+      const start = Math.max(0, digits.length - effW);
+      for (let i = start; i < digits.length; i++) {
+        const ch = digits[i];
+        const unknown = ch !== '0' && ch !== '1';
+        v = ((v << 1) | (ch === '1' ? 1 : 0)) >>> 0;
+        x = ((x << 1) | (unknown ? 1 : 0)) >>> 0;
+        if (unknown) sawXZ = true;
+      }
+      for (let i = 0; i < start; i++) if (digits[i] !== '0' && digits[i] !== '1') sawXZ = true;
+      if (sawXZ) this.idSawXZ.add(id);
+      return [v, x];
+    }
+
     let sawXZ = false;
-    let v = 0,
-      x = 0;
-    const start = Math.max(0, digits.length - 32);
+    let bv = 0n,
+      bx = 0n;
+    const start = Math.max(0, digits.length - effW);
     for (let i = start; i < digits.length; i++) {
       const ch = digits[i];
       const unknown = ch !== '0' && ch !== '1';
-      v = ((v << 1) | (ch === '1' ? 1 : 0)) >>> 0;
-      x = ((x << 1) | (unknown ? 1 : 0)) >>> 0;
+      bv = (bv << 1n) | (ch === '1' ? 1n : 0n);
+      bx = (bx << 1n) | (unknown ? 1n : 0n);
       if (unknown) sawXZ = true;
     }
     for (let i = 0; i < start; i++) if (digits[i] !== '0' && digits[i] !== '1') sawXZ = true;
     if (sawXZ) this.idSawXZ.add(id);
-    return [v, x];
+    const lowV = Number(bv & 0xffffffffn) >>> 0;
+    const lowX = Number(bx & 0xffffffffn) >>> 0;
+    return [lowV, lowX, bv, bx];
   }
 
-  private record(id: string, value: number, xmask = 0): void {
+  private record(id: string, value: number, xmask = 0, wideVal?: bigint, wideX?: bigint): void {
     let list = this.idChanges.get(id);
     if (!list) {
       list = [];
       this.idChanges.set(id, list);
     }
     const last = list[list.length - 1];
+    if (wideVal === undefined) {
+      if (last && last[0] === this.time) {
+        last[1] = value;
+        if (xmask) last[2] = xmask;
+        else if (last.length > 2) last.length = 2;
+        const prev = list[list.length - 2];
+        if (prev && prev[1] === value && (prev[2] ?? 0) === xmask) list.pop();
+      } else if (!last || last[1] !== value || (last[2] ?? 0) !== xmask) {
+        list.push(xmask ? [this.time, value, xmask] : [this.time, value]);
+      }
+      return;
+    }
+
+    const wx = wideX ?? 0n;
+    const buildEntry = (): VcdChange =>
+      wx !== 0n ? [this.time, value, xmask, wideVal, wx] : [this.time, value, xmask, wideVal];
+    const sameAs = (e: VcdChange): boolean =>
+      e[1] === value && (e[2] ?? 0) === xmask && e[3] === wideVal && (e[4] ?? 0n) === wx;
+
     if (last && last[0] === this.time) {
-      last[1] = value;
-      if (xmask) last[2] = xmask;
-      else if (last.length > 2) (last as number[]).length = 2;
+      list[list.length - 1] = buildEntry();
       const prev = list[list.length - 2];
-      if (prev && prev[1] === value && (prev[2] ?? 0) === xmask) list.pop();
-    } else if (!last || last[1] !== value || (last[2] ?? 0) !== xmask) {
-      list.push(xmask ? [this.time, value, xmask] : [this.time, value]);
+      if (prev && sameAs(prev)) list.pop();
+    } else if (!last || !sameAs(last)) {
+      list.push(buildEntry());
     }
   }
 }

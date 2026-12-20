@@ -325,10 +325,12 @@ export function extractTestbenchDut(
     for (const p of mapped.ports) {
       if (p.dir !== 'input') continue;
       const ch = sim.changes.get(`${cand.inst}.${p.name}`) ?? [];
-      stimulus[p.name] = ch.map(([t, value, xmask = 0]) => ({
+      stimulus[p.name] = ch.map(([t, value, xmask = 0, wideVal, wideX]) => ({
         timePs: Math.round(t * tickPs),
         value,
         xmask,
+        ...(wideVal !== undefined ? { wideVal } : {}),
+        ...(wideX !== undefined ? { wideX } : {}),
       }));
     }
 

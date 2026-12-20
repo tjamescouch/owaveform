@@ -144,8 +144,14 @@ export interface SimOptions {
   interpret?: boolean;
 }
 
-/** One trace entry: xmask is absent/0 when the value is fully defined. */
-export type Change = [time: number, value: number, xmask?: number];
+/** One trace entry: xmask is absent/0 when defined; signals >32 bits carry full wideVal/wideX. */
+export type Change = [
+  time: number,
+  value: number,
+  xmask?: number,
+  wideVal?: bigint,
+  wideX?: bigint,
+];
 
 export interface SimResult {
   /** Dense per-time-unit value arrays (viewer compat; D4 change lists below). */

@@ -82,20 +82,22 @@ export interface IcarusDiffOptions {
   maxTime?: number;
   /**
    * Optional list of flat signal names (without root prefix) to compare against
-   * dump.vcd when produced. If omitted, compares every non-wide signal present
-   * in both owaveform and dump.vcd.
+   * dump.vcd when produced. If omitted, compares every signal (up to 4096 bits)
+   * present in both owaveform and dump.vcd.
    */
   signals?: string[];
 }
 
-function pairAt(list: [number, number, number?][] | undefined, t: number): [number, number] {
-  if (!list) return [0, 0];
-  let v = 0;
-  let x = 0;
+type AnyChange = [number, number, number?, bigint?, bigint?];
+
+function pairAt(list: AnyChange[] | undefined, t: number): [bigint, bigint] {
+  if (!list) return [0n, 0n];
+  let v = 0n;
+  let x = 0n;
   for (const e of list) {
     if (e[0] > t) break;
-    v = e[1];
-    x = e[2] ?? 0;
+    v = e[3] ?? BigInt(e[1] >>> 0);
+    x = e[4] ?? BigInt((e[2] ?? 0) >>> 0);
   }
   return [v, x];
 }
@@ -187,7 +189,7 @@ export function diffProjectWithIcarus(
           opts.signals ??
           [...sim.changes.keys()].filter((name) => {
             const sig = compiled.design.signals.get(name);
-            return sig && sig.width <= 32 && vcdDoc.changes.has(`${rootModule}.${name}`);
+            return sig && sig.width <= 4096 && vcdDoc.changes.has(`${rootModule}.${name}`);
           });
         if (mode === 'compiled') comparedSignals = targetSignals.length;
 
@@ -206,10 +208,10 @@ export function diffProjectWithIcarus(
                 mode,
                 signal: sig,
                 time: t,
-                ours: av,
-                icarus: bv,
-                oursX: ax,
-                icarusX: bx,
+                ours: Number(av & 0xffffffffn) >>> 0,
+                icarus: Number(bv & 0xffffffffn) >>> 0,
+                oursX: Number(ax & 0xffffffffn) >>> 0,
+                icarusX: Number(bx & 0xffffffffn) >>> 0,
               });
               break;
             }

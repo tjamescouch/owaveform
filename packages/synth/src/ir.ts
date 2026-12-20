@@ -16,7 +16,14 @@ export interface Net {
 export type Edge = 'posedge' | 'negedge';
 
 export type Cell =
-  | { kind: 'const'; out: number; value: number; width: number; signed: boolean }
+  | {
+      kind: 'const';
+      out: number;
+      value: number;
+      width: number;
+      signed: boolean;
+      bigValue?: bigint;
+    }
   | { kind: 'un'; op: string; a: number; out: number }
   | { kind: 'bin'; op: string; a: number; b: number; out: number }
   | { kind: 'mux'; sel: number; t: number; f: number; out: number }
@@ -44,8 +51,8 @@ export interface Dff {
   clk: string;
   edge: Edge;
   /** asynchronous reset, from the canonical two-edge shape: on `edge` of
-   * `sig` the register loads the constant `value` (masked to its width) */
-  arst?: { sig: string; edge: Edge; value: number };
+   * `sig` the register loads the constant `value` / `bigValue` (masked to its width) */
+  arst?: { sig: string; edge: Edge; value: number; bigValue?: bigint };
 }
 
 export interface MemWrite {

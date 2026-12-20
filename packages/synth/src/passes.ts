@@ -18,8 +18,7 @@ import {
   isReductionUnaryOp,
   isShiftBinOp,
   isUnaryOp,
-  maskOf,
-  signExtend,
+  maskConst,
 } from '@owaveform/kernel';
 import type { Cell, Netlist } from './ir.js';
 
@@ -40,7 +39,7 @@ export function cellIns(c: Cell): number[] {
     case 'bitsel':
       return [c.idx];
     case 'concat':
-      return c.parts.map((p) => p.net);
+      return [...c.parts.map((p) => p.net)];
     case 'repl':
       return [c.part];
     case 'memrd':
@@ -75,103 +74,108 @@ function mapCell(c: Cell, f: (n: number) => number, out = true): Cell {
   }
 }
 
+function constBitsOf(c: Extract<Cell, { kind: 'const' }>, width: number): bigint {
+  return (c.bigValue ?? BigInt(c.value >>> 0)) & maskConst(width);
+}
+
 /**
- * Constant folding. Cells whose operands are all constant become const
- * cells on the same net, mirroring the kernel's operator semantics at the
- * out net's width and signedness (which the builder set to the context
- * group's). Muxes with a constant select collapse to the taken branch.
- * Nets wider than 32 bits never fold: the arithmetic here is JS numbers,
- * and folding one at 32 bits drops its carries.
+ * Constant folding over arbitrary-width BigInt bit patterns. Cells whose
+ * operands are all constant become const cells on the same net, mirroring
+ * the kernel's operator semantics at the out net's full width and signedness
+ * without losing >32-bit carries. Muxes with a constant select collapse to
+ * the taken branch.
  */
 export function constFold(nl: Netlist): Netlist {
   const N = nl.nets;
-  const val = new Map<number, number>();
+  const val = new Map<number, bigint>();
   const cells = nl.cells.map((c): Cell => {
-    const K = (v: number): Cell => {
+    const K = (bv: bigint): Cell => {
       const w = N[c.out].width;
-      if (w > 32) return c;
-      const masked = (v & maskOf(w)) >>> 0;
+      const masked = bv & maskConst(w);
       val.set(c.out, masked);
-      return { kind: 'const', out: c.out, value: masked, width: Math.min(w, 32), signed: false };
+      return {
+        kind: 'const',
+        out: c.out,
+        value: Number(masked & 0xffffffffn) >>> 0,
+        width: w,
+        signed: false,
+        ...(w > 32 ? { bigValue: masked } : {}),
+      };
     };
     switch (c.kind) {
       case 'const':
-        if (N[c.out].width <= 32) val.set(c.out, (c.value & maskOf(N[c.out].width)) >>> 0);
+        val.set(c.out, constBitsOf(c, N[c.out].width));
         return c;
       case 'cast': {
         const v = val.get(c.a);
         if (v === undefined) return c;
         const src = N[c.a];
-        return K(src.signed && src.width < 32 ? signExtend(v, src.width) : v);
+        const dstW = N[c.out].width;
+        const ext =
+          src.signed && src.width < dstW ? BigInt.asUintN(dstW, BigInt.asIntN(src.width, v)) : v;
+        return K(ext);
       }
       case 'un': {
         const v = val.get(c.a);
         if (v === undefined || !isUnaryOp(c.op)) return c;
         const w = isReductionUnaryOp(c.op) ? N[c.a].width : N[c.out].width;
-        if (w > 32) return c;
-        return K(Number(evalUnary2(c.op, BigInt(v >>> 0), w)));
+        return K(evalUnary2(c.op, v, w));
       }
       case 'bin': {
         const l = val.get(c.a),
           r = val.get(c.b);
         // dominant logical constants fold without the other side
-        if (c.op === '&&' && (l === 0 || r === 0)) return K(0);
-        if (c.op === '||' && ((l !== undefined && l !== 0) || (r !== undefined && r !== 0)))
-          return K(1);
+        if (c.op === '&&' && (l === 0n || r === 0n)) return K(0n);
+        if (c.op === '||' && ((l !== undefined && l !== 0n) || (r !== undefined && r !== 0n)))
+          return K(1n);
         if (l === undefined || r === undefined) return c;
         const w = N[c.out].width;
-        if (w > 32) return c;
         const sx = N[c.out].signed;
-        const lv = BigInt(l >>> 0),
-          rv = BigInt(r >>> 0);
-        if (isLogicalBinOp(c.op)) return K(Number(evalLogical2(c.op, lv, rv)));
+        if (isLogicalBinOp(c.op)) return K(evalLogical2(c.op, l, r));
         if (isCmpBinOp(c.op)) {
           if (c.op === '===' || c.op === '!==') return c;
           const na = N[c.a],
             nb = N[c.b];
-          if (na.width > 32 || nb.width > 32) return c;
           const cw = Math.max(na.width, nb.width);
           const cs = na.signed && nb.signed;
           const lb =
-            na.signed && na.width < cw ? BigInt.asUintN(cw, BigInt.asIntN(na.width, lv)) : lv;
+            na.signed && na.width < cw ? BigInt.asUintN(cw, BigInt.asIntN(na.width, l)) : l;
           const rb =
-            nb.signed && nb.width < cw ? BigInt.asUintN(cw, BigInt.asIntN(nb.width, rv)) : rv;
-          return K(Number(evalCmp2(c.op, lb, rb, cw, cs)));
+            nb.signed && nb.width < cw ? BigInt.asUintN(cw, BigInt.asIntN(nb.width, r)) : r;
+          return K(evalCmp2(c.op, lb, rb, cw, cs));
         }
-        if (isShiftBinOp(c.op)) return K(Number(evalShift2(c.op, lv, rv, w, sx)));
+        if (isShiftBinOp(c.op)) return K(evalShift2(c.op, l, r, w, sx));
         if (isPowerBinOp(c.op)) {
           const nb = N[c.b];
-          return K(Number(evalPow2(lv, rv, w, sx, nb.signed, nb.width)));
+          return K(evalPow2(l, r, w, sx, nb.signed, nb.width));
         }
-        if (isArithBitBinOp(c.op)) return K(Number(evalArithBit2(c.op, lv, rv, w, sx)));
+        if (isArithBitBinOp(c.op)) return K(evalArithBit2(c.op, l, r, w, sx));
         return c;
       }
       case 'mux': {
         const sv = val.get(c.sel);
         if (sv === undefined) return c;
-        const take = sv !== 0 ? c.t : c.f;
+        const take = sv !== 0n ? c.t : c.f;
         if (N[take].width !== N[c.out].width) return c; // widening mux: leave it
         const tv = val.get(take);
         if (tv !== undefined) return K(tv);
         return { kind: 'cast', a: take, out: c.out };
       }
       case 'concat': {
-        if (N[c.out].width > 32) return c;
-        let v = 0;
+        let v = 0n;
         for (const p of c.parts) {
           const pv = val.get(p.net);
           if (pv === undefined) return c;
-          v = (((v << p.width) >>> 0) | (pv & maskOf(p.width))) >>> 0;
+          v = (v << BigInt(p.width)) | (pv & maskConst(p.width));
         }
         return K(v);
       }
       case 'repl': {
-        if (N[c.out].width > 32) return c;
         const pv = val.get(c.part);
         if (pv === undefined) return c;
-        let v = 0;
-        for (let i = 0; i < c.count; i++)
-          v = (((v << c.partWidth) >>> 0) | (pv & maskOf(c.partWidth))) >>> 0;
+        const pm = pv & maskConst(c.partWidth);
+        let v = 0n;
+        for (let i = 0; i < c.count; i++) v = (v << BigInt(c.partWidth)) | pm;
         return K(v);
       }
       default:
@@ -206,7 +210,7 @@ export function cse(nl: Netlist): Netlist {
     let key: string;
     switch (c.kind) {
       case 'const':
-        key = `C:${c.value}:${sig}`;
+        key = `C:${constBitsOf(c, N[c.out].width).toString(16)}:${sig}`;
         break;
       case 'sig':
         key = `S:${c.name}:${sig}`;

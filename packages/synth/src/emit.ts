@@ -13,7 +13,12 @@ function decl(kind: string, width: number, signed: boolean, name: string): strin
   return `  ${kind} ${signed ? 'signed ' : ''}${range(width)}${name};`;
 }
 
-function literal(value: number, width: number, signed: boolean): string {
+function literal(value: number, width: number, signed: boolean, bigValue?: bigint): string {
+  if (width > 32 || bigValue !== undefined) {
+    const mask = (1n << BigInt(width)) - 1n;
+    const bv = (bigValue ?? BigInt(value >>> 0)) & mask;
+    return `${width}'${signed ? 'sh' : 'h'}${bv.toString(16)}`;
+  }
   if (signed) return value < 0 ? `(-${width}'sd${-value})` : `${width}'sd${value}`;
   return `${width}'d${value >>> 0}`;
 }
@@ -78,7 +83,7 @@ export function emitVerilog(nl: Netlist): string {
   const rhs = (c: Cell): string => {
     switch (c.kind) {
       case 'const':
-        return literal(c.value, c.width, c.signed);
+        return literal(c.value, c.width, c.signed, c.bigValue);
       case 'sig':
         return id(c.name);
       case 'slice':
@@ -137,8 +142,14 @@ export function emitVerilog(nl: Netlist): string {
   };
   for (const f of nl.dffs) {
     const d = domain(f.clk, f.edge, f.arst);
-    if (f.arst)
-      d.resets.push(`      ${id(f.q)} <= ${regWidth.get(f.q) ?? 32}'d${f.arst.value >>> 0};`);
+    if (f.arst) {
+      const rw = regWidth.get(f.q) ?? 32;
+      const rstLit =
+        rw > 32 || f.arst.bigValue !== undefined
+          ? `${rw}'h${((f.arst.bigValue ?? BigInt(f.arst.value >>> 0)) & ((1n << BigInt(rw)) - 1n)).toString(16)}`
+          : `${rw}'d${f.arst.value >>> 0}`;
+      d.resets.push(`      ${id(f.q)} <= ${rstLit};`);
+    }
     d.flops.push(`${id(f.q)} <= ${n(f.d)};`);
   }
   for (const m of nl.memWrites) {

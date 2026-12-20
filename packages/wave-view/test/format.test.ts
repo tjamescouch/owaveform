@@ -23,6 +23,20 @@ describe('fmtVal', () => {
     expect(fmtVal(0, 8, 'dec', 1)).toBe('x'); // decimal can't show partial x
     expect(fmtVal(0x50, 8, 'hex', 0)).toBe('50'); // defined values unchanged
   });
+  it('formats >32-bit buses across hex, dec, signed, bin, and ascii with upper-bit x support', () => {
+    const w64 = 0xdeadbeef_cafebaben;
+    const low = Number(w64 & 0xffffffffn) >>> 0;
+    expect(fmtVal(low, 64, 'hex', 0, w64)).toBe('deadbeefcafebabe');
+    expect(fmtVal(low, 64, 'dec', 0, w64)).toBe(w64.toString(10));
+    expect(fmtVal(low, 64, 'signed', 0, w64)).toBe(BigInt.asIntN(64, w64).toString(10));
+    expect(fmtVal(low, 64, 'hex', 0, w64 & 0x0fffffff_ffffffffn, 0x80000000_00000000n)).toBe(
+      'xeadbeefcafebabe',
+    );
+    expect(fmtVal(low, 64, 'dec', 0, 0n, 0x1_0000_0000n)).toBe('x');
+    const ascii48 = 0x574156452121n;
+    expect(fmtVal(Number(ascii48 & 0xffffffffn) >>> 0, 48, 'ascii', 0, ascii48)).toBe('WAVE!!');
+    expect(fmtVal(1, 36, 'bin', 0, (1n << 35n) | 1n)).toBe('1' + '0'.repeat(34) + '1');
+  });
 });
 
 describe('xmaskAt', () => {

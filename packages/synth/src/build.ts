@@ -7,6 +7,7 @@
 // group builds cells at the group's width and signedness; leaves extend
 // into their context exactly as the evaluators do, so the emitted netlist
 // means the same thing to our kernel, to Icarus, and to the original.
+import type { Expr } from '@owaveform/grammar';
 import type { Design, ProcDef, RtExpr, RtLValue, RtStmt } from '@owaveform/kernel';
 import {
   assignCtx,
@@ -14,17 +15,20 @@ import {
   collectReads,
   collectWrites,
   evalConst,
+  evalInContext,
+  maskConst,
   maskOf,
+  numValueBits,
   partOf,
   selfSigned,
   selfWidth,
-  signExtend,
 } from '@owaveform/kernel';
 import type { Cell, Dff, Edge, MemWrite, Net, Netlist } from './ir.js';
 import { SynthError } from './ir.js';
 import { cellIns } from './passes.js';
 
 const NO_PARAMS = new Map<string, number>();
+const MAX_SYNTH_SIGNAL_WIDTH = 1024;
 
 class Builder {
   nets: Net[] = [];
@@ -51,7 +55,11 @@ class Builder {
     if (n === undefined) {
       const s = this.design.signals.get(name);
       if (!s) throw new SynthError(`unknown signal '${name}'`);
-      if (s.width > 32) throw new SynthError(`signal '${name}' is wider than 32 bits`);
+      if (s.width > MAX_SYNTH_SIGNAL_WIDTH) {
+        throw new SynthError(
+          `signal '${name}' exceeds maximum synthesizable width (${MAX_SYNTH_SIGNAL_WIDTH} bits)`,
+        );
+      }
       n = this.net(s.width, s.signed);
       this.cells.push({ kind: 'sig', name, out: n });
       this.sigNets.set(name, n);
@@ -59,17 +67,30 @@ class Builder {
     return n;
   }
 
-  /** Constant pattern on a net at exactly (width, signed). */
-  constN(value: number, width: number, signed: boolean): number {
-    const v = (value & maskOf(width)) >>> 0;
-    const key = `${v}:${width}:${signed}`;
+  /** Constant BigInt bit pattern on a net at exactly (width, signed). */
+  constBig(bits: bigint, width: number, signed: boolean): number {
+    const bv = bits & maskConst(width);
+    const v = Number(bv & 0xffffffffn) >>> 0;
+    const key = `${bv.toString(16)}:${width}:${signed}`;
     let n = this.constNets.get(key);
     if (n === undefined) {
       n = this.net(width, signed);
-      this.cells.push({ kind: 'const', out: n, value: v, width, signed: false });
+      this.cells.push({
+        kind: 'const',
+        out: n,
+        value: v,
+        width,
+        signed: false,
+        ...(width > 32 ? { bigValue: bv } : {}),
+      });
       this.constNets.set(key, n);
     }
     return n;
+  }
+
+  /** Constant pattern on a net at exactly (width, signed). */
+  constN(value: number, width: number, signed: boolean): number {
+    return this.constBig(BigInt(value >>> 0), width, signed);
   }
 
   /**
@@ -116,19 +137,34 @@ class Builder {
     switch (e.type) {
       case 'num': {
         const f = (e as { fill?: string }).fill;
-        if (f === '0' || f === '1') return this.constN(f === '1' ? maskOf(W) : 0, W, sx);
-        if (e.xmask || e.zmask)
+        if (f === '0' || f === '1') {
+          return this.constBig(f === '1' ? maskConst(W) : 0n, W, sx);
+        }
+        if (
+          e.xmask ||
+          e.zmask ||
+          (e as { wideX?: unknown }).wideX ||
+          (e as { wideZ?: unknown }).wideZ ||
+          f === 'x' ||
+          f === 'z'
+        ) {
           throw new SynthError(`literal with x/z digits is not synthesizable`);
+        }
         // an unsized decimal of 2^31 or more needs 33+ bits; cutting it to
         // 32 would synthesize wrong logic for signed comparisons (F126)
         const uw = (e as { uwidth?: number }).uwidth;
-        if ((uw != null && uw > 32) || (e as { wideWords?: unknown }).wideWords != null)
+        const isUnsized = !!(e as { unsized?: boolean }).unsized;
+        const based = (e as { based?: number }).based;
+        if (
+          isUnsized &&
+          ((uw != null && uw > 32) || ((!based || based === 10) && numValueBits(e) >= 0x8000_0000n))
+        ) {
           throw new SynthError(
             `unsized decimal of 2^31 or more is not synthesizable — size the literal (e.g. 33'd3000000000)`,
           );
-        let v = (e.value & maskOf(e.width)) >>> 0;
-        if (sx && e.width < W && e.width < 32) v = (signExtend(v, e.width) & maskOf(W)) >>> 0;
-        return this.constN(v, W, sx);
+        }
+        const bits = evalInContext(e as Expr, W, sx, new Map());
+        return this.constBig(bits, W, sx);
       }
       case 'id':
         return this.ext(this.sig(e.name), W, sx);
@@ -285,7 +321,7 @@ function execEdge(b: Builder, proc: ProcDef): void {
   }
   let body: RtStmt = proc.body;
   let arst: { sig: string; edge: Edge } | undefined;
-  const resetVals = new Map<string, number>();
+  const resetVals = new Map<string, bigint>();
   let clk: string, edge: Edge;
 
   if (proc.sens.length === 2 && proc.sens.every((x) => x.edge !== null)) {
@@ -318,6 +354,9 @@ function execEdge(b: Builder, proc: ProcDef): void {
         throw new SynthError(`reset branch of '${rst.sig}' is not constant register resets`);
       const sig = b.design.signals.get(st.lv.name);
       if (!sig) throw new SynthError(`reset of unknown signal '${st.lv.name}'`);
+      if (collectReads(st.expr, b.design, new Set()).size > 0) {
+        throw new SynthError(`non-constant reset value for '${st.lv.name}'`);
+      }
       try {
         // the constant still obeys the assignment context: -4'sd3 into an
         // 8-bit register sign-extends before masking, ~4'd0 inverts at the
@@ -325,7 +364,7 @@ function execEdge(b: Builder, proc: ProcDef): void {
         const [rw, rs] = assignCtx(st.lv as RtLValue, st.expr, b.wctx);
         resetVals.set(
           st.lv.name,
-          (evalConst(st.expr, NO_PARAMS, undefined, rw, rs) & maskOf(sig.width)) >>> 0,
+          evalInContext(st.expr as Expr, rw, rs, new Map()) & maskConst(sig.width),
         );
       } catch {
         throw new SynthError(`non-constant reset value for '${st.lv.name}'`);
@@ -443,12 +482,22 @@ function execEdge(b: Builder, proc: ProcDef): void {
   for (const [q, d] of env) {
     if (b.dffs.some((f) => f.q === q))
       throw new SynthError(`register '${q}' is written from two edge processes`);
+    const rv = arst ? resetVals.get(q)! : 0n;
+    const qSig = b.design.signals.get(q)!;
     b.dffs.push({
       q,
       d,
       clk,
       edge,
-      ...(arst ? { arst: { ...arst, value: resetVals.get(q)! } } : {}),
+      ...(arst
+        ? {
+            arst: {
+              ...arst,
+              value: Number(rv & 0xffffffffn) >>> 0,
+              ...(qSig.width > 32 ? { bigValue: rv } : {}),
+            },
+          }
+        : {}),
     });
   }
 }
@@ -472,7 +521,17 @@ function combTarget(proc: ProcDef): { lv: RtLValue; expr: RtExpr } {
 /** does this constant expression contain an x/z literal anywhere? */
 function hasXZ(e: RtExpr): boolean {
   if (!e || typeof e !== 'object') return false;
-  if (e.type === 'num') return !!(e.xmask || e.zmask);
+  if (e.type === 'num') {
+    const f = (e as { fill?: string }).fill;
+    return !!(
+      e.xmask ||
+      e.zmask ||
+      (e as { wideX?: unknown }).wideX ||
+      (e as { wideZ?: unknown }).wideZ ||
+      f === 'x' ||
+      f === 'z'
+    );
+  }
   for (const k of ['l', 'r', 'e', 'c', 't', 'f'] as const) {
     const sub = (e as unknown as Record<string, RtExpr>)[k];
     if (sub && hasXZ(sub)) return true;
