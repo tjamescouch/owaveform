@@ -32,8 +32,38 @@ jobs:
           echo "/opt/iverilog-13.0/bin" >> "$GITHUB_PATH"
           /opt/iverilog-13.0/bin/iverilog -V | head -n 1
       - run: pnpm install --frozen-lockfile
+      - name: Compute date-based seed
+        run: |
+          SEED=$(date -u +%Y%m%d)
+          echo "SEED=$SEED" >> "$GITHUB_ENV"
+          echo "Nightly diffuzz seed: $SEED"
       - name: Random differential fuzz (500 cases)
-        run: pnpm diffuzz -n 500
+        run: pnpm diffuzz -n 500 --seed "$SEED"
+      - name: Mixed runtime-signal + large-constant fuzz (300 cases)
+        run: |
+          pnpm --filter @owaveform/diffuzz exec node --import tsx -e "
+          import { writeFileSync } from 'node:fs';
+          import { generateMixed } from './src/gen-mixed.js';
+          import { hasIcarus, runMixedCase } from './src/run.js';
+          if (!hasIcarus()) throw new Error('iverilog 13.0 required');
+          const base = Number(process.env.SEED);
+          console.log('diffuzz:mixed: 300 cases from base seed ' + base);
+          let fail = 0;
+          for (let i = 0; i < 300; i++) {
+            const seed = (base + i * 2654435761) >>> 0;
+            const diff = runMixedCase(seed);
+            if (diff) {
+              fail++;
+              const file = 'diffuzz-fail-' + seed + '-m.v';
+              writeFileSync(file, generateMixed(seed));
+              console.error('FAIL seed=' + seed + '-m ' + diff + ' -> ' + file);
+            }
+          }
+          if (fail) process.exit(1);
+          console.log('diffuzz:mixed: 300/300 agree with Icarus');
+          "
+      - name: Parameter chain fuzz (500 cases)
+        run: pnpm diffuzz:params -- -n 500 --seed "$SEED"
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
