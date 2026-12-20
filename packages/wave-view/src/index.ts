@@ -11,10 +11,15 @@ export {
   fmtDelta,
   fmtPs,
   valueAt,
+  xmaskAt,
+  wideValueAt,
+  wideXmaskAt,
+  entryAt,
   gridSpacing,
   RADIXES,
   type Radix,
   type TimeAxis,
+  type TraceChange,
 } from './format.js';
 export {
   bitLaneGeom,
@@ -22,6 +27,7 @@ export {
   nextChange,
   prevChange,
   type ChangeList,
+  type BusLabelRun,
   type BitLaneGeom,
   type BusLaneGeom,
 } from './geom.js';

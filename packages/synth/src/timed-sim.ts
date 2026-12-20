@@ -40,6 +40,8 @@ export interface StimulusPoint {
   timePs: number;
   value: number;
   xmask?: number;
+  wideVal?: bigint;
+  wideX?: bigint;
 }
 
 export interface TimedSimOptions {
@@ -293,8 +295,7 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
 
   const sigsByBit: string[][] = Array.from({ length: m.nBits }, () => []);
   for (const [name, bits] of sigMap) {
-    const lim = Math.min(bits.length, 32);
-    for (let i = 0; i < lim; i++) {
+    for (let i = 0; i < bits.length; i++) {
       const b = bits[i];
       if (b > 1 && !sigsByBit[b].includes(name)) sigsByBit[b].push(name);
     }
@@ -326,13 +327,36 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
   const heap = new EventHeap();
   let seq = 0;
 
-  const setPortAtZero = (portName: string, value: number, xmask = 0): void => {
+  const bitFromStim = (
+    i: number,
+    value: number,
+    xmask: number,
+    wideVal?: bigint,
+    wideX?: bigint,
+  ): BitVal => {
+    if (wideVal !== undefined || wideX !== undefined) {
+      const bi = BigInt(i);
+      const isX = wideX !== undefined && ((wideX >> bi) & 1n) !== 0n;
+      if (isX) return BIT_X;
+      const wv = wideVal ?? BigInt(value >>> 0);
+      return Number((wv >> bi) & 1n) as 0 | 1;
+    }
+    const isX = i < 32 && ((xmask >>> i) & 1) !== 0;
+    return isX ? BIT_X : i < 32 ? (((value >>> i) & 1) as 0 | 1) : 0;
+  };
+
+  const setPortAtZero = (
+    portName: string,
+    value: number,
+    xmask = 0,
+    wideVal?: bigint,
+    wideX?: bigint,
+  ): void => {
     const bits = m.portBits.get(portName) ?? [];
     for (let i = 0; i < bits.length; i++) {
       const b = bits[i];
       if (b <= 1) continue;
-      const isX = i < 32 && ((xmask >>> i) & 1) !== 0;
-      vals[b] = isX ? BIT_X : i < 32 ? (((value >>> i) & 1) as 0 | 1) : 0;
+      vals[b] = bitFromStim(i, value, xmask, wideVal, wideX);
     }
   };
 
@@ -341,13 +365,14 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
     timePs: number,
     value: number,
     xmask = 0,
+    wideVal?: bigint,
+    wideX?: bigint,
   ): void => {
     const bits = m.portBits.get(portName) ?? [];
     for (let i = 0; i < bits.length; i++) {
       const b = bits[i];
       if (b <= 1) continue;
-      const isX = i < 32 && ((xmask >>> i) & 1) !== 0;
-      const bv: BitVal = isX ? BIT_X : i < 32 ? (((value >>> i) & 1) as 0 | 1) : 0;
+      const bv = bitFromStim(i, value, xmask, wideVal, wideX);
       if (timePs <= 0) {
         vals[b] = bv;
       } else if (timePs <= maxTimePs) {
@@ -361,7 +386,7 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
     if (Object.prototype.hasOwnProperty.call(customStim, p.name)) {
       const pts = [...customStim[p.name]].sort((a, b) => a.timePs - b.timePs);
       for (const pt of pts) {
-        schedulePortTransition(p.name, pt.timePs, pt.value, pt.xmask ?? 0);
+        schedulePortTransition(p.name, pt.timePs, pt.value, pt.xmask ?? 0, pt.wideVal, pt.wideX);
       }
       continue;
     }
@@ -425,7 +450,7 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
 
   // Seed t=0 waveform change entries for every tracked RTL signal
   const changes = new Map<string, Change[]>();
-  const readWord = (bits: BitId[]): [number, number] => {
+  const readChange = (timePs: number, bits: BitId[]): Change => {
     let v = 0;
     let x = 0;
     const lim = Math.min(bits.length, 32);
@@ -434,12 +459,21 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
       if (bv === 1) v = (v | (1 << i)) >>> 0;
       else if (bv === BIT_X) x = (x | (1 << i)) >>> 0;
     }
-    return [v >>> 0, x >>> 0];
+    if (bits.length <= 32) return [timePs, v >>> 0, x >>> 0];
+    let wv = 0n;
+    let wx = 0n;
+    for (let i = 0; i < bits.length; i++) {
+      const bv = vals[bits[i]];
+      if (bv === 1) wv |= 1n << BigInt(i);
+      else if (bv === BIT_X) wx |= 1n << BigInt(i);
+    }
+    return wx !== 0n ? [timePs, v >>> 0, x >>> 0, wv, wx] : [timePs, v >>> 0, x >>> 0, wv];
   };
+  const sameChangeVal = (a: Change, b: Change): boolean =>
+    a[1] === b[1] && (a[2] ?? 0) === (b[2] ?? 0) && a[3] === b[3] && (a[4] ?? 0n) === (b[4] ?? 0n);
 
   for (const [name, bits] of sigMap) {
-    const [v, x] = readWord(bits);
-    changes.set(name, [[0, v, x]]);
+    changes.set(name, [readChange(0, bits)]);
   }
 
   const combDrivenBits = new Set<BitId>();
@@ -744,11 +778,11 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
 
     for (const sName of dirtySignals) {
       const bits = sigMap.get(sName)!;
-      const [v, x] = readWord(bits);
+      const entry = readChange(nowPs, bits);
       const list = changes.get(sName)!;
       const last = list[list.length - 1];
-      if (!last || last[1] !== v || (last[2] ?? 0) !== x) {
-        list.push([nowPs, v, x]);
+      if (!last || !sameChangeVal(last, entry)) {
+        list.push(entry);
       }
     }
   }
@@ -757,7 +791,7 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
     changes,
     signals: orderedNames.map((name) => ({
       name,
-      width: Math.min((sigMap.get(name) ?? []).length, 32),
+      width: (sigMap.get(name) ?? []).length,
       isClk: name === clkPort?.name,
     })),
     clkName: clkPort?.name,

@@ -9,7 +9,16 @@
  * The caller translates each lane into place.
  */
 
-export type ChangeList = [number, number, number?][];
+export type ChangeList = [number, number, number?, bigint?, bigint?][];
+
+export type BusLabelRun = [
+  tStart: number,
+  tEnd: number,
+  value: number,
+  xmask: number,
+  wideVal?: bigint,
+  wideX?: bigint,
+];
 
 export interface BitLaneGeom {
   /** horizontal level segments + transition edges: [x1,y1,x2,y2] quads */
@@ -24,8 +33,8 @@ export interface BusLaneGeom {
   line: number[];
   band: number[];
   xline: number[];
-  /** stable value runs wide enough to matter: [tStart, tEnd, value, xmask] */
-  labels: [number, number, number, number][];
+  /** stable value runs wide enough to matter: [tStart, tEnd, value, xmask, wideVal?, wideX?] */
+  labels: BusLabelRun[];
 }
 
 /** index of the last change with time <= t, or -1 */
@@ -52,25 +61,37 @@ function walk(
   t0: number,
   t1: number,
   colW: number,
-  onRun: (a: number, b: number, v: number, x: number, edgeAtB: boolean) => void,
+  onRun: (
+    a: number,
+    b: number,
+    v: number,
+    x: number,
+    edgeAtB: boolean,
+    wv: bigint | undefined,
+    wx: bigint | undefined,
+  ) => void,
   onBand: (a: number, b: number, vEnd: number) => void,
 ): void {
   let i = idxAt(list, t0);
   let v = i >= 0 ? list[i][1] : 0;
   let x = i >= 0 ? (list[i][2] ?? 0) : 0;
+  let wv = i >= 0 ? list[i][3] : undefined;
+  let wx = i >= 0 ? list[i][4] : undefined;
   let t = t0;
   i++;
   while (t < t1) {
     const next = i < list.length ? Math.min(list[i][0], t1) : t1;
     if (i >= list.length || list[i][0] >= t1) {
-      onRun(t, t1, v, x, false);
+      onRun(t, t1, v, x, false, wv, wx);
       return;
     }
     if (next - t >= colW || i + 1 >= list.length || list[i + 1][0] - list[i][0] >= colW) {
       // resolvable transition
-      onRun(t, next, v, x, true);
+      onRun(t, next, v, x, true, wv, wx);
       v = list[i][1];
       x = list[i][2] ?? 0;
+      wv = list[i][3];
+      wx = list[i][4];
       t = next;
       i++;
     } else {
@@ -81,6 +102,8 @@ function walk(
       while (i < list.length && list[i][0] <= bandEnd && list[i][0] < t1) {
         v = list[i][1];
         x = list[i][2] ?? 0;
+        wv = list[i][3];
+        wx = list[i][4];
         bandEnd = Math.max(bandEnd, list[i][0] + colW);
         i++;
       }
@@ -137,20 +160,25 @@ export function busLaneGeom(
   const line: number[] = [];
   const band: number[] = [];
   const xline: number[] = [];
-  const labels: [number, number, number, number][] = [];
+  const labels: BusLabelRun[] = [];
   const XW = colW * 2; // X-crossing width scales with zoom
   walk(
     list,
     t0,
     t1,
     colW,
-    (a, b, v, x, edge) => {
-      const rails = x !== 0 ? xline : line;
+    (a, b, v, x, edge, wv, wx) => {
+      const hasX = x !== 0 || (wx !== undefined && wx !== 0n);
+      const rails = hasX ? xline : line;
       const a2 = a + (a === t0 ? 0 : XW / 2);
       const b2 = b - (edge ? XW / 2 : 0);
       if (b2 > a2) rails.push(a2, yHi, b2, yHi, a2, yLo, b2, yLo);
       if (edge) rails.push(b - XW / 2, yHi, b + XW / 2, yLo, b - XW / 2, yLo, b + XW / 2, yHi);
-      if (b - a >= labelMinW) labels.push([a, b, v, x]);
+      if (b - a >= labelMinW) {
+        if (wv === undefined && wx === undefined) labels.push([a, b, v, x]);
+        else if (wx === undefined) labels.push([a, b, v, x, wv]);
+        else labels.push([a, b, v, x, wv, wx]);
+      }
     },
     (a, b) => band.push(a, b),
   );

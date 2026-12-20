@@ -144,11 +144,19 @@ describe('outside the subset fails loudly, never silently', () => {
     ).toThrowError(/never reset/);
   });
 
-  it('rejects signals wider than 32 bits', () => {
+  it('synthesizes signals wider than 32 bits (up to 1024 bits) and rejects >1024-bit signals', () => {
+    const nl = synthesize(
+      elaborate(
+        parse(`module t(a, y); input [39:0] a; output [39:0] y;
+          assign y = a; endmodule`),
+      ),
+    );
+    expect(nl.ports.map((p) => p.width)).toEqual([40, 40]);
+
     expect(
-      synth(`module t(a, y); input [39:0] a; output [39:0] y;
+      synth(`module t(a, y); input [1024:0] a; output [1024:0] y;
         assign y = a; endmodule`),
-    ).toThrowError(/wider than 32 bits/);
+    ).toThrowError(/signal widths > 1024/);
   });
 
   it('rejects wide memory words and initialized registers', () => {

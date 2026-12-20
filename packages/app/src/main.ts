@@ -1021,7 +1021,7 @@ function displayVcd(name: string, doc: VcdDoc): void {
   }
   const sigs: WaveSignal[] = doc.vars.map((v) => ({
     name: v.path,
-    width: Math.min(v.width, 32),
+    width: v.width,
     isClk: /(^|[._])(clk|clock)$/i.test(v.name),
   }));
   setView('wave');

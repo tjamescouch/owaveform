@@ -166,4 +166,42 @@ describe('app static timing & gate-delay simulation UI', () => {
     w.__owaveformSetGateTiming(false, 100);
     expect(document.getElementById('timingBar')!.hidden).toBe(true);
   });
+
+  it('renders full 64-bit [63:0] bus widths and 16-nibble hex values in WaveView across RTL and Gate Timing modes', () => {
+    const w = window as any;
+    w.__owaveformSetGateTiming(false, 100);
+    w.__owaveformOpenProjectFiles(
+      {
+        'add64.v': `module add64(input [63:0] a, input [63:0] b, output [63:0] sum);
+          assign sum = a + b;
+        endmodule`,
+        'add64_tb.v': `module add64_tb;
+          reg [63:0] a, b;
+          wire [63:0] sum;
+          add64 uut (.a(a), .b(b), .sum(sum));
+          initial begin
+            a = 64'hdeadbeef_00000000;
+            b = 64'h00000000_cafebabe;
+            #10 $finish;
+          end
+        endmodule`,
+      },
+      'add64-proj',
+    );
+
+    const sumRowRtl = document.querySelector('.sigRow[data-sig="uut.sum"]')!;
+    expect(sumRowRtl).toBeTruthy();
+    expect(sumRowRtl.querySelector('.w')!.textContent).toBe('[63:0]');
+    expect(sumRowRtl.querySelector('.val')!.textContent).toBe('deadbeefcafebabe');
+
+    // Switch to picosecond Gate Timing: synthesized 64-bit carry chain settles to deadbeefcafebabe
+    w.__owaveformSetGateTiming(true, 100);
+    const sumRowGate = document.querySelector('.sigRow[data-sig="uut.sum"]')!;
+    expect(sumRowGate).toBeTruthy();
+    expect(sumRowGate.querySelector('.w')!.textContent).toBe('[63:0]');
+    expect(sumRowGate.querySelector('.val')!.textContent).toBe('deadbeefcafebabe');
+
+    w.__owaveformSetGateTiming(false, 100);
+    (document.getElementById('closeProject') as HTMLButtonElement).click();
+  });
 });

@@ -273,7 +273,14 @@ class Mapper {
     return this.orTree(a);
   }
 
-  constVec(value: number, width: number): BitId[] {
+  constVec(value: number, width: number, bigValue?: bigint): BitId[] {
+    if (bigValue !== undefined) {
+      const bits: BitId[] = [];
+      for (let i = 0; i < width; i++) {
+        bits.push(((bigValue >> BigInt(i)) & 1n) === 1n ? ONE : ZERO);
+      }
+      return bits;
+    }
     const bits: BitId[] = [];
     for (let i = 0; i < width; i++) bits.push(i < 32 && ((value >>> i) & 1) === 1 ? ONE : ZERO);
     // widths beyond 32: replicate the sign for negative JS values
@@ -404,7 +411,7 @@ class Mapper {
     const W = a.length;
     let cur = a;
     for (let i = 0; i < amt.length; i++) {
-      const by = 1 << i;
+      const by = 2 ** i;
       if (by >= W) {
         // a set bit at or beyond the width clears everything to fill
         const any = this.orTree(amt.slice(i));
@@ -788,7 +795,12 @@ class Mapper {
     }
     for (let i = 0; i < q.length; i++) {
       if (d.arst && rst) {
-        const v = i < 32 ? (((d.arst.value >>> i) & 1) as 0 | 1) : 0;
+        const v =
+          d.arst.bigValue !== undefined
+            ? (Number((d.arst.bigValue >> BigInt(i)) & 1n) as 0 | 1)
+            : i < 32
+              ? (((d.arst.value >>> i) & 1) as 0 | 1)
+              : 0;
         arst = { lsr: rst[0], inv: d.arst.edge === 'negedge', value: v };
       }
       this.ffs.push({ q: q[i], d: bits[i], clk: clkBits[0], edge: d.edge, arst });
@@ -799,7 +811,7 @@ class Mapper {
     const out = this.netW(c.out);
     switch (c.kind) {
       case 'const':
-        return this.constVec(c.value, out.width);
+        return this.constVec(c.value, out.width, c.bigValue);
       case 'sig': {
         const s = this.signal(c.name);
         const signed = this.sigSigned(c.name);
