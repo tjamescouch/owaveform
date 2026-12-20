@@ -321,8 +321,20 @@ export interface Num {
   type: 'num';
   width: number;
   value: number;
-  /** plain decimal literals are signed per Verilog-2001 */
+  /** plain decimal and `'sd`/`'sh`/`'sb`/`'so` literals are signed */
   signed?: boolean;
+  /** true when written without an explicit bit-width prefix (`5`, `'hff`, `'d100`) */
+  unsized?: boolean;
+  /** true when materialized from an already-evaluated Constant (`constToNum`) */
+  fromConst?: boolean;
+  /** radix (2, 8, 10, 16) when written with `'base`, omitted for plain decimals */
+  based?: number;
+  /** parsed bit-width of an unsized based literal (before 32-bit padding) */
+  basedWidth?: number;
+  /** self-determined width of an unsized literal when wider than 32 bits */
+  uwidth?: number;
+  /** SystemVerilog unbased unsized fill literal (`'0`, `'1`, `'x`, `'z`) */
+  fill?: string;
   /** Bits written as x (casex don't-care). Present only when nonzero. */
   xmask?: number;
   /** Bits written as z or ? (casez/casex don't-care). Present only when nonzero. */

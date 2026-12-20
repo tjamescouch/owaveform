@@ -2,74 +2,69 @@
   function binfold(head, tail) {
     return tail.reduce((l, t) => ({ type: "bin", op: t[1], l, r: t[3] }), head);
   }
-  // Parse a based literal, tracking x/z/? digits as don't-care masks
-  // (used by casez/casex; value bits read as 0 — 2-state, see SEMANTICS.md).
+  function wordsOf(v, width) {
+    const out = [];
+    const n = Math.ceil(width / 32);
+    for (let i = 0; i < n; i++) out.push(Number((v >> BigInt(32 * i)) & 0xffffffffn));
+    return out;
+  }
+  // Parse a based literal via BigInt throughout (no float64 rounding > 2^53),
+  // tracking x/z/? digits as don't-care masks and preserving bits > 32 on
+  // unsized based literals ('h1_0000_0000, 'd5000000000).
   function basedNum(widthStr, base, digits, signed = false) {
     const radix = { b: 2, h: 16, d: 10, o: 8 }[base.toLowerCase()];
     const clean = digits.replace(/_/g, "");
-    let value = 0, xmask = 0, zmask = 0;
+    const sized = widthStr != null;
+    let big = 0n, bx = 0n, bz = 0n;
+    let natW = 32;
     if (radix === 10) {
-      value = parseInt(clean.replace(/[xXzZ?]/g, "0"), 10) >>> 0;
+      big = BigInt(clean.replace(/[xXzZ?]/g, "0") || "0");
+      natW = signed
+        ? (big === 0n ? 1 : big.toString(2).length + 1)
+        : (big === 0n ? 1 : big.toString(2).length);
     } else {
-      const bits = { 2: 1, 8: 3, 16: 4 }[radix];
-      const full = (1 << bits) - 1;
+      const bits = BigInt({ 2: 1, 8: 3, 16: 4 }[radix]);
+      const full = (1n << bits) - 1n;
       for (const ch of clean) {
         const isX = ch === "x" || ch === "X";
         const isZ = ch === "z" || ch === "Z" || ch === "?";
-        const d = isX || isZ ? 0 : parseInt(ch, radix);
-        value = (((value << bits) >>> 0) | d) >>> 0;
-        xmask = (((xmask << bits) >>> 0) | (isX ? full : 0)) >>> 0;
-        zmask = (((zmask << bits) >>> 0) | (isZ ? full : 0)) >>> 0;
+        const d = isX || isZ ? 0n : BigInt(parseInt(ch, radix));
+        big = (big << bits) | d;
+        bx = (bx << bits) | (isX ? full : 0n);
+        bz = (bz << bits) | (isZ ? full : 0n);
       }
+      natW = clean.length * Number(bits);
     }
-    const width = widthStr == null ? 32 : parseInt(widthStr, 10);
+    const width = sized ? parseInt(widthStr, 10) : 32;
+    const effW = sized ? width : Math.max(32, natW);
+    const m = effW > 0 ? (1n << BigInt(effW)) - 1n : 0n;
     // left-extension: a leading x/z digit extends as x/z to the full width
-    if (radix !== 10) {
-      const bits = { 2: 1, 8: 3, 16: 4 }[radix];
-      const parsed = clean.length * bits;
-      const top = Math.min(width, 32);
-      if (parsed < top) {
-        let ext = 0;
-        for (let i = parsed; i < top; i++) ext = (ext | (1 << i)) >>> 0;
-        const first = clean[0];
-        if (first === "x" || first === "X") xmask = (xmask | ext) >>> 0;
-        else if (first === "z" || first === "Z" || first === "?") zmask = (zmask | ext) >>> 0;
-      }
+    if (radix !== 10 && natW < effW) {
+      const ext = m & ~((1n << BigInt(natW)) - 1n);
+      if (/^[xX]/.test(clean)) bx |= ext;
+      else if (/^[zZ?]/.test(clean)) bz |= ext;
     }
+    big &= m;
+    bx &= m;
+    bz &= m;
+    const value = Number(big & 0xffffffffn) >>> 0;
+    const xmask = Number(bx & 0xffffffffn) >>> 0;
+    const zmask = Number(bz & 0xffffffffn) >>> 0;
     const node = { type: "num", width, value };
-    if (width > 32) {
-      // keep the full constant: value and the masks above are its low word
-      const m = (1n << BigInt(width)) - 1n;
-      const words = (v) => {
-        const out = [];
-        for (let i = 0; i < Math.ceil(width / 32); i++)
-          out.push(Number((v >> BigInt(32 * i)) & 0xffffffffn));
-        return out;
-      };
-      if (radix === 10) {
-        node.wideWords = words(BigInt(clean.replace(/[xXzZ?]/g, "0")) & m);
-      } else {
-        const bits = BigInt({ 2: 1, 8: 3, 16: 4 }[radix]);
-        const full = (1n << bits) - 1n;
-        let big = 0n, bx = 0n, bz = 0n;
-        for (const ch of clean) {
-          const isX = /[xX]/.test(ch), isZ = /[zZ?]/.test(ch);
-          big = (big << bits) | BigInt(isX || isZ ? 0 : parseInt(ch, radix));
-          bx = (bx << bits) | (isX ? full : 0n);
-          bz = (bz << bits) | (isZ ? full : 0n);
-        }
-        // left-extension of a leading x/z digit, to the full width
-        const ext = m & ~((1n << (BigInt(clean.length) * bits)) - 1n);
-        if (/^[xX]/.test(clean)) bx |= ext;
-        if (/^[zZ?]/.test(clean)) bz |= ext;
-        node.wideWords = words(big & m);
-        if (bx & m) node.wideX = words(bx & m);
-        if (bz & m) node.wideZ = words(bz & m);
-      }
+    if (!sized) {
+      node.unsized = true;
+      node.based = radix;
+      node.basedWidth = natW;
+      if (effW > 32) node.uwidth = effW;
+    }
+    if (effW > 32) {
+      node.wideWords = wordsOf(big, effW);
+      if (bx) node.wideX = wordsOf(bx, effW);
+      if (bz) node.wideZ = wordsOf(bz, effW);
     }
     if (signed) node.signed = true;
-    if (xmask) node.xmask = xmask >>> 0;
-    if (zmask) node.zmask = zmask >>> 0;
+    if (xmask) node.xmask = xmask;
+    if (zmask) node.zmask = zmask;
     return node;
   }
 }
@@ -442,7 +437,7 @@ String
 Number
   = width:$[0-9]+ _ "'" s:[sS]? base:[bBhHdDoO] _ digits:$[0-9a-fA-FxXzZ_?]+
     { return basedNum(width, base, digits, !!s); }
-  / "'" s:[sS]? base:[bBhHdDoO] _ digits:$[0-9a-fA-F_]+
+  / "'" s:[sS]? base:[bBhHdDoO] _ digits:$[0-9a-fA-FxXzZ_?]+
     { return basedNum(null, base, digits, !!s); }
   / "'" b:[01xXzZ] !IdChar
     { // SystemVerilog fill literal: self-width 1, replicated across its
@@ -454,27 +449,17 @@ Number
       return node; }
   / digits:$([0-9][0-9_]*) {
       const clean = digits.replace(/_/g, "");
-      const full = parseInt(clean, 10);
+      const big = BigInt(clean);
       // an unsized decimal is SIGNED in Verilog, and one whose value
       // sets bit 31 or beyond is still a positive VALUE: Icarus holds
       // it as a signed literal just wide enough for the value plus a
-      // zero sign bit (33 bits for 3000000000, 65 for 2^63). Marking
-      // it unsigned instead (the first F66 fix) turned every signed
-      // expression around it unsigned: s > -2147483648 read 5 > 2^31
-      // (F75). uwidth carries the self-width for constant contexts;
-      // 32-bit run-time contexts keep the wrapped 32-bit pattern,
-      // which is also Icarus's behaviour there.
-      const node = { type: "num", width: 32, value: full >>> 0,
+      // zero sign bit (33 bits for 3000000000, 65 for 2^63).
+      const node = { type: "num", width: 32, value: Number(big & 0xffffffffn) >>> 0,
                      signed: true, unsized: true };
-      if (full >= 0x80000000) {
-        let big = BigInt(clean);
+      if (big >= 0x80000000n) {
         node.uwidth = big.toString(2).length + 1;
-        if (full > 0xffffffff) {
-          // keeps its full value for wide-constant contexts (F47);
-          // 32-bit contexts still truncate
-          const words = [];
-          while (big > 0n) { words.push(Number(big & 0xffffffffn)); big >>= 32n; }
-          node.wideWords = words;
+        if (big > 0xffffffffn) {
+          node.wideWords = wordsOf(big, node.uwidth);
         }
       }
       return node;
