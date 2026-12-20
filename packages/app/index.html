@@ -15,9 +15,7 @@
   <body>
     <header>
       <div class="wordmark">WAVE<span class="slash">/</span>FORM</div>
-      <div class="tagline">
-        verilog subset &middot; peggy-generated parser &middot; three.js raster
-      </div>
+      <div id="status"></div>
       <div class="spacer"></div>
       <div id="tabs" role="group" aria-label="View mode">
         <button type="button" data-view="wave">WAVE</button>
@@ -26,52 +24,102 @@
           SPLIT
         </button>
       </div>
-      <button id="run" title="Ctrl+Enter">RUN</button>
-      <button
-        id="menuBtn"
-        class="ghost"
-        aria-label="More"
-        aria-expanded="false"
-        aria-controls="more"
-      >
-        &#8943;
-      </button>
-      <div id="more">
-        <div class="ctrl first">
-          <label for="examples">EXAMPLES</label>
-          <select id="examples" aria-label="Load example"></select>
+      <div class="menuWrap">
+        <button
+          id="importBtn"
+          type="button"
+          class="ghost"
+          aria-expanded="false"
+          aria-controls="importMenu"
+          title="Import a project folder, Verilog/ZIP/VCD file, or built-in example"
+        >
+          IMPORT <span class="caret" aria-hidden="true">&#9662;</span>
+        </button>
+        <div id="importMenu" class="menuPanel" role="menu" aria-label="Import">
+          <button
+            id="openFolder"
+            type="button"
+            class="menuItem"
+            role="menuitem"
+            title="Select a Verilog project directory from your computer"
+          >
+            <span class="miTitle">Project Folder&hellip;</span>
+            <span class="miSub">Directory of .v / .sv source files</span>
+          </button>
+          <button
+            id="openVcd"
+            type="button"
+            class="menuItem"
+            role="menuitem"
+            title="Select .v/.sv files, a .zip project archive, a .vcd trace, or a .json bundle"
+          >
+            <span class="miTitle">Files, ZIP, or VCD&hellip;</span>
+            <span class="miSub">.v, .sv, .zip, .vcd, or .json</span>
+          </button>
+          <div class="menuSep" role="separator"></div>
+          <div class="menuField">
+            <label for="examples">Built-in Example</label>
+            <select id="examples" aria-label="Load example"></select>
+          </div>
+          <div class="menuHint">Or drag &amp; drop a folder, .zip, .v, or .vcd anywhere</div>
         </div>
-        <div class="ctrl first">
-          <label for="cycles">CYCLES</label>
-          <input id="cycles" type="number" min="1" max="4000" value="96" />
+      </div>
+      <button id="run" type="button" title="Run simulation (Ctrl+Enter)">RUN</button>
+      <div class="menuWrap">
+        <button
+          id="menuBtn"
+          type="button"
+          class="ghost"
+          aria-label="More options"
+          aria-expanded="false"
+          aria-controls="more"
+          title="Share, save session, fit waveform, and simulation cycles"
+        >
+          &#8943;
+        </button>
+        <div id="more" class="menuPanel" role="menu" aria-label="More options">
+          <button
+            id="share"
+            type="button"
+            class="menuItem"
+            role="menuitem"
+            title="Copy share link (max 8,192 chars) or download full project bundle"
+          >
+            <span class="miTitle">Share Link / Bundle</span>
+            <span class="miSub">Copy URL or download project bundle</span>
+          </button>
+          <button
+            id="saveSession"
+            type="button"
+            class="menuItem"
+            role="menuitem"
+            title="Download session sidecar JSON"
+          >
+            <span class="miTitle">Save Session&hellip;</span>
+            <span class="miSub">Download .owave.json sidecar</span>
+          </button>
+          <button
+            id="fit"
+            type="button"
+            class="menuItem"
+            role="menuitem"
+            title="Zoom waveform to full simulation span (F)"
+          >
+            <span class="miRow">
+              <span class="miTitle">Fit Waveform</span>
+              <kbd>F</kbd>
+            </span>
+            <span class="miSub">Zoom to full simulation span</span>
+          </button>
+          <div class="menuSep" role="separator"></div>
+          <div class="ctrl menuCtrl">
+            <label for="cycles">Max Cycles</label>
+            <input id="cycles" type="number" min="1" max="4000" value="96" />
+          </div>
         </div>
-        <button id="fit" class="ghost">FIT</button>
-        <button
-          id="openFolder"
-          class="ghost"
-          title="Open a Verilog project folder (or drop a folder / .zip)"
-        >
-          FOLDER
-        </button>
-        <button
-          id="openVcd"
-          class="ghost"
-          title="Open .v/.sv, .zip project, .vcd, or session .json — or drop anywhere"
-        >
-          OPEN
-        </button>
-        <button id="saveSession" class="ghost" title="download session sidecar JSON">SAVE</button>
-        <button
-          id="share"
-          class="ghost"
-          title="copy share link (max 8,192 chars) or download full project bundle"
-        >
-          SHARE
-        </button>
       </div>
       <input id="vcdFile" type="file" multiple hidden />
       <input id="folderInput" type="file" webkitdirectory directory multiple hidden />
-      <div id="status"></div>
     </header>
     <main>
       <section id="editorPane">

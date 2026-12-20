@@ -185,6 +185,37 @@ b101 "
     expect(menu.getAttribute('aria-expanded')).toBe('false');
   });
 
+  it('groups import and secondary actions under mutually exclusive IMPORT and More menus', () => {
+    const importBtn = document.getElementById('importBtn')!;
+    const importMenu = document.getElementById('importMenu')!;
+    const menuBtn = document.getElementById('menuBtn')!;
+    const more = document.getElementById('more')!;
+
+    // Top-level header keeps only view tabs, IMPORT, RUN, and More
+    expect(importMenu.querySelector('#openFolder')).toBeTruthy();
+    expect(importMenu.querySelector('#openVcd')).toBeTruthy();
+    expect(importMenu.querySelector('#examples')).toBeTruthy();
+    expect(more.querySelector('#share')).toBeTruthy();
+    expect(more.querySelector('#saveSession')).toBeTruthy();
+    expect(more.querySelector('#fit')).toBeTruthy();
+    expect(more.querySelector('#cycles')).toBeTruthy();
+
+    // Opening IMPORT opens #importMenu; opening More closes #importMenu
+    importBtn.click();
+    expect(importMenu.classList.contains('open')).toBe(true);
+    expect(importBtn.getAttribute('aria-expanded')).toBe('true');
+
+    menuBtn.click();
+    expect(importMenu.classList.contains('open')).toBe(false);
+    expect(importBtn.getAttribute('aria-expanded')).toBe('false');
+    expect(more.classList.contains('open')).toBe(true);
+
+    // Escape dismisses open menus
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    expect(more.classList.contains('open')).toBe(false);
+    expect(menuBtn.getAttribute('aria-expanded')).toBe('false');
+  });
+
   // LAST: this one replaces the loaded design, so it runs after
   // every demo-inspecting test
   it('follows a share link into the open tab (hashchange reloads #src=)', async () => {

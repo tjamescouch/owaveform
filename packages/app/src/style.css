@@ -38,10 +38,12 @@ body {
 }
 /* ---------- header ---------- */
 header {
+  position: relative;
+  z-index: 20;
   display: flex;
   align-items: center;
-  gap: 16px;
-  padding: 10px 16px;
+  gap: 10px;
+  padding: 8px 16px;
   border-bottom: 1px solid var(--line);
   background: var(--panel);
   flex: none;
@@ -51,15 +53,10 @@ header {
   letter-spacing: 0.35em;
   font-size: 14px;
   white-space: nowrap;
+  margin-right: 4px;
 }
 .wordmark .slash {
   color: var(--green);
-}
-.tagline {
-  color: var(--dim);
-  font-size: 11px;
-  letter-spacing: 0.08em;
-  white-space: nowrap;
 }
 .spacer {
   flex: 1;
@@ -75,8 +72,8 @@ header {
   letter-spacing: 0.08em;
 }
 input[type='number'] {
-  width: 72px;
-  background: var(--panel2);
+  width: 78px;
+  background: var(--bg);
   color: var(--ink);
   border: 1px solid var(--line);
   border-radius: 4px;
@@ -92,11 +89,12 @@ button {
   color: #06251a;
   border: none;
   border-radius: 4px;
-  padding: 6px 16px;
+  padding: 6px 14px;
   font: inherit;
   font-weight: 700;
   letter-spacing: 0.06em;
   cursor: pointer;
+  white-space: nowrap;
 }
 button:hover {
   filter: brightness(1.1);
@@ -107,18 +105,37 @@ button:focus-visible {
 }
 button.ghost {
   background: transparent;
-  color: var(--dim);
+  color: var(--ink);
   border: 1px solid var(--line);
   font-weight: 500;
 }
-button.ghost:hover {
+button.ghost:hover,
+button.ghost[aria-expanded='true'] {
+  background: var(--panel2);
+  border-color: var(--faint);
+  filter: none;
+}
+button .caret {
+  color: var(--dim);
+  font-size: 10px;
+  margin-left: 2px;
+}
+#menuBtn {
+  padding: 6px 11px;
+  color: var(--dim);
+}
+#menuBtn:hover,
+#menuBtn[aria-expanded='true'] {
   color: var(--ink);
 }
 #status {
   font-size: 11px;
   color: var(--dim);
-  min-width: 120px;
-  text-align: right;
+  min-width: 0;
+  max-width: 40vw;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 #status.ok {
   color: var(--green);
@@ -126,34 +143,18 @@ button.ghost:hover {
 #status.err {
   color: var(--pink);
 }
-/* on a wide screen the menu is simply part of the header, in reading order:
-   examples and cycles before RUN, the rest after it */
-#more {
-  display: contents;
-}
-header .first {
-  order: 1;
-}
-#run {
-  order: 2;
-}
-#more > button {
-  order: 3;
-}
-#status {
-  order: 4;
-}
 #tabs {
   display: flex;
   border: 1px solid var(--line);
   border-radius: 4px;
   overflow: hidden;
+  margin-right: 4px;
 }
 #tabs button {
   background: transparent;
   color: var(--dim);
   border-radius: 0;
-  padding: 5px 10px;
+  padding: 6px 10px;
   font-size: 11px;
   font-weight: 500;
   letter-spacing: 0.08em;
@@ -168,7 +169,103 @@ body[data-view='split'] #tabs [data-view='split'] {
   background: var(--panel2);
   color: var(--blue);
 }
-#menuBtn,
+
+/* ---------- dropdown menus (IMPORT & More) ---------- */
+.menuWrap {
+  position: relative;
+  display: flex;
+}
+.menuPanel {
+  display: none;
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  width: 268px;
+  padding: 6px;
+  flex-direction: column;
+  gap: 2px;
+  background: var(--panel2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.65);
+  z-index: 30;
+}
+.menuPanel.open {
+  display: flex;
+}
+button.menuItem {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  padding: 8px 10px;
+  background: transparent;
+  color: var(--ink);
+  border: none;
+  border-radius: 5px;
+  text-align: left;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  white-space: normal;
+}
+button.menuItem:hover {
+  background: rgba(134, 174, 255, 0.1);
+  filter: none;
+}
+.menuItem .miRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+}
+.menuItem .miTitle {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink);
+}
+.menuItem .miSub {
+  font-size: 10.5px;
+  font-weight: 400;
+  color: var(--dim);
+  letter-spacing: 0;
+}
+.menuItem kbd {
+  font: inherit;
+  font-size: 10px;
+  color: var(--dim);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  padding: 1px 5px;
+}
+.menuSep {
+  height: 1px;
+  background: var(--line);
+  margin: 4px 4px;
+}
+.menuField {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 10px;
+}
+.menuField label,
+.menuCtrl label {
+  font-size: 10.5px;
+  color: var(--dim);
+  letter-spacing: 0.06em;
+}
+.menuCtrl {
+  justify-content: space-between;
+  padding: 6px 10px;
+}
+.menuHint {
+  padding: 4px 10px 6px;
+  font-size: 10px;
+  color: var(--faint);
+  line-height: 1.4;
+}
 #touchBar {
   display: none;
 }
@@ -586,14 +683,14 @@ body[data-view='code'] #editorPane {
 
 /* ---------- phase 4: examples select ---------- */
 #examples {
-  background: var(--panel2);
+  width: 100%;
+  background: var(--bg);
   color: var(--ink);
   border: 1px solid var(--line);
   border-radius: 4px;
-  padding: 5px 8px;
+  padding: 6px 8px;
   font: inherit;
-  font-size: 11px;
-  max-width: 180px;
+  font-size: 11.5px;
 }
 #examples:focus-visible {
   outline: 1px solid var(--blue);
@@ -719,13 +816,11 @@ body[data-view='code'] #editorPane {
   }
   header {
     position: relative;
-    z-index: 5;
-    gap: 8px;
+    z-index: 20;
+    gap: 6px;
     padding: 5px 8px;
   }
   .wordmark,
-  .tagline,
-  header #fit,
   #dragbar,
   #dragMode,
   #measure .lbl,
@@ -754,33 +849,14 @@ body[data-view='code'] #editorPane {
   #tabs [data-view='split'] {
     display: none;
   }
-  #menuBtn {
-    display: block;
-    order: 3;
-    padding: 6px 12px;
+  .menuWrap {
+    position: static;
   }
-  #more {
-    display: none;
-    position: absolute;
+  .menuPanel {
     top: 100%;
     right: 8px;
     width: min(300px, calc(100vw - 16px));
-    padding: 12px;
-    gap: 10px;
-    flex-direction: column;
-    background: var(--panel2);
-    border: 1px solid var(--line);
     border-radius: 0 0 8px 8px;
-    box-shadow: 0 8px 24px #000a;
-  }
-  #more.open {
-    display: flex;
-  }
-  #more .ctrl {
-    justify-content: space-between;
-  }
-  #more .ctrl > :last-child {
-    width: 180px;
   }
   /* the status says its piece and goes; trouble stays until it is tapped */
   #status {
