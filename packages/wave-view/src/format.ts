@@ -1,12 +1,24 @@
 export type Radix = 'hex' | 'dec' | 'bin' | 'signed' | 'ascii';
 export type TimeAxis = 'cycles' | 'time' | 'ps';
+export type WideTracePlane = string | bigint;
 export type TraceChange = [
   time: number,
   value: number,
   xmask?: number,
-  wideVal?: bigint,
-  wideX?: bigint,
+  wideVal?: WideTracePlane,
+  wideX?: WideTracePlane,
 ];
+
+export function toWideBigInt(v: WideTracePlane | undefined): bigint | undefined {
+  if (v === undefined) return undefined;
+  return typeof v === 'bigint' ? v : BigInt(v);
+}
+
+export function hasWideUnknown(v: WideTracePlane | undefined): boolean {
+  if (v === undefined) return false;
+  if (typeof v === 'bigint') return v !== 0n;
+  return v !== '0x0' && BigInt(v) !== 0n;
+}
 
 export const RADIXES: Radix[] = ['hex', 'dec', 'bin', 'signed', 'ascii'];
 
@@ -25,14 +37,14 @@ export function fmtVal(
   w: number,
   radix: Radix,
   x = 0,
-  wideVal?: bigint,
-  wideX?: bigint,
+  wideVal?: WideTracePlane,
+  wideX?: WideTracePlane,
 ): string {
   if (w === 1) return x & 1 ? 'x' : String(v);
   if (w > 32) {
     const mask = (1n << BigInt(w)) - 1n;
-    const bv = (wideVal ?? BigInt(v >>> 0)) & mask;
-    const bx = (wideX ?? BigInt(x >>> 0)) & mask;
+    const bv = (toWideBigInt(wideVal) ?? BigInt(v >>> 0)) & mask;
+    const bx = (toWideBigInt(wideX) ?? BigInt(x >>> 0)) & mask;
     if (bx !== 0n && (radix === 'dec' || radix === 'signed')) return 'x';
     if (radix === 'dec') return bv.toString(10);
     if (radix === 'signed') return BigInt.asIntN(w, bv).toString(10);
@@ -125,13 +137,13 @@ export function xmaskAt(list: TraceChange[] | undefined, t: number): number {
 /** Full BigInt value of a >32-bit change list at time t, if recorded. */
 export function wideValueAt(list: TraceChange[] | undefined, t: number): bigint | undefined {
   const e = entryAt(list, t);
-  return e ? e[3] : undefined;
+  return e ? toWideBigInt(e[3]) : undefined;
 }
 
 /** Full BigInt xmask of a >32-bit change list at time t, if recorded. */
 export function wideXmaskAt(list: TraceChange[] | undefined, t: number): bigint | undefined {
   const e = entryAt(list, t);
-  return e ? e[4] : undefined;
+  return e ? toWideBigInt(e[4]) : undefined;
 }
 
 export function entryAt(list: TraceChange[] | undefined, t: number): TraceChange | null {

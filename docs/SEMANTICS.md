@@ -19,8 +19,10 @@ documented here. The seed differential corpus lives in
   differs proves inequality — found by diffuzz x-mode seed 1038. Relationals
   (`<` etc.) stay pessimistic (any x → x); no x-mode mismatch has demanded
   interval refinement yet. Traces record
-  `[time, value, xmask]` with a seeded t=0 entry per signal; the VCD writer emits
-  `x` bits.
+  `[time, value, xmask]` for signals up to 32 bits and
+  `[time, low32Value, low32Xmask, wideValHex, wideXHex?]` (`'0x...'` hex strings)
+  for signals wider than 32 bits, with a seeded t=0 entry per signal; the VCD
+  writer emits `x` bits across the full width.
 - **Single operator table (`ops.ts`, D24 Phase 4).** Every unary (`10`) and
   binary (`24`) operator is defined once on 4-state BigInt planes (`(v, x)`)
   with 2-state projections in `packages/kernel/src/ops.ts`, shared across
@@ -108,8 +110,10 @@ documented here. The seed differential corpus lives in
   NBA region → next delta**. No inactive (`#0`) or monitor regions.
 - Behavioral processes are single-threaded: a process suspended at a `#n` delay
   ignores its sensitivity triggers until it completes (LRM-conformant).
-- Edge detection is on the LSB of the watched signal over the {0, 1, x} lattice
-  (z counts as x): posedge = 0→1, 0→x, x→1; negedge mirrored (LRM Table 44).
+- Edge detection watches bit 0 of a whole-signal sensitivity item (`@(posedge clk)`)
+  or the constant bit-select named in `@(posedge count[3])` / `@(negedge s[0])`,
+  over the {0, 1, x} lattice (z counts as x): posedge = 0→1, 0→x, x→1; negedge
+  mirrored (LRM Table 44).
 - `always @(*)` infers its sensitivity from the statically collected read set,
   including signals read inside called functions and memory words (whole-memory
   sensitivity, not per-word).
@@ -134,7 +138,9 @@ settle…`) and moves on instead of hanging.
 - With no testbench at all, the Phase 0 implicit bench applies: clk toggles every
   time unit (posedge at odd times, one time unit per half-cycle), reset asserts for
   `resetCycles` (default 2) cycles, and every other top-level input counts cycles.
-- A free-running `always` must start with a nonzero `#n` (checked at elaboration).
+- A free-running `always` (no `@(...)`) must contain a nonzero `#n` delay (checked
+  at elaboration, including through called tasks) and must advance simulated time
+  on every iteration (checked at runtime).
 - Testbenches without `$finish` stop at `maxTime` (default 10,000 time units) with a
   warning.
 - `$time` is the raw time-unit counter; there is no `timescale` handling.
@@ -184,7 +190,8 @@ tests and a frozen diffuzz corpus (sv-seeds 3001-3100):
   their context (LRM 5.7.1) — so `s == '1` compares against `s`'s own
   width, not 32 ones, and `w = '1` paints a 40-bit target end to end.
   `'x`/`'z` follow the value system above: full-width x/z in 4-state
-  contexts, 0 in the 2-state paths (wide targets, synthesis refuses).
+  contexts, 0 in the 2-state paths (`bit`/`int`, function bodies, memories;
+  synthesis refuses x/z literals).
 - Everything else SystemVerilog (struct, interfaces, packages,
   `case inside`, `++`, ...) still rejects; see the boundary below.
 
@@ -236,19 +243,22 @@ FSMs and case qualifiers):
 
 ## Language subset boundary (rejected today; deferred)
 
-An outside behavioural review (2026-12-18) re-measured this boundary;
-the list below is what actually rejects at HEAD. Replication,
-`generate`, `signed`, `$signed`/`$unsigned`, `<<<`, `for` loops,
-`integer` declarations, indexed part-selects, 2-D arrays, and
-hierarchical references (including indexed generate scopes), once listed
-here, are supported now.
+Replication, `generate`, `signed`, `$signed`/`$unsigned`, `<<<`, `**`,
+`for`/`while`/`repeat` loops, `integer` declarations, indexed part-selects,
+2-D arrays, left-hand concatenations (`{a, b} = expr` and `assign {c, s} = ...`),
+gate primitives (`and`, `nand`, `or`, `nor`, `xor`, `xnor`, `not`, `buf`),
+static `task` declarations and calls (with `input`/`output`/`inout` ports,
+local declarations, and `#n` delays; `automatic` tasks are refused by name),
+constant bit-select sensitivity (`@(posedge count[3])`), and hierarchical
+references (including indexed generate scopes) are supported.
 
-- `real`, gates/UDPs, `specify`, `task`, named procedural blocks,
-  `while`/`repeat`/`forever` loops, `wait`, event control inside
-  statements (`repeat (n) @(posedge clk)` and friends), intra-assignment
-  delays (`a = #5 b`), `defparam`.
-- The power operator `**`, concatenation on the left-hand side, and
-  string literals as expression arguments.
+What still rejects at HEAD:
+
+- `real`, UDPs (`primitive`), `specify`, `automatic` tasks, named procedural
+  blocks (`begin : blk` with block-local declarations), `forever` loops, `wait`,
+  event control inside statements (`repeat (n) @(posedge clk)` and friends),
+  intra-assignment delays (`a = #5 b`), `defparam`.
+- String literals as general expression arguments (outside `$display`/`$write`/`$monitor` format strings).
 
 - Rejections surface as raw parser errors today; friendlier
   "`task` is not supported yet" messages are on the roadmap.
@@ -335,8 +345,10 @@ here, are supported now.
   viewer (z is not distinguished from x on import); signals that ever carried
   x/z are additionally flagged (`sawXZ`) in the app status line. Short vector
   values left-extend per the VCD spec (`bZ` on an 8-bit var is all-z; leading
-  0/1 extends with 0). Vectors wider than 32 bits keep their low 32 bits and
-  are flagged as truncated.
+  0/1 extends with 0). Vectors up to 4,096 bits (`MAX_VCD_WIDTH`) keep their low
+  32 bits at `entry[1..2]` and their full `'0x...'` hex value and xmask planes at
+  `entry[3..4]`; only vectors wider than 4,096 bits keep their low 4,096 bits and
+  are flagged in `truncated`.
 - Real-valued (`$var real`) signals are skipped.
 - Time is displayed in raw VCD ticks; `$timescale` is parsed and shown but not yet
   used to scale the axis (Phase 3).
@@ -379,8 +391,13 @@ here, are supported now.
   width (`>= 32`) and sign in derived parameters and runtime expressions
   (`F125`, `F127`, `F132`, `F157`, `F159`). A `generate` condition tests every
   bit of its value (`40'h100000000` and `4294967296` are true, `F127`).
-  Synthesis refuses a `2^31+` unsized decimal (`SynthError`, `F126`): size the
-  literal instead. Traces and the viewer carry the low 32 bits.
+  Synthesis supports signals and datapaths up to `1,024` bits (`MAX_SYNTH_WIDTH`),
+  refuses memories wider than `32` bits per word (`DP16KD` data-width limit), and
+  refuses a `2^31+` unsized decimal (`SynthError`, `F126`): size the literal
+  instead. Traces (`sim.changes`, VCD import/export, and Gate Timing) and the
+  viewer carry all bits (up to `1,024` bits in synthesis/simulation and `4,096`
+  bits in VCD), recording `[time, low32Value, low32Xmask, wideValHex, wideXHex?]`
+  with JSON-safe `'0x...'` hex strings for signals wider than 32 bits.
 - **Known differences from upstream Icarus bugs**:
   1. Shift-count expressions wider than 32 bits: `owaveform` uses the unsigned
      shift count directly; Icarus pads `<<`/`<<<` width by `+65536`.
@@ -396,6 +413,13 @@ here, are supported now.
      prints lowercase `x` consistently; Icarus prints lowercase `x` on a bare
      signal (`u27`) and uppercase `X` on the top nibble of an expression
      (`u27 * 1'b1`).
+  6. `repeat (c)` when `c` contains unknown (`x`/`z`) bits: `owaveform` executes
+     `0` iterations per IEEE 1364-2005 §9.7.3; Icarus 13 hangs instead of
+     treating an unknown count as zero.
+  7. Signed exponentiation `b ** e` wider than 32 bits with base `-1` and a
+     negative odd exponent (`reg signed [39:0] b = -1; reg signed [7:0] e = -3; b ** e`):
+     `owaveform` yields `-1` per IEEE 1364-2005 Table 5-6 (matching 32-bit mode),
+     whereas Icarus 13 yields `0` above 32 bits.
 - **Indexed part-selects** `[base +: w]` / `[base -: w]`: width constant, base may
   be dynamic (reads, blocking/non-blocking writes, functions).
 - **Tristate (Z-plane lite)**: whole-signal continuous assigns evaluate a (value,

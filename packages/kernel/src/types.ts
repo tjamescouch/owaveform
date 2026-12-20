@@ -144,13 +144,16 @@ export interface SimOptions {
   interpret?: boolean;
 }
 
-/** One trace entry: xmask is absent/0 when defined; signals >32 bits carry full wideVal/wideX. */
+/** Full >32-bit value or xmask plane: emitted as a JSON-safe `'0x...'` hex string (`bigint` also accepted by readers). */
+export type WidePlane = string | bigint;
+
+/** One trace entry: xmask is absent/0 when defined; signals >32 bits carry JSON-safe `'0x...'` wideVal/wideX. */
 export type Change = [
   time: number,
   value: number,
   xmask?: number,
-  wideVal?: bigint,
-  wideX?: bigint,
+  wideVal?: WidePlane,
+  wideX?: WidePlane,
 ];
 
 export interface SimResult {

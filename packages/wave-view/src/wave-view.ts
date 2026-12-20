@@ -24,6 +24,7 @@ import {
   fmtT,
   fmtVal,
   gridSpacing,
+  hasWideUnknown,
   valueAt,
   wideValueAt,
   wideXmaskAt,
@@ -32,6 +33,7 @@ import {
   type Radix,
   type TimeAxis,
   type TraceChange,
+  type WideTracePlane,
 } from './format.js';
 import { bitLaneGeom, busLaneGeom, nextChange, prevChange } from './geom.js';
 import { rows as buildRows, visibleSignals, type Row, type SignalDef } from './tree.js';
@@ -139,8 +141,8 @@ export class WaveView {
     b: number;
     v: number;
     x: number;
-    wv?: bigint;
-    wx?: bigint;
+    wv?: WideTracePlane;
+    wx?: WideTracePlane;
     sig: SignalDef;
   }[] = [];
   private lblPool: HTMLElement[] = [];
@@ -604,7 +606,7 @@ export class WaveView {
             lbl.wv,
             lbl.wx,
           );
-          d.style.color = lbl.x || (lbl.wx !== undefined && lbl.wx !== 0n) ? X_CSS : '';
+          d.style.color = lbl.x || hasWideUnknown(lbl.wx) ? X_CSS : '';
           used++;
         }
       }

@@ -40,6 +40,7 @@ jobs:
       - name: Random differential fuzz (500 cases)
         run: pnpm diffuzz -n 500 --seed "$SEED"
       - name: Mixed runtime-signal + large-constant fuzz (300 cases)
+        if: ${{ !cancelled() }}
         run: |
           pnpm --filter @owaveform/diffuzz exec node --import tsx -e "
           import { writeFileSync } from 'node:fs';
@@ -63,6 +64,7 @@ jobs:
           console.log('diffuzz:mixed: 300/300 agree with Icarus');
           "
       - name: Parameter chain fuzz (500 cases)
+        if: ${{ !cancelled() }}
         run: pnpm diffuzz:params -- -n 500 --seed "$SEED"
       - uses: actions/upload-artifact@v4
         if: failure()

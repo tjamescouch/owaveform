@@ -40,8 +40,8 @@ export interface StimulusPoint {
   timePs: number;
   value: number;
   xmask?: number;
-  wideVal?: bigint;
-  wideX?: bigint;
+  wideVal?: string | bigint;
+  wideX?: string | bigint;
 }
 
 export interface TimedSimOptions {
@@ -331,14 +331,14 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
     i: number,
     value: number,
     xmask: number,
-    wideVal?: bigint,
-    wideX?: bigint,
+    wideVal?: string | bigint,
+    wideX?: string | bigint,
   ): BitVal => {
     if (wideVal !== undefined || wideX !== undefined) {
       const bi = BigInt(i);
-      const isX = wideX !== undefined && ((wideX >> bi) & 1n) !== 0n;
-      if (isX) return BIT_X;
-      const wv = wideVal ?? BigInt(value >>> 0);
+      const wx = wideX !== undefined ? BigInt(wideX) : 0n;
+      if (((wx >> bi) & 1n) !== 0n) return BIT_X;
+      const wv = wideVal !== undefined ? BigInt(wideVal) : BigInt(value >>> 0);
       return Number((wv >> bi) & 1n) as 0 | 1;
     }
     const isX = i < 32 && ((xmask >>> i) & 1) !== 0;
@@ -349,8 +349,8 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
     portName: string,
     value: number,
     xmask = 0,
-    wideVal?: bigint,
-    wideX?: bigint,
+    wideVal?: string | bigint,
+    wideX?: string | bigint,
   ): void => {
     const bits = m.portBits.get(portName) ?? [];
     for (let i = 0; i < bits.length; i++) {
@@ -365,8 +365,8 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
     timePs: number,
     value: number,
     xmask = 0,
-    wideVal?: bigint,
-    wideX?: bigint,
+    wideVal?: string | bigint,
+    wideX?: string | bigint,
   ): void => {
     const bits = m.portBits.get(portName) ?? [];
     for (let i = 0; i < bits.length; i++) {
@@ -467,10 +467,13 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
       if (bv === 1) wv |= 1n << BigInt(i);
       else if (bv === BIT_X) wx |= 1n << BigInt(i);
     }
-    return wx !== 0n ? [timePs, v >>> 0, x >>> 0, wv, wx] : [timePs, v >>> 0, x >>> 0, wv];
+    const wvHex = `0x${wv.toString(16)}`;
+    return wx !== 0n
+      ? [timePs, v >>> 0, x >>> 0, wvHex, `0x${wx.toString(16)}`]
+      : [timePs, v >>> 0, x >>> 0, wvHex];
   };
   const sameChangeVal = (a: Change, b: Change): boolean =>
-    a[1] === b[1] && (a[2] ?? 0) === (b[2] ?? 0) && a[3] === b[3] && (a[4] ?? 0n) === (b[4] ?? 0n);
+    a[1] === b[1] && (a[2] ?? 0) === (b[2] ?? 0) && a[3] === b[3] && a[4] === b[4];
 
   for (const [name, bits] of sigMap) {
     changes.set(name, [readChange(0, bits)]);

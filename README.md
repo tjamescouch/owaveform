@@ -103,8 +103,12 @@ pnpm dev              # app dev server
 pnpm test             # all test suites
 pnpm build:single     # dependency-free dist/waveform.html
 pnpm bench            # perf budgets
-pnpm diffuzz -n 100   # differential fuzz vs Icarus (brew/apt install iverilog)
+pnpm diffuzz -n 100   # differential fuzz vs Icarus Verilog 13.0 (v13_0)
 ```
+
+Differential tests pin **Icarus Verilog 13.0 (`v13_0`)** and refuse older builds.
+On macOS, `brew install icarus-verilog` installs 13.0; on Ubuntu/Linux (`apt` ships
+12.0), build tag `v13_0` from source (`sudo apt-get install -y autoconf gperf bison flex build-essential && git clone --depth 1 --branch v13_0 https://github.com/steveicarus/iverilog.git /tmp/iverilog && cd /tmp/iverilog && sh autoconf.sh && ./configure && make -j"$(nproc)" && sudo make install`).
 
 Inside this checkout the packages resolve to their TypeScript sources (Vitest,
 Vite and tsx run those directly), so a stale build is never picked up by

@@ -91,7 +91,8 @@ describe('VCD reader', () => {
     expect(doc.truncated.has('top.u0.wide')).toBe(false);
     const entry = doc.changes.get('top.u0.wide')![0];
     expect(entry[1]).toBe(0b10101010101010101010101010101010 >>> 0);
-    expect(entry[3]).toBe(0xaaaaaaaaaaaan);
+    expect(entry[3]).toBe('0xaaaaaaaaaaaa');
+    expect(() => JSON.stringify(Object.fromEntries(doc.changes))).not.toThrow();
 
     const huge = parseVcd(
       `$scope module top $end\n$var wire 5000 H huge [4999:0] $end\n$upscope $end\n$enddefinitions $end\n#0\nb1 H\n`,
@@ -101,6 +102,11 @@ describe('VCD reader', () => {
 
   it('round-trips 64-bit vectors with upper-word transitions and x bits through writeVcd -> parseVcd', () => {
     const signals = [{ name: 'acc', width: 64 }];
+    const expectedParsed = [
+      [0, 0xcafebabe, 0, '0xdeadbeefcafebabe'],
+      [5, 0xcafebabe, 0, '0x1234567cafebabe'],
+      [10, 0, 0, '0x0', '0xffff000000000000'],
+    ];
     const changes = new Map([
       [
         'acc',
@@ -108,14 +114,19 @@ describe('VCD reader', () => {
           [0, 0xcafebabe, 0, 0xdeadbeef_cafebaben],
           [5, 0xcafebabe, 0, 0x01234567_cafebaben],
           [10, 0, 0, 0x00000000_00000000n, 0xffff0000_00000000n],
-        ] as [number, number, number?, bigint?, bigint?][],
+        ] as [number, number, number?, (string | bigint)?, (string | bigint)?][],
       ],
     ]);
     const text = writeVcd({ signals, changes, endTime: 15 });
     const doc = parseVcd(text);
     expect(doc.truncated.size).toBe(0);
     expect(doc.sawXZ.has('top.acc')).toBe(true);
-    expect(doc.changes.get('top.acc')).toEqual(changes.get('acc'));
+    expect(doc.changes.get('top.acc')).toEqual(expectedParsed);
+    // Re-emitting from JSON-round-tripped hex strings produces identical VCD
+    const jsonRoundTrip = JSON.parse(JSON.stringify(doc.changes.get('top.acc')));
+    expect(writeVcd({ signals, changes: new Map([['acc', jsonRoundTrip]]), endTime: 15 })).toBe(
+      text,
+    );
   });
 
   it('skips real-valued vars without desync', () => {
