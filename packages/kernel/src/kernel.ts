@@ -4,7 +4,7 @@
  * Processes are generators; `#n` yields a resume scheduled n time units out.
  */
 import type { Expr, Str } from '@owaveform/grammar';
-import { evalDisplayConstant } from './constant.js';
+import { evalDisplayConstant, evalFoldedLosslessDisplay } from './constant.js';
 import {
   formatDisplay,
   type Design,
@@ -28,6 +28,7 @@ import {
   evalConst,
   evalExpr,
   evalZ,
+  exprCarriesLossless,
   exprDisplaySize,
   makeInterpretedFn,
   maskOf,
@@ -613,11 +614,7 @@ export class Kernel {
 
   /** evaluate a $display/$monitor argument with x plane and static width */
   private dispArg(e: RtExpr): DisplayArg {
-    let folded = evalDisplayConstant(e as Expr);
-    if (!folded && e.type === 'cond') {
-      const cc = evalDisplayConstant(e.c as Expr);
-      if (cc) folded = evalDisplayConstant((cc.bits !== 0n ? e.t : e.f) as Expr);
-    }
+    const folded = evalDisplayConstant(e as Expr);
     if (folded) {
       return {
         v: Number(folded.bits & 0xffffffffn) >>> 0,
@@ -628,6 +625,18 @@ export class Kernel {
       };
     }
     const { width: w, signed: s } = exprDisplaySize(e, this.ctx);
+    if (exprCarriesLossless(e)) {
+      const trimmed = evalFoldedLosslessDisplay(e as Expr, w, s);
+      if (trimmed) {
+        return {
+          v: Number(trimmed.bits & 0xffffffffn) >>> 0,
+          x: 0,
+          w: trimmed.width,
+          s: trimmed.signed,
+          ...(trimmed.width > 32 ? { big: trimmed.bits } : {}),
+        };
+      }
+    }
     if (w > 32 || hasWide(e, this.ctx)) {
       const r = evalBig(e, this.ctx, w, s);
       return { v: low32(r.v), x: low32(r.x), w, s, big: r.v, ...(r.x ? { bigX: r.x } : {}) };
