@@ -138,9 +138,18 @@ const phone =
     : ({ matches: false } as MediaQueryList);
 waveView.stretchLanes = phone.matches;
 const moreEl = document.getElementById('more')!,
-  menuBtn = document.getElementById('menuBtn')!;
+  menuBtn = document.getElementById('menuBtn')!,
+  importMenuEl = document.getElementById('importMenu')!,
+  importBtn = document.getElementById('importBtn')!;
+
+function setImportMenu(open: boolean): void {
+  if (open) setMenu(false);
+  importMenuEl.classList.toggle('open', open);
+  importBtn.setAttribute('aria-expanded', String(open));
+}
 
 function setMenu(open: boolean): void {
+  if (open) setImportMenu(false);
   moreEl.classList.toggle('open', open);
   menuBtn.setAttribute('aria-expanded', String(open));
 }
@@ -165,6 +174,7 @@ function setFocus(on: boolean): void {
   if (on === document.body.classList.contains('focus')) return;
   document.body.classList.toggle('focus', on);
   setMenu(false);
+  setImportMenu(false);
   waveView.setFocus(on);
   // hides the browser's own bars where that is allowed (not on an iPhone)
   if (on) document.documentElement.requestFullscreen?.().catch(() => {});
@@ -176,14 +186,27 @@ document
   .forEach((b) =>
     b.addEventListener('click', () => setView((b as HTMLElement).dataset.view as ViewMode)),
   );
+importBtn.addEventListener('click', () => setImportMenu(!importMenuEl.classList.contains('open')));
+importMenuEl.addEventListener('click', (e) => {
+  if ((e.target as HTMLElement).closest('button')) setImportMenu(false);
+});
 menuBtn.addEventListener('click', () => setMenu(!moreEl.classList.contains('open')));
 // a menu that did its job, or was tapped away from, closes
 moreEl.addEventListener('click', (e) => {
   if ((e.target as HTMLElement).closest('button')) setMenu(false);
 });
-moreEl.addEventListener('change', () => setMenu(false));
 document.addEventListener('pointerdown', (e) => {
-  if (!(e.target as HTMLElement).closest('header')) setMenu(false);
+  const t = e.target as HTMLElement;
+  if (!t.closest('.menuWrap')) {
+    setMenu(false);
+    setImportMenu(false);
+  }
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    setMenu(false);
+    setImportMenu(false);
+  }
 });
 waveView.onFocusToggle = () => setFocus(!document.body.classList.contains('focus'));
 document.addEventListener('fullscreenchange', () => {
@@ -527,15 +550,24 @@ function run(): void {
 
 document.getElementById('run')!.addEventListener('click', run);
 document.getElementById('fit')!.addEventListener('click', () => waveView.fit());
+const cyclesEl = document.getElementById('cycles') as HTMLInputElement;
+cyclesEl.addEventListener('change', () => run());
+cyclesEl.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    setMenu(false);
+    run();
+  }
+});
 
 /* ---------- examples gallery ---------- */
 const examplesEl = document.getElementById('examples') as HTMLSelectElement;
 examplesEl.innerHTML =
-  '<option value="">load…</option>' +
+  '<option value="">Choose an example…</option>' +
   EXAMPLES.map((e, i) => `<option value="${i}">${e.name}</option>`).join('');
 examplesEl.addEventListener('change', () => {
   const ex = EXAMPLES[Number(examplesEl.value)];
   if (!ex) return;
+  setImportMenu(false);
   closeProject(false);
   editor.setValue(ex.source);
   run();
