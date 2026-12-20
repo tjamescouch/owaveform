@@ -590,12 +590,85 @@ export function synthesize(design: Design): Netlist {
     return true;
   });
 
+  interface PartialSlice {
+    lsb: number;
+    msb: number;
+    net: number;
+  }
+  const partialWires = new Map<string, PartialSlice[]>();
+
   for (const a of [...design.assigns, ...constants]) {
     if (a.lv.parts)
       throw new SynthError('left-hand concatenation assignment is not supported in synthesis');
-    if (a.lv.mem || a.lv.sel)
-      throw new SynthError(`continuous assign to a select of '${a.lv.name}' (stage 3)`);
+    if (a.lv.mem)
+      throw new SynthError(`continuous assign to memory '${a.lv.name}' is not synthesizable`);
+    if (a.lv.sel) {
+      const s = design.signals.get(a.lv.name);
+      if (!s) throw new SynthError(`assignment to unknown signal '${a.lv.name}'`);
+      let lsb: number;
+      let width: number;
+      if (a.lv.sel.type === 'bit') {
+        try {
+          lsb = evalConst(a.lv.sel.idx, NO_PARAMS);
+          width = 1;
+        } catch {
+          throw new SynthError(
+            `continuous assign to a non-constant bit-select of '${a.lv.name}' (stage 3)`,
+          );
+        }
+      } else if (a.lv.sel.type === 'part') {
+        [lsb, width] = partOf(a.lv.sel);
+      } else {
+        try {
+          lsb = evalConst(a.lv.sel.base, NO_PARAMS);
+          width = evalConst(a.lv.sel.width, NO_PARAMS);
+        } catch {
+          throw new SynthError(
+            `continuous assign to a variable part-select of '${a.lv.name}' (stage 3)`,
+          );
+        }
+      }
+      const msb = lsb + width - 1;
+      if (lsb < 0 || msb >= s.width) {
+        throw new SynthError(
+          `continuous assign select [${msb}:${lsb}] on '${a.lv.name}' is out of bounds`,
+        );
+      }
+      const sliceNet = b.expr(a.expr, ...assignCtx(a.lv, a.expr, b.wctx));
+      let list = partialWires.get(a.lv.name);
+      if (!list) partialWires.set(a.lv.name, (list = []));
+      list.push({ lsb, msb, net: sliceNet });
+      continue;
+    }
     drive(a.lv.name, b.expr(a.expr, ...assignCtx(a.lv, a.expr, b.wctx)));
+  }
+
+  for (const [name, slices] of partialWires) {
+    const s = design.signals.get(name)!;
+    if (wires.has(name)) throw new SynthError(`'${name}' has two combinational drivers`);
+    const covered = new Uint8Array(s.width);
+    for (const sl of slices) {
+      for (let bit = sl.lsb; bit <= sl.msb; bit++) {
+        if (covered[bit]) throw new SynthError(`'${name}[${bit}]' has two combinational drivers`);
+        covered[bit] = 1;
+      }
+    }
+    for (let bit = 0; bit < s.width; bit++) {
+      if (!covered[bit]) {
+        throw new SynthError(
+          `continuous assign to '${name}' leaves bit ${bit} undriven (partial vector assign)`,
+        );
+      }
+    }
+    const sorted = [...slices].sort((x, y) => y.msb - x.msb);
+    if (sorted.length === 1 && sorted[0].lsb === 0 && sorted[0].msb === s.width - 1) {
+      drive(name, sorted[0].net);
+    } else {
+      const parts = sorted.map((sl) => ({ net: sl.net, width: sl.msb - sl.lsb + 1 }));
+      const out = b.net(s.width, s.signed);
+      b.cells.push({ kind: 'concat', parts, out });
+      drive(name, out);
+    }
   }
   for (const p of design.processes) {
     if (p.kind === 'edge') execEdge(b, p);

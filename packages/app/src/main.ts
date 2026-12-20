@@ -1,5 +1,10 @@
 import './style.css';
-import { parse, preprocess, SyntaxError as ParseError } from '@owaveform/grammar';
+import {
+  parse,
+  preprocess,
+  SyntaxError as ParseError,
+  type Design as AstDesign,
+} from '@owaveform/grammar';
 import { elaborate, simulate, type Change } from '@owaveform/kernel';
 import {
   createProjectBundle,
@@ -11,11 +16,14 @@ import {
 } from '@owaveform/project';
 import {
   analyzeTiming,
+  extractTestbenchDut,
   optimize,
+  simulateExtractedDutTimed,
   simulateTimedMapped,
   synthesize,
   SynthError,
   techmap,
+  type ExtractedTestbenchDut,
   type MappedNetlist,
   type TimedSimResult,
   type TimingReport,
@@ -102,6 +110,7 @@ interface LastTimingSnapshot {
   sta: TimingReport | null;
   timed: TimedSimResult | null;
   synthError: string | null;
+  extractedDut: { instName: string; moduleName: string } | null;
 }
 
 let activeProject: LoadedProject | null = null;
@@ -433,6 +442,7 @@ function displaySimResult(
   sim: ReturnType<typeof simulate>,
   cycles: number,
   saveSingleSession: boolean,
+  ast?: AstDesign,
 ): void {
   const targetMhz = syncTargetClockMhz();
   const periodPs = Math.max(100, Math.round(1_000_000 / targetMhz));
@@ -440,22 +450,37 @@ function displaySimResult(
 
   let mapped: MappedNetlist | null = null;
   let sta: TimingReport | null = null;
+  let extracted: ExtractedTestbenchDut | null = null;
   let synthError: string | null = null;
   try {
     mapped = techmap(optimize(synthesize(design)));
     sta = analyzeTiming(mapped, { periodPs });
   } catch (e: unknown) {
     synthError = e instanceof SynthError || e instanceof Error ? e.message : String(e);
+    if (ast) {
+      extracted = extractTestbenchDut(ast, design, sim, { periodPs });
+      if (extracted) {
+        mapped = extracted.mapped;
+        sta = extracted.sta;
+      }
+    }
   }
+
+  const extractedMeta = extracted
+    ? { instName: extracted.instName, moduleName: extracted.moduleName }
+    : null;
 
   if (sta && mapped) {
     timingBarEl.hidden = false;
     const resParts = [`${sta.resources.luts} LUT4`, `${sta.resources.ffs} FF`];
     if (sta.resources.muls > 0) resParts.push(`${sta.resources.muls} DSP`);
     if (sta.resources.brams > 0) resParts.push(`${sta.resources.brams} BRAM`);
+    const prefix = extracted ? `${extracted.instName}: ` : '';
     staResourcesEl.className = 'tbChip';
-    staResourcesEl.textContent = resParts.join(' · ');
-    staResourcesEl.title = `ECP5 techmap: ${resParts.join(', ')} (${sta.resources.maxLogicLevels} max logic levels)`;
+    staResourcesEl.textContent = prefix + resParts.join(' · ');
+    staResourcesEl.title =
+      (extracted ? `Testbench DUT ${extracted.instName} (${extracted.moduleName}) — ` : '') +
+      `ECP5 techmap: ${resParts.join(', ')} (${sta.resources.maxLogicLevels} max logic levels)`;
 
     staFmaxEl.hidden = false;
     if (sta.fmaxMhz !== null) {
@@ -511,13 +536,21 @@ function displaySimResult(
   }
 
   if (gateTimingOn && mapped && sta) {
-    const timed = simulateTimedMapped(mapped, { periodPs, cycles, resetCycles: 2 });
-    const timedSigs: WaveSignal[] = timed.signals.map((s) => ({
-      name: s.name,
-      width: design.signals.get(s.name)?.width ?? s.width,
-      lsb: design.signals.get(s.name)?.lsb,
-      isClk: s.isClk,
-    }));
+    const timed = extracted
+      ? simulateExtractedDutTimed(extracted, { periodPs })
+      : simulateTimedMapped(mapped, { periodPs, cycles, resetCycles: 2 });
+    const sigLookup = extracted ? extracted.dutDesign : design;
+    const instPrefix = extracted ? `${extracted.instName}.` : '';
+    const timedSigs: WaveSignal[] = timed.signals.map((s) => {
+      const localName =
+        instPrefix && s.name.startsWith(instPrefix) ? s.name.slice(instPrefix.length) : s.name;
+      return {
+        name: s.name,
+        width: sigLookup.signals.get(localName)?.width ?? s.width,
+        lsb: sigLookup.signals.get(localName)?.lsb,
+        isClk: s.isClk,
+      };
+    });
     lastSim = {
       changes: timed.changes,
       steps: timed.endTimePs + 1,
@@ -532,6 +565,7 @@ function displaySimResult(
       sta,
       timed,
       synthError: null,
+      extractedDut: extractedMeta,
     };
     setView(document.body.dataset.view === 'split' ? 'split' : 'wave');
     waveView.setData(
@@ -571,10 +605,11 @@ function displaySimResult(
       consoleEl.className = '';
       consoleEl.textContent = '';
     }
+    const label = extracted ? `${design.name} (${extracted.instName})` : design.name;
     setStatus(
       vCount > 0
-        ? `${design.name}: gate @ ${targetMhz} MHz — ${vCount} timing violation${vCount === 1 ? '' : 's'} (X injected)`
-        : `${design.name}: gate @ ${targetMhz} MHz, ${timed.glitchTransitions} bounces, setup/hold OK`,
+        ? `${label}: gate @ ${targetMhz} MHz — ${vCount} timing violation${vCount === 1 ? '' : 's'} (X injected)`
+        : `${label}: gate @ ${targetMhz} MHz, ${timed.glitchTransitions} bounces, setup/hold OK`,
       vCount > 0 ? 'err' : 'ok',
     );
     if (saveSingleSession) autosave();
@@ -590,6 +625,7 @@ function displaySimResult(
     sta,
     timed: null,
     synthError,
+    extractedDut: extractedMeta,
   };
 
   const rest = design.order.filter(
@@ -659,7 +695,7 @@ function runProject(cycles: number): void {
       { top: effectiveManifest.top, sim: { cycles, resetCycles: 2, maxTime: 2 * cycles } },
     );
     editor.setDiagnostics([]);
-    displaySimResult(res.compiled.design, res.sim, cycles, false);
+    displaySimResult(res.compiled.design, res.sim, cycles, false, res.compiled.ast);
   } catch (err: any) {
     lastSim = null;
     lastTiming = null;
@@ -753,7 +789,7 @@ function run(): void {
     // maxTime makes CYCLES bound testbench-mode runs too (one cycle = two time
     // units, matching auto mode); $finish still ends the run earlier
     const sim = simulate(design, { cycles, resetCycles: 2, maxTime: 2 * cycles });
-    displaySimResult(design, sim, cycles, true);
+    displaySimResult(design, sim, cycles, true, ast);
   } catch (err: any) {
     lastSim = null;
     lastTiming = null;

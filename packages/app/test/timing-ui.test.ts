@@ -101,8 +101,48 @@ describe('app static timing & gate-delay simulation UI', () => {
     expect(document.getElementById('status')!.className).toBe('err');
   });
 
+  it('extracts a synthesizable DUT from a multi-file project testbench for STA and Gate Timing', () => {
+    const w = window as any;
+    w.__owaveformSetGateTiming(false, 100);
+    w.__owaveformOpenProjectFiles(
+      {
+        'adder.v': `module adder4(input [3:0] a, input [3:0] b, output [3:0] y);
+          assign y = a + b;
+        endmodule`,
+        'adder_tb.v': `module adder_tb;
+          reg [3:0] a, b;
+          wire [3:0] y;
+          adder4 uut (.a(a), .b(b), .y(y));
+          initial begin
+            a = 4'd0; b = 4'd0;
+            #10 a = 4'd7; b = 4'd1;
+            #10 a = 4'd15; b = 4'd1;
+            #10 $finish;
+          end
+        endmodule`,
+      },
+      'adder-proj',
+    );
+
+    // Selected root defaults to adder_tb, yet STA strip automatically shows uut's resources!
+    expect(document.getElementById('timingBar')!.hidden).toBe(false);
+    expect(document.getElementById('staResources')!.textContent).toMatch(/^uut: \d+ LUT4 · 0 FF$/);
+
+    // Toggling Gate Timing runs picosecond gate simulation driven by adder_tb's stimulus
+    w.__owaveformSetGateTiming(true, 100);
+    const timing = w.__owaveformGetLastTiming();
+    expect(timing.extractedDut).toEqual({ instName: 'uut', moduleName: 'adder4' });
+    expect(timing.timed).toBeTruthy();
+    expect(timing.timed.changes.has('uut.y')).toBe(true);
+    expect(document.getElementById('status')!.textContent).toContain('adder_tb (uut): gate @');
+
+    w.__owaveformSetGateTiming(false, 100);
+    (document.getElementById('closeProject') as HTMLButtonElement).click();
+  });
+
   it('falls back cleanly to behavioral RTL simulation on unsynthesizable testbenches and restores RTL mode when toggled off', () => {
     const w = window as any;
+    w.__owaveformSetGateTiming(true, 100);
     w.__owaveformSetSource(`module tb;
       reg a;
       initial begin
