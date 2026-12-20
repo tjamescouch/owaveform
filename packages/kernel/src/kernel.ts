@@ -238,12 +238,24 @@ export class Kernel {
             });
           break;
         case 'comb': {
-          const reads =
-            def.sens.length > 0
-              ? new Set(def.sens.map((s) => s.sig))
-              : collectReads(def.body, design, new Set());
-          this.listen(reads, { edge: null, wake: proc });
-          this.enqueue(proc); // initial evaluation at t=0
+          if (def.sens.length > 0) {
+            // Explicit sensitivity list @(a or b) / @(a[0]): preserve bit-selects (F206)
+            // and wait for an event instead of auto-running at t=0 (F207).
+            for (const s of def.sens) {
+              const listener: Listener = {
+                edge: null,
+                ...(s.bit !== undefined ? { bit: s.bit } : {}),
+                wake: proc,
+              };
+              const sig = this.S[s.sig];
+              if (sig) sig.listeners.push(listener);
+              else this.M[s.sig]?.listeners.push(listener);
+            }
+          } else {
+            const reads = collectReads(def.body, design, new Set());
+            this.listen(reads, { edge: null, wake: proc });
+            this.enqueue(proc); // initial evaluation at t=0 for @(*) / always_comb / always_latch
+          }
           break;
         }
         case 'initial':
@@ -368,7 +380,9 @@ export class Kernel {
   private writeWide(sig: Signal, lo: number, w: number, value: number, xmask: number): void {
     const oldV = sig.wide![0] >>> 0,
       oldU = sig.wideX![0] >>> 0;
-    const needWide = sig.listeners.some((l) => l.edge !== null && (l.bit ?? 0) >= 32);
+    const needWide = sig.listeners.some(
+      (l) => (l.edge !== null || l.bit !== undefined) && (l.bit ?? 0) >= 32,
+    );
     const oldWide = needWide ? sig.wide!.slice() : null;
     const oldWideX = needWide ? sig.wideX!.slice() : null;
     const x = sig.twoState ? 0 : xmask;
@@ -383,7 +397,9 @@ export class Kernel {
       xs = sig.wideX!;
     const oldV = words[0] >>> 0,
       oldU = xs[0] >>> 0;
-    const needWide = sig.listeners.some((l) => l.edge !== null && (l.bit ?? 0) >= 32);
+    const needWide = sig.listeners.some(
+      (l) => (l.edge !== null || l.bit !== undefined) && (l.bit ?? 0) >= 32,
+    );
     const oldWide = needWide ? words.slice() : null;
     const oldWideX = needWide ? xs.slice() : null;
     const m = maskB(sig.width);
@@ -505,7 +521,7 @@ export class Kernel {
     oldWideX?: Uint32Array | null,
   ): void {
     for (const l of sig.listeners) {
-      if (l.edge === null) {
+      if (l.edge === null && l.bit === undefined) {
         this.enqueue(l.wake);
         continue;
       }
@@ -526,11 +542,14 @@ export class Kernel {
       }
       const o = ou ? 2 : ov;
       const n = nu ? 2 : nv;
-      if (
+      if (l.edge === null) {
+        if (o !== n) this.enqueue(l.wake);
+      } else if (
         (l.edge === 'posedge' && o !== n && o !== 1 && n !== 0) ||
         (l.edge === 'negedge' && o !== n && o !== 0 && n !== 1)
-      )
+      ) {
         this.enqueue(l.wake);
+      }
     }
   }
 
