@@ -8,11 +8,13 @@ import {
   evalArithBit2,
   evalCmp2,
   evalLogical2,
+  evalPow2,
   evalShift2,
   evalUnary2,
   isArithBitBinOp,
   isCmpBinOp,
   isLogicalBinOp,
+  isPowerBinOp,
   isReductionUnaryOp,
   isShiftBinOp,
   isUnaryOp,
@@ -137,6 +139,10 @@ export function constFold(nl: Netlist): Netlist {
           return K(Number(evalCmp2(c.op, lb, rb, cw, cs)));
         }
         if (isShiftBinOp(c.op)) return K(Number(evalShift2(c.op, lv, rv, w, sx)));
+        if (isPowerBinOp(c.op)) {
+          const nb = N[c.b];
+          return K(Number(evalPow2(lv, rv, w, sx, nb.signed, nb.width)));
+        }
         if (isArithBitBinOp(c.op)) return K(Number(evalArithBit2(c.op, lv, rv, w, sx)));
         return c;
       }

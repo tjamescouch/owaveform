@@ -3,7 +3,7 @@
  * simplified stratified event queue — active region → NBA region → next delta.
  * Processes are generators; `#n` yields a resume scheduled n time units out.
  */
-import type { Expr, Str } from '@owaveform/grammar';
+import type { Expr, Str, TaskCall } from '@owaveform/grammar';
 import { evalDisplayConstant, evalFoldedLosslessDisplay } from './constant.js';
 import {
   formatDisplay,
@@ -27,9 +27,11 @@ import {
   eval4,
   evalConst,
   evalExpr,
+  evalRepeatCount,
   evalZ,
   exprCarriesLossless,
   exprDisplaySize,
+  lvalueWidth,
   makeInterpretedFn,
   maskOf,
   parity,
@@ -158,17 +160,20 @@ export class Kernel {
     const wholeBySig = new Map<Signal, typeof design.assigns>();
     const selective: typeof design.assigns = [];
     for (const a of design.assigns) {
-      const sig = !a.lv.mem && !a.lv.sel ? this.S[a.lv.name] : undefined;
+      const sig = !a.lv.parts && !a.lv.mem && !a.lv.sel ? this.S[a.lv.name] : undefined;
       if (sig) {
         let list = wholeBySig.get(sig);
         if (!list) wholeBySig.set(sig, (list = []));
         list.push(a);
       } else selective.push(a);
     }
-    const listenAssign = (a: (typeof design.assigns)[number], proc: Wakeable) => {
-      const reads = collectReads(a.expr, design, new Set());
-      if (a.lv.sel) {
-        const sel = a.lv.sel as {
+    const collectLvSelReads = (lv: RtLValue, reads: Set<string>): void => {
+      if (lv.parts) {
+        for (const p of lv.parts) collectLvSelReads(p, reads);
+        return;
+      }
+      if (lv.sel) {
+        const sel = lv.sel as {
           type: string;
           idx?: RtExpr;
           msb?: RtExpr;
@@ -181,6 +186,10 @@ export class Kernel {
           collectReads(sel.lsb!, design, reads);
         } else collectReads(sel.base!, design, reads);
       }
+    };
+    const listenAssign = (a: (typeof design.assigns)[number], proc: Wakeable) => {
+      const reads = collectReads(a.expr, design, new Set());
+      collectLvSelReads(a.lv, reads);
       this.listen(reads, { edge: null, wake: proc });
       this.enqueue(proc); // initial evaluation at t=0
     };
@@ -214,7 +223,11 @@ export class Kernel {
       switch (def.kind) {
         case 'edge':
           for (const s of def.sens)
-            this.sigOrThrow(s.sig).listeners.push({ edge: s.edge, wake: proc });
+            this.sigOrThrow(s.sig).listeners.push({
+              edge: s.edge,
+              ...(s.bit !== undefined ? { bit: s.bit } : {}),
+              wake: proc,
+            });
           break;
         case 'comb': {
           const reads =
@@ -321,7 +334,7 @@ export class Kernel {
     sig.value = v;
     sig.xmask = x;
     this.recordChange(sig.name, v, x | sig.zmask);
-    this.wake(sig, oldV & 1, oldU & 1, v & 1, (x | sig.zmask) & 1);
+    this.wake(sig, oldV, oldU, v, x | sig.zmask);
   }
 
   /** tristate resolution result: value (x/z bits already 0) + xmask + zmask */
@@ -340,25 +353,31 @@ export class Kernel {
     sig.zmask = z;
     sig.xmask = x;
     this.recordChange(sig.name, v, x | z);
-    this.wake(sig, oldV & 1, oldU & 1, v & 1, (x | z) & 1);
+    this.wake(sig, oldV, oldU, v, x | z);
   }
 
   /** write bits [lo, lo+w) of a wide signal, w <= 32 and in range */
   private writeWide(sig: Signal, lo: number, w: number, value: number, xmask: number): void {
-    const oldV = sig.wide![0] & 1,
-      oldU = sig.wideX![0] & 1;
+    const oldV = sig.wide![0] >>> 0,
+      oldU = sig.wideX![0] >>> 0;
+    const needWide = sig.listeners.some((l) => l.edge !== null && (l.bit ?? 0) >= 32);
+    const oldWide = needWide ? sig.wide!.slice() : null;
+    const oldWideX = needWide ? sig.wideX!.slice() : null;
     const x = sig.twoState ? 0 : xmask;
     const dv = writeWideBits(sig.wide!, lo, w, value & ~xmask);
     const dx = writeWideBits(sig.wideX!, lo, w, x);
-    if (dv || dx) this.wideChanged(sig, oldV, oldU);
+    if (dv || dx) this.wideChanged(sig, oldV, oldU, oldWide, oldWideX);
   }
 
   /** whole write of a wide signal */
   private writePlanes(sig: Signal, r: VXB): void {
     const words = sig.wide!,
       xs = sig.wideX!;
-    const oldV = words[0] & 1,
-      oldU = xs[0] & 1;
+    const oldV = words[0] >>> 0,
+      oldU = xs[0] >>> 0;
+    const needWide = sig.listeners.some((l) => l.edge !== null && (l.bit ?? 0) >= 32);
+    const oldWide = needWide ? words.slice() : null;
+    const oldWideX = needWide ? xs.slice() : null;
     const m = maskB(sig.width);
     let v = r.v & m,
       x = sig.twoState ? 0n : r.x & m;
@@ -374,15 +393,21 @@ export class Kernel {
       v >>= 32n;
       x >>= 32n;
     }
-    if (changed) this.wideChanged(sig, oldV, oldU);
+    if (changed) this.wideChanged(sig, oldV, oldU, oldWide, oldWideX);
   }
 
   /** a wide signal changed: mirror word 0 for traces, then wake readers */
-  private wideChanged(sig: Signal, oldV: number, oldU: number): void {
+  private wideChanged(
+    sig: Signal,
+    oldV: number,
+    oldU: number,
+    oldWide?: Uint32Array | null,
+    oldWideX?: Uint32Array | null,
+  ): void {
     sig.value = sig.wide![0] >>> 0;
     sig.xmask = sig.wideX![0] >>> 0;
     this.recordChange(sig.name, sig.value, sig.xmask);
-    this.wake(sig, oldV, oldU, sig.value & 1, sig.xmask & 1);
+    this.wake(sig, oldV, oldU, sig.value, sig.xmask, oldWide, oldWideX);
   }
 
   /** does this assignment need more than 32 bits anywhere? */
@@ -393,7 +418,7 @@ export class Kernel {
   /** evaluate an assignment's right side now and return the write */
   private prepare(lv: RtLValue, expr: RtExpr): (nba: boolean) => void {
     const [W, S] = this.assignCtx(lv, expr);
-    if (!this.isWide(expr, W)) {
+    if (!lv.parts && !this.isWide(expr, W)) {
       const r = this.eval4(expr, W, S);
       return (nba) => (nba ? this.scheduleNBA(lv, r.v, r.x) : this.writeLValue(lv, r.v, r.x));
     }
@@ -409,6 +434,17 @@ export class Kernel {
   /** write a value of any width; target indices evaluate now, and a
    * non-blocking write commits in the NBA region */
   private writeBig(lv: RtLValue, r: VXB, nba: boolean): void {
+    if (lv.parts) {
+      let shift = 0n;
+      for (let i = lv.parts.length - 1; i >= 0; i--) {
+        const part = lv.parts[i];
+        const pw = lvalueWidth(part, this.ctx);
+        const pm = maskB(pw);
+        this.writeBig(part, { v: (r.v >> shift) & pm, x: (r.x >> shift) & pm }, nba);
+        shift += BigInt(pw);
+      }
+      return;
+    }
     const commit = (f: () => void): void => {
       if (nba) this.nba.push(f);
       else f();
@@ -447,15 +483,41 @@ export class Kernel {
   }
 
   /**
-   * LSB edge detection over the 4-state {0, 1, X} lattice (z counts as X):
-   * posedge is any transition toward 1 (0→1, 0→X, X→1), negedge toward 0.
+   * Edge detection over the 4-state {0, 1, X} lattice (z counts as X) on bit
+   * `l.bit ?? 0`: posedge is any transition toward 1 (0→1, 0→X, X→1), negedge toward 0.
    */
-  private wake(sig: Signal, oldV: number, oldU: number, newV: number, newU: number): void {
-    const o = oldU ? 2 : oldV;
-    const n = newU ? 2 : newV;
+  private wake(
+    sig: Signal,
+    oldV: number,
+    oldU: number,
+    newV: number,
+    newU: number,
+    oldWide?: Uint32Array | null,
+    oldWideX?: Uint32Array | null,
+  ): void {
     for (const l of sig.listeners) {
+      if (l.edge === null) {
+        this.enqueue(l.wake);
+        continue;
+      }
+      const bit = l.bit ?? 0;
+      let ov: number, ou: number, nv: number, nu: number;
+      if (bit >= 32 && sig.wide && oldWide && oldWideX) {
+        const w = bit >>> 5;
+        const b = bit & 31;
+        ov = (oldWide[w] >>> b) & 1;
+        ou = (oldWideX[w] >>> b) & 1;
+        nv = (sig.wide[w] >>> b) & 1;
+        nu = (sig.wideX![w] >>> b) & 1;
+      } else {
+        ov = (oldV >>> bit) & 1;
+        ou = (oldU >>> bit) & 1;
+        nv = (newV >>> bit) & 1;
+        nu = (newU >>> bit) & 1;
+      }
+      const o = ou ? 2 : ov;
+      const n = nu ? 2 : nv;
       if (
-        l.edge === null ||
         (l.edge === 'posedge' && o !== n && o !== 1 && n !== 0) ||
         (l.edge === 'negedge' && o !== n && o !== 0 && n !== 1)
       )
@@ -484,6 +546,10 @@ export class Kernel {
   }
 
   writeLValue(lv: RtLValue, value: number, xmask = 0): void {
+    if (lv.parts) {
+      this.writeBig(lv, { v: BigInt(value >>> 0), x: BigInt(xmask >>> 0) }, false);
+      return;
+    }
     if (lv.mem) {
       const mem = this.M[lv.name];
       const idx = this.index((lv.sel as { idx: RtExpr }).idx);
@@ -544,6 +610,10 @@ export class Kernel {
 
   /** NBA: RHS and target indices evaluate now, the write commits in the NBA region. */
   scheduleNBA(lv: RtLValue, value: number, xmask = 0): void {
+    if (lv.parts) {
+      this.writeBig(lv, { v: BigInt(value >>> 0), x: BigInt(xmask >>> 0) }, true);
+      return;
+    }
     if (lv.mem) {
       const mem = this.M[lv.name];
       const idx = this.index((lv.sel as { idx: RtExpr }).idx);
@@ -794,6 +864,42 @@ export class Kernel {
         }
         break;
       }
+      case 'while': {
+        let guard = 0;
+        while (isTrue(s.cond, this.ctx)) {
+          yield* this.exec(s.body);
+          if (++guard > 1_000_000) throw new Error('while loop exceeded 1M iterations');
+        }
+        break;
+      }
+      case 'repeat': {
+        const n = evalRepeatCount(s.count, this.ctx);
+        if (n > 1_000_000) throw new Error('repeat loop exceeded 1M iterations');
+        for (let i = 0; i < n; i++) {
+          yield* this.exec(s.body);
+        }
+        break;
+      }
+      case 'taskcall': {
+        const task = this.design.tasks?.get(s.name);
+        if (!task) throw new Error('unknown task: ' + s.name);
+        const outLvs = (s as TaskCall & { outLvs?: (RtLValue | null)[] }).outLvs ?? [];
+        for (let i = 0; i < task.ports.length; i++) {
+          const p = task.ports[i];
+          if (p.dir === 'input' || p.dir === 'inout') {
+            this.assign({ name: p.flat, sel: null }, s.args[i]);
+          }
+        }
+        yield* this.exec(task.body);
+        for (let i = 0; i < task.ports.length; i++) {
+          const p = task.ports[i];
+          const outLv = outLvs[i];
+          if ((p.dir === 'output' || p.dir === 'inout') && outLv) {
+            this.assign(outLv, { type: 'id', name: p.flat });
+          }
+        }
+        break;
+      }
       case 'delay':
         yield s.n;
         if (s.stmt) yield* this.exec(s.stmt);
@@ -858,7 +964,13 @@ class Process implements Wakeable {
     const { kernel, def } = this;
     if (def.kind === 'freerun') {
       return (function* () {
-        for (;;) yield* kernel.exec(def.body);
+        for (;;) {
+          const t0 = kernel.time;
+          yield* kernel.exec(def.body);
+          if (kernel.time === t0) {
+            throw new Error('free-running always must advance time with a nonzero # delay');
+          }
+        }
       })();
     }
     return kernel.exec(def.body);
@@ -879,7 +991,6 @@ class Process implements Wakeable {
         return;
       }
       const delay = r.value;
-      if (this.def.kind === 'comb') throw new Error('# delay inside combinational always');
       this.kernel.scheduleAt(this.kernel.time + Math.max(1, delay), {
         queued: false,
         run: () => this.resume(),

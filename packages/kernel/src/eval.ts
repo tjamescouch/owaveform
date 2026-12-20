@@ -5,9 +5,11 @@ import type {
   MemoryTable,
   RtExpr,
   RtFunction,
+  RtLValue,
   RtStmt,
   SignalTable,
 } from './types.js';
+import { evalPow2, evalPow4 } from './ops.js';
 import {
   evalConstant,
   EXPAND,
@@ -155,7 +157,7 @@ export function exprSigned(
     case 'bin':
       if (['+', '-', '*', '/', '%', '&', '|', '^', '^~', '~^'].includes(e.op))
         return exprSigned(e.l, ctx) && exprSigned(e.r, ctx);
-      if (e.op === '<<' || e.op === '>>' || e.op === '>>>' || e.op === '<<<')
+      if (e.op === '<<' || e.op === '>>' || e.op === '>>>' || e.op === '<<<' || e.op === '**')
         return exprSigned(e.l, ctx);
       return false;
     case 'cond':
@@ -227,7 +229,7 @@ export function exprCarriesLossless(e: RtExpr): boolean {
       if (e.op === '&&' || e.op === '||' || e.op === '>>' || e.op === '>>>' || CMP_OPS.has(e.op)) {
         return false;
       }
-      if (e.op === '<<' || e.op === '<<<') {
+      if (e.op === '<<' || e.op === '<<<' || e.op === '**') {
         return exprCarriesLossless(e.l);
       }
       return exprCarriesLossless(e.l) || exprCarriesLossless(e.r);
@@ -367,6 +369,10 @@ export function exprSize(e: RtExpr, mode: ConstMode, ctx: WidthCtx): ConstSize {
                 : mode;
         if (nextMode === LOSSLESS && ls.signed) nextMode = UPSIZE;
         return { width: ls.width, signed: ls.signed, mode: nextMode };
+      }
+      if (e.op === '**') {
+        const ls = exprSize(e.l, mode, ctx);
+        return { width: ls.width, signed: ls.signed, mode: ls.mode };
       }
       const r1 = exprSize(e.r, mode, ctx);
       const beforeL = r1.mode;
@@ -519,9 +525,14 @@ export function caseCtx(
 
 /** width of an assignment target (the select width when the LHS is a select) */
 export function lvalueWidth(
-  lv: { name: string; sel: unknown; mem?: boolean },
+  lv: { name: string; sel: unknown; mem?: boolean; parts?: RtLValue[] },
   ctx: WidthCtx,
 ): number {
+  if (lv.parts) {
+    let total = 0;
+    for (const p of lv.parts) total += lvalueWidth(p, ctx);
+    return total;
+  }
   if (lv.mem) return ctx.design.memories.get(lv.name)?.width ?? 32;
   const full =
     ctx.LW && lv.name in ctx.LW ? ctx.LW[lv.name] : (ctx.design.signals.get(lv.name)?.width ?? 32);
@@ -538,7 +549,7 @@ export function lvalueWidth(
 
 /** context of an assignment: max(RHS self width, target width); sign from the RHS */
 export function assignCtx(
-  lv: { name: string; sel: unknown; mem?: boolean },
+  lv: { name: string; sel: unknown; mem?: boolean; parts?: RtLValue[] },
   expr: RtExpr,
   ctx: WidthCtx,
 ): [number, boolean] {
@@ -745,6 +756,13 @@ export function evalExpr(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): numb
           if (!sx) return r >= 32 ? 0 : l >>> r;
           return ((signExtend(l, W) >> Math.min(31, r)) & m) >>> 0;
         }
+        case '**': {
+          const l = evalExpr(e.l, ctx, W, S);
+          const rw = selfWidth(e.r, ctx);
+          const rs = selfSigned(e.r, ctx);
+          const r = evalExpr(e.r, ctx, rw, rs);
+          return low32(evalPow2(BigInt(l >>> 0), BigInt(r >>> 0), W, sx, rs, rw));
+        }
         default: {
           const l = evalExpr(e.l, ctx, W, S),
             r = evalExpr(e.r, ctx, W, S);
@@ -916,6 +934,22 @@ function execFnStmt(s: RtStmt, ctx: EvalCtx): void {
       }
       break;
     }
+    case 'while': {
+      let guard = 0;
+      while (isTrue(s.cond, ctx)) {
+        execFnStmt(s.body, ctx);
+        if (++guard > 1_000_000) throw new Error('while loop exceeded 1M iterations');
+      }
+      break;
+    }
+    case 'repeat': {
+      const n = evalRepeatCount(s.count, ctx);
+      if (n > 1_000_000) throw new Error('repeat loop exceeded 1M iterations');
+      for (let i = 0; i < n; i++) execFnStmt(s.body, ctx);
+      break;
+    }
+    case 'taskcall':
+      throw new Error('task call inside function');
     case 'nba':
       throw new Error('non-blocking assignment inside function');
     case 'delay':
@@ -925,6 +959,21 @@ function execFnStmt(s: RtStmt, ctx: EvalCtx): void {
     default:
       throw new Error('unsupported statement in function: ' + (s as { type?: string }).type);
   }
+}
+
+/**
+ * Evaluate a `repeat (expr)` iteration count (IEEE 1364-2005 §9.6).
+ * X/Z or signed negative counts execute 0 times.
+ */
+export function evalRepeatCount(e: RtExpr, ctx: EvalCtx): number {
+  const w = selfWidth(e, ctx);
+  const s = selfSigned(e, ctx);
+  const r = evalBig(e, ctx, w, s);
+  if (r.x !== 0n) return 0;
+  const n = s ? BigInt.asIntN(w, r.v) : r.v;
+  if (n <= 0n) return 0;
+  if (n > 1_000_000n) return 1_000_001;
+  return Number(n);
 }
 
 type FnSel = {
@@ -960,13 +1009,42 @@ function narrowBounds(sel: FnSel, ctx: EvalCtx): [number, number] {
   return [at(sel.base!), evalConst(sel.width!, NO_PARAMS)];
 }
 
-function execFnAssign(lv: { name: string; sel: unknown }, expr: RtExpr, ctx: EvalCtx): void {
+function writeFnLValueBig(lv: RtLValue, val: bigint, ctx: EvalCtx): void {
+  if (lv.parts) {
+    let shift = 0n;
+    for (let i = lv.parts.length - 1; i >= 0; i--) {
+      const part = lv.parts[i];
+      const pw = lvalueWidth(part, ctx);
+      writeFnLValueBig(part, (val >> shift) & maskB(pw), ctx);
+      shift += BigInt(pw);
+    }
+    return;
+  }
   const L = ctx.L!,
     LW = ctx.LW!;
   const name = lv.name;
   if (!(name in L)) throw new Error(`function assigns to non-local: ${name}`);
   const w = LW[name];
-  const [aw, as_] = assignCtx(lv as { name: string; sel: unknown }, expr, ctx);
+  const sel = lv.sel as FnSel | null;
+  const at: [bigint, number] | null = sel ? selBounds(sel, ctx) : [0n, w];
+  if (!at) return;
+  const [lo, sw] = at;
+  const cur = { v: ctx.LBIG?.[name] ?? BigInt(L[name]), x: 0n };
+  setLocal(ctx, name, insertPlanes(cur, w, lo, sw, { v: val, x: 0n }).v);
+}
+
+function execFnAssign(lv: RtLValue, expr: RtExpr, ctx: EvalCtx): void {
+  const [aw, as_] = assignCtx(lv, expr, ctx);
+  if (lv.parts) {
+    const r = evalBig(expr, ctx, aw, as_).v;
+    writeFnLValueBig(lv, r, ctx);
+    return;
+  }
+  const L = ctx.L!,
+    LW = ctx.LW!;
+  const name = lv.name;
+  if (!(name in L)) throw new Error(`function assigns to non-local: ${name}`);
+  const w = LW[name];
   const sel = lv.sel as FnSel | null;
   const idx = sel?.idx ?? sel?.base;
   if (w > 32 || aw > 32 || hasWide(expr, ctx) || (idx && hasWide(idx, ctx))) {
@@ -1188,6 +1266,23 @@ export function eval4(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): VX {
             v: ((signExtend(l.v, W) >> n) & m) >>> 0,
             x: ((signExtend(l.x, W) >> n) & m) >>> 0,
           };
+        }
+        case '**': {
+          const l = eval4(e.l, ctx, W, S);
+          const rw = selfWidth(e.r, ctx);
+          const rs = selfSigned(e.r, ctx);
+          const r = eval4(e.r, ctx, rw, rs);
+          return narrow(
+            evalPow4(
+              { v: BigInt(l.v >>> 0), x: BigInt(l.x >>> 0) },
+              { v: BigInt(r.v >>> 0), x: BigInt(r.x >>> 0) },
+              W,
+              sx,
+              rs,
+              rw,
+            ),
+            W,
+          );
         }
       }
       const l = eval4(e.l, ctx, W, S),

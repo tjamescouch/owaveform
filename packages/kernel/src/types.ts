@@ -18,6 +18,8 @@ export interface RtLValue {
   sel: Select | null;
   /** true when name refers to a memory (sel is the word index) */
   mem?: boolean;
+  /** present for left-hand concatenation targets `{a, b[3:0], c}` (G1.4) */
+  parts?: RtLValue[];
 }
 
 export type RtStmt = Stmt;
@@ -68,6 +70,8 @@ export type MemoryTable = Record<string, Memory>;
 
 export interface Listener {
   edge: 'posedge' | 'negedge' | null; // null = level (any change)
+  /** optional bit offset for edge sensitivity on a bit-select (defaults to 0) */
+  bit?: number;
   wake: Wakeable;
 }
 
@@ -84,6 +88,12 @@ export interface RtFunction {
   body: RtStmt;
 }
 
+export interface RtTask {
+  name: string;
+  ports: { dir: 'input' | 'output' | 'inout'; flat: string; width: number; signed?: boolean }[];
+  body: RtStmt;
+}
+
 export interface ContAssign {
   lv: RtLValue;
   expr: RtExpr;
@@ -94,7 +104,7 @@ export type ProcKind = 'edge' | 'comb' | 'initial' | 'freerun';
 export interface ProcDef {
   kind: ProcKind;
   /** edge processes: sensitivity items; comb: inferred level read set */
-  sens: { edge: 'posedge' | 'negedge' | null; sig: string }[];
+  sens: { edge: 'posedge' | 'negedge' | null; sig: string; bit?: number }[];
   body: RtStmt;
 }
 
@@ -110,6 +120,7 @@ export interface Design {
   inits: ContAssign[];
   processes: ProcDef[];
   functions: Map<string, RtFunction>;
+  tasks?: Map<string, RtTask>;
 }
 
 /** Runtime services expressions may need ($time, functions). */

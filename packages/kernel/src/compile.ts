@@ -178,6 +178,13 @@ function exprSrc(e: RtExpr, sc: CompileScope, W?: number, S?: boolean): string {
           if (!sx) return `((${r}) >= 32 ? 0 : (${l} >>> ${r}))`;
           return `(((${numSrc(l, W, true)} >> Math.min(31, ${r})) & ${m}) >>> 0)`;
         }
+        case '**': {
+          const l = `(${exprSrc(e.l, sc, W, S)})`;
+          const rw = widthOf(e.r, sc);
+          const rs = signedOf(e.r, sc);
+          const r = `(${exprSrc(e.r, sc, rw, rs)})`;
+          return `((_b,_e)=>{const _m=(1n<<${W}n)-1n;const _em=(1n<<${rw}n)-1n;const _bv=BigInt(_b>>>0)&_m;const _ev=BigInt(_e>>>0)&_em;const _bs=${sx ? `BigInt.asIntN(${W},_bv)` : '_bv'};const _es=${rs ? `BigInt.asIntN(${rw},_ev)` : '_ev'};if(_es===0n)return Number(1n&_m);if(_es<0n){if(_bs===0n)return 0;if(_bs===1n)return Number(1n&_m);if(_bs===-1n)return Number(((_es&1n)!==0n?-1n:1n)&_m);return 0;}let _res=1n&_m,_c=_bv,_k=_es;while(_k>0n){if(_k&1n)_res=(_res*_c)&_m;_k>>=1n;if(_k>0n)_c=(_c*_c)&_m;}return Number(_res);})(${l},${r})`;
+        }
         default: {
           const l = `(${exprSrc(e.l, sc, W, S)})`,
             r = `(${exprSrc(e.r, sc, W, S)})`;
@@ -307,6 +314,7 @@ function fnStmtSrc(s: RtStmt, sc: CompileScope, fname: string): string {
       return src + '}';
     }
     case 'ba': {
+      if (s.lv.parts) throw new Error('not compilable: lhs concat in function');
       const name = s.lv.name;
       if (!(sc.locals && name in sc.locals))
         throw new Error(`function assigns to non-local: ${name}`);

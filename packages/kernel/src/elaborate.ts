@@ -20,6 +20,7 @@ import type {
   Design as AstDesign,
   EnumTypeSpec,
   Expr,
+  GateInst,
   GenBody,
   GenIf,
   GenItem,
@@ -32,9 +33,10 @@ import type {
   SensItem,
   Stmt,
   Str,
+  TaskCall,
   TypeSpec,
 } from '@owaveform/grammar';
-import type { Design, RtExpr, RtFunction, RtLValue, RtStmt, Signal } from './types.js';
+import type { Design, RtExpr, RtFunction, RtLValue, RtStmt, RtTask, Signal } from './types.js';
 import {
   constPosition,
   constToNum,
@@ -51,6 +53,7 @@ type ScopeEntry =
   | { kind: 'sig'; flat: string }
   | { kind: 'mem'; flat: string }
   | { kind: 'fn'; flat: string }
+  | { kind: 'task'; flat: string }
   | { kind: 'mem2d'; flat: string; base0: number; size0: number; base1: number; size1: number };
 
 /** The names local to a function body: its arguments and its return variable. */
@@ -64,6 +67,8 @@ interface PortInfo {
 
 type Pass2Action =
   | { kind: 'fnBody'; fn: RtFunction; body: Stmt; locals: Locals }
+  | { kind: 'taskBody'; task: RtTask; body: Stmt }
+  | { kind: 'gate'; item: GateInst }
   | { kind: 'declInit'; name: string; declKind: Decl['kind']; expr: Expr }
   | { kind: 'assign'; lv: LValue; expr: Expr }
   | { kind: 'always'; item: Always }
@@ -226,6 +231,7 @@ export function elaborate(ast: AstDesign, topName?: string): Design {
     inits: [],
     processes: [],
     functions: new Map(),
+    tasks: new Map(),
   };
 
   // Pass 1: build the full module/generate scope hierarchy and all declarations.
@@ -819,6 +825,45 @@ function elaborateItemsPass1(
         break;
       }
 
+      case 'task': {
+        if (item.automatic) {
+          throw new Error('automatic task is not supported: ' + item.name);
+        }
+        const flat = flatName(scope.path, item.name);
+        scope.names.set(item.name, { kind: 'task', flat });
+        const taskScope = createScope('gen', flat, scope);
+        if (!scope.children.has(item.name)) {
+          scope.children.set(item.name, taskScope);
+        }
+        const ports: RtTask['ports'] = [];
+        for (const p of item.ports) {
+          const v = vectorInScope(scope, p.range);
+          declareInScope(taskScope, out, p.name, null, 'reg', p.range, v, !!p.signed);
+          ports.push({
+            dir: p.dir,
+            flat: flatName(flat, p.name),
+            width: v.width,
+            ...(p.signed ? { signed: true } : {}),
+          });
+        }
+        for (const d of item.decls) {
+          elaborateDeclPass1(d, taskScope, out);
+        }
+        const task: RtTask = {
+          name: item.name,
+          ports,
+          body: { type: 'block', stmts: [] },
+        };
+        out.tasks!.set(flat, task);
+        taskScope.actions.push({ kind: 'taskBody', task, body: item.body });
+        scope.actions.push({ kind: 'child', scope: taskScope });
+        break;
+      }
+
+      case 'gate':
+        scope.actions.push({ kind: 'gate', item });
+        break;
+
       case 'assign':
         scope.actions.push({ kind: 'assign', lv: item.lv, expr: item.expr });
         break;
@@ -866,6 +911,7 @@ type ResolvedRef =
   | { kind: 'sig'; flat: string; lsb: number }
   | { kind: 'mem'; flat: string }
   | { kind: 'fn'; flat: string }
+  | { kind: 'task'; flat: string }
   | { kind: 'mem2d'; flat: string; base0: number; size0: number; base1: number; size1: number };
 
 interface RefLike {
@@ -989,6 +1035,39 @@ function elaboratePass2(scope: LexScope, rootScope: LexScope, out: Design): void
       if (s.params.has(ref.name)) break;
     }
     throw new Error('unknown function: ' + ref.name);
+  };
+
+  const resolveTask = (ref: RefLike): { kind: 'task'; flat: string } => {
+    const hier = splitHierRef(scope, ref);
+    if (hier) {
+      const r = resolveHierarchical(scope, rootScope, hier.prefix, hier.leaf, hier.label);
+      if (r.kind !== 'task') throw new Error('unknown task: ' + hier.label);
+      return r;
+    }
+    for (let s: LexScope | null = scope; s !== null; s = s.lexicalParent) {
+      const ent = s.names.get(ref.name);
+      if (ent) {
+        if (ent.kind !== 'task') break;
+        return ent;
+      }
+      if (s.params.has(ref.name)) break;
+    }
+    throw new Error('unknown task: ' + ref.name);
+  };
+
+  const exprToLValue = (e: Expr): LValue | null => {
+    if (e.type === 'id') return { name: e.name, path: e.path, sel: null };
+    if (e.type === 'sel') return { name: e.name, path: e.path, sel: e.sel, sels: e.sels };
+    if (e.type === 'concat') {
+      const parts: LValue[] = [];
+      for (const p of e.parts) {
+        const lv = exprToLValue(p);
+        if (!lv) return null;
+        parts.push(lv);
+      }
+      return { name: '', sel: null, parts };
+    }
+    return null;
   };
 
   /** Index `i` of a vector or array dimension whose lowest index is `off`. */
@@ -1156,8 +1235,14 @@ function elaboratePass2(scope: LexScope, rootScope: LexScope, out: Design): void
   }
 
   function cloneLValue(lv: LValue, locals?: Locals): RtLValue {
+    if (lv.parts) {
+      return { name: '', sel: null, parts: lv.parts.map((p) => cloneLValue(p, locals)) };
+    }
     const r = resolve(lv, locals);
     if (r.kind === 'param') throw new Error('assignment to parameter: ' + lv.name);
+    if (r.kind === 'fn' || r.kind === 'task') {
+      throw new Error(`assignment to ${r.kind}: ${lv.name}`);
+    }
     if (r.kind === 'mem2d') {
       return {
         name: r.flat,
@@ -1218,6 +1303,48 @@ function elaboratePass2(scope: LexScope, rootScope: LexScope, out: Design): void
           },
           body: cloneStmt(s.body, locals),
         };
+      case 'while':
+        return {
+          ...s,
+          cond: cloneExpr(s.cond, locals) as Expr,
+          body: cloneStmt(s.body, locals),
+        };
+      case 'repeat':
+        return {
+          ...s,
+          count: cloneExpr(s.count, locals) as Expr,
+          body: cloneStmt(s.body, locals),
+        };
+      case 'taskcall': {
+        const t = resolveTask({ name: s.name, path: s.path });
+        const task = out.tasks?.get(t.flat);
+        if (!task) throw new Error('unknown task: ' + s.name);
+        if (s.args.length !== task.ports.length) {
+          throw new Error(
+            `task ${s.name} expects ${task.ports.length} arguments, got ${s.args.length}`,
+          );
+        }
+        const args: Expr[] = [];
+        const outLvs: (RtLValue | null)[] = [];
+        for (let i = 0; i < task.ports.length; i++) {
+          const p = task.ports[i];
+          const a = s.args[i];
+          if (p.dir === 'input') {
+            args.push(cloneExpr(a, locals) as Expr);
+            outLvs.push(null);
+          } else {
+            const lv = exprToLValue(a);
+            if (!lv) {
+              throw new Error(`task ${s.name} ${p.dir} argument #${i + 1} must be an lvalue`);
+            }
+            args.push(p.dir === 'inout' ? (cloneExpr(a, locals) as Expr) : numNode(0));
+            outLvs.push(cloneLValue(lv, locals));
+          }
+        }
+        return { ...s, name: t.flat, path: undefined, args, outLvs } as TaskCall & {
+          outLvs: (RtLValue | null)[];
+        };
+      }
       case 'delay':
         return { ...s, stmt: s.stmt ? cloneStmt(s.stmt, locals) : null };
       case 'syscall':
@@ -1243,11 +1370,56 @@ function elaboratePass2(scope: LexScope, rootScope: LexScope, out: Design): void
     throw new Error('cannot elaborate statement: ' + (s as { type?: string })?.type);
   }
 
-  function resolveSig(s: SensItem): string {
+  function resolveSens(s: SensItem): {
+    edge: 'posedge' | 'negedge' | null;
+    sig: string;
+    bit?: number;
+  } {
     const r = resolve({ name: s.sig, path: s.path });
-    if (r.kind === 'param' || r.kind === 'mem' || r.kind === 'mem2d' || r.kind === 'fn')
+    if (
+      r.kind === 'param' ||
+      r.kind === 'mem' ||
+      r.kind === 'mem2d' ||
+      r.kind === 'fn' ||
+      r.kind === 'task'
+    )
       throw new Error('invalid sensitivity target: ' + s.sig);
-    return r.flat;
+    if (s.bit !== undefined) {
+      const rawIdx = constAt(scope, s.bit);
+      const bit = rawIdx - lsbOf(r);
+      const sig = out.signals.get(r.flat);
+      if (bit < 0 || (sig && bit >= sig.width)) {
+        throw new Error(`sensitivity bit-select ${s.sig}[${rawIdx}] out of range`);
+      }
+      return { edge: s.edge, sig: r.flat, bit };
+    }
+    return { edge: s.edge, sig: r.flat };
+  }
+
+  function hasNonzeroDelay(st: RtStmt | null, seenTasks = new Set<string>()): boolean {
+    if (!st) return false;
+    switch (st.type) {
+      case 'delay':
+        return st.n > 0 || hasNonzeroDelay(st.stmt, seenTasks);
+      case 'block':
+        return st.stmts.some((x) => hasNonzeroDelay(x, seenTasks));
+      case 'if':
+        return hasNonzeroDelay(st.then, seenTasks) || hasNonzeroDelay(st.else, seenTasks);
+      case 'case':
+        return st.items.some((it) => hasNonzeroDelay(it.body, seenTasks));
+      case 'for':
+      case 'while':
+      case 'repeat':
+        return hasNonzeroDelay(st.body, seenTasks);
+      case 'taskcall': {
+        if (seenTasks.has(st.name)) return false;
+        seenTasks.add(st.name);
+        const task = out.tasks?.get(st.name);
+        return task ? hasNonzeroDelay(task.body, seenTasks) : false;
+      }
+      default:
+        return false;
+    }
   }
 
   function connect(conns: Conn[], ports: PortInfo[], instName: string): void {
@@ -1301,17 +1473,47 @@ function elaboratePass2(scope: LexScope, rootScope: LexScope, out: Design): void
     }
   }
 
-  // Elaborate function bodies in this scope first, then remaining items and child scopes.
+  // Elaborate function and task bodies in this scope first, then remaining items and child scopes.
   for (const act of scope.actions) {
     if (act.kind === 'fnBody') {
       act.fn.body = cloneStmt(act.body, act.locals);
+    } else if (act.kind === 'taskBody') {
+      act.task.body = cloneStmt(act.body);
     }
   }
 
   for (const act of scope.actions) {
     switch (act.kind) {
       case 'fnBody':
+      case 'taskBody':
         break;
+      case 'gate': {
+        const g = act.item;
+        const ins = g.ins.map((e) => cloneExpr(e));
+        if (g.gate === 'buf' || g.gate === 'not') {
+          const expr: RtExpr =
+            g.gate === 'buf' ? ins[0] : ({ type: 'un', op: '~', e: ins[0] } as RtExpr);
+          for (const outLv of g.outs) {
+            out.assigns.push({ lv: cloneLValue(outLv), expr });
+          }
+        } else {
+          const op =
+            g.gate === 'and' || g.gate === 'nand'
+              ? '&'
+              : g.gate === 'or' || g.gate === 'nor'
+                ? '|'
+                : '^';
+          let expr: RtExpr = ins[0];
+          for (let i = 1; i < ins.length; i++) {
+            expr = { type: 'bin', op, l: expr, r: ins[i] } as RtExpr;
+          }
+          if (g.gate === 'nand' || g.gate === 'nor' || g.gate === 'xnor') {
+            expr = { type: 'un', op: '~', e: expr } as RtExpr;
+          }
+          out.assigns.push({ lv: cloneLValue(g.outs[0]), expr });
+        }
+        break;
+      }
       case 'declInit': {
         const ent = scope.names.get(act.name)!;
         const a = { lv: { name: ent.flat, sel: null }, expr: cloneExpr(act.expr) };
@@ -1325,8 +1527,8 @@ function elaboratePass2(scope: LexScope, rootScope: LexScope, out: Design): void
         const item = act.item;
         const body = cloneStmt(item.body);
         if (item.sens === null) {
-          if (body.type !== 'delay' || body.n === 0)
-            throw new Error('free-running always must start with a nonzero # delay');
+          if (!hasNonzeroDelay(body))
+            throw new Error('free-running always must contain a nonzero # delay');
           out.processes.push({ kind: 'freerun', sens: [], body });
         } else if (item.sens === '*') {
           if ((item as { sv?: string }).sv === 'ff')
@@ -1339,10 +1541,7 @@ function elaboratePass2(scope: LexScope, rootScope: LexScope, out: Design): void
             throw new Error('mixed edge and level sensitivity is not supported');
           if ((item as { sv?: string }).sv === 'ff' && !hasEdge)
             throw new Error('always_ff needs an edge (posedge/negedge) in its sensitivity list');
-          const sens = item.sens.map((s: SensItem) => ({
-            edge: s.edge,
-            sig: resolveSig(s),
-          }));
+          const sens = item.sens.map((s: SensItem) => resolveSens(s));
           out.processes.push({ kind: hasEdge ? 'edge' : 'comb', sens, body });
         }
         break;
@@ -1368,6 +1567,23 @@ export function collectReads(
   skip?: Set<string>,
 ): Set<string> {
   const seenFns = new Set<string>();
+  const seenTasks = new Set<string>();
+  const walkLValueReads = (lv: RtLValue, locals?: Set<string>): void => {
+    if (lv.parts) {
+      for (const p of lv.parts) walkLValueReads(p, locals);
+      return;
+    }
+    const sel = lv.sel;
+    if (sel) {
+      if (sel.type === 'bit') walkExpr(sel.idx, locals);
+      else if (sel.type === 'part') {
+        walkExpr(sel.msb, locals);
+        walkExpr(sel.lsb, locals);
+      } else {
+        walkExpr((sel as { base: RtExpr }).base, locals);
+      }
+    }
+  };
   const walkExpr = (e: RtExpr | Expr | null | undefined, locals?: Set<string>): void => {
     if (!e || typeof e !== 'object') return;
     switch (e.type) {
@@ -1444,6 +1660,27 @@ export function collectReads(
         walkExpr(s.step.expr, locals);
         walkStmt(s.body, locals);
         return;
+      case 'while':
+        walkExpr(s.cond, locals);
+        walkStmt(s.body, locals);
+        return;
+      case 'repeat':
+        walkExpr(s.count, locals);
+        walkStmt(s.body, locals);
+        return;
+      case 'taskcall': {
+        s.args.forEach((a) => walkExpr(a, locals));
+        const outLvs = (s as TaskCall & { outLvs?: (RtLValue | null)[] }).outLvs;
+        outLvs?.forEach((lv) => {
+          if (lv) walkLValueReads(lv, locals);
+        });
+        if (!seenTasks.has(s.name)) {
+          seenTasks.add(s.name);
+          const task = design.tasks?.get(s.name);
+          if (task) walkStmt(task.body);
+        }
+        return;
+      }
       case 'delay':
         walkStmt(s.stmt, locals);
         return;
@@ -1455,27 +1692,40 @@ export function collectReads(
       case 'nba':
       case 'ba': {
         walkExpr(s.expr, locals);
-        const sel = (s.lv as RtLValue).sel;
-        if (sel) {
-          if (sel.type === 'bit') walkExpr(sel.idx, locals);
-          else if (sel.type === 'part') {
-            walkExpr(sel.msb, locals);
-            walkExpr(sel.lsb, locals);
-          } else {
-            walkExpr((sel as { base: RtExpr }).base, locals);
-          }
-        }
+        walkLValueReads(s.lv as RtLValue, locals);
         return;
       }
     }
   };
   if (node && 'type' in (node as object)) {
     const t = (node as { type: string }).type;
-    if (['block', 'if', 'case', 'for', 'delay', 'syscall', 'nba', 'ba'].includes(t))
+    if (
+      [
+        'block',
+        'if',
+        'case',
+        'for',
+        'while',
+        'repeat',
+        'taskcall',
+        'delay',
+        'syscall',
+        'nba',
+        'ba',
+      ].includes(t)
+    )
       walkStmt(node as RtStmt);
     else walkExpr(node as RtExpr);
   }
   return into;
+}
+
+function collectLValueWrites(lv: RtLValue, into: Set<string>): void {
+  if (lv.parts) {
+    for (const p of lv.parts) collectLValueWrites(p, into);
+    return;
+  }
+  if (lv.name) into.add(lv.name);
 }
 
 /** Collect flat signal names written (BA or NBA) by an elaborated statement. */
@@ -1493,16 +1743,27 @@ export function collectWrites(s: RtStmt | null, into: Set<string>): Set<string> 
       s.items.forEach((it) => collectWrites(it.body, into));
       break;
     case 'for':
-      into.add((s.init.lv as RtLValue).name);
-      into.add((s.step.lv as RtLValue).name);
+      collectLValueWrites(s.init.lv as RtLValue, into);
+      collectLValueWrites(s.step.lv as RtLValue, into);
       collectWrites(s.body, into);
       break;
+    case 'while':
+    case 'repeat':
+      collectWrites(s.body, into);
+      break;
+    case 'taskcall': {
+      const outLvs = (s as TaskCall & { outLvs?: (RtLValue | null)[] }).outLvs;
+      outLvs?.forEach((lv) => {
+        if (lv) collectLValueWrites(lv, into);
+      });
+      break;
+    }
     case 'delay':
       collectWrites(s.stmt, into);
       break;
     case 'nba':
     case 'ba':
-      into.add((s.lv as RtLValue).name);
+      collectLValueWrites(s.lv as RtLValue, into);
       break;
   }
   return into;

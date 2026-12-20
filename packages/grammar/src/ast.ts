@@ -56,6 +56,8 @@ export type Item =
   | Always
   | Initial
   | FunctionDecl
+  | TaskDecl
+  | GateInst
   | GenvarDecl
   | GenerateBlock
   | Inst
@@ -182,6 +184,8 @@ export interface SensItem {
   edge: 'posedge' | 'negedge' | null;
   sig: string;
   path?: HierSeg[];
+  /** optional constant bit-select index (e.g. `negedge count[0]`). */
+  bit?: Expr;
 }
 
 export interface FunctionDecl {
@@ -191,6 +195,34 @@ export interface FunctionDecl {
   range: Range | null;
   inputs: { name: string; range: Range | null; signed?: boolean }[];
   body: Stmt;
+  loc: Loc;
+}
+
+export interface TaskPort {
+  dir: Direction;
+  name: string;
+  range: Range | null;
+  signed?: boolean;
+}
+
+export interface TaskDecl {
+  type: 'task';
+  name: string;
+  automatic?: boolean;
+  ports: TaskPort[];
+  decls: Decl[];
+  body: Stmt;
+  loc: Loc;
+}
+
+export type GateKind = 'and' | 'nand' | 'or' | 'nor' | 'xor' | 'xnor' | 'not' | 'buf';
+
+export interface GateInst {
+  type: 'gate';
+  gate: GateKind;
+  inst: string | null;
+  outs: LValue[];
+  ins: Expr[];
   loc: Loc;
 }
 
@@ -209,7 +241,7 @@ export interface Conn {
   expr: Expr | null;
 }
 
-export type Stmt = Block | If | Case | For | Delay | SysCall | Nba | Ba;
+export type Stmt = Block | If | Case | For | While | Repeat | Delay | SysCall | TaskCall | Nba | Ba;
 
 export interface For {
   type: 'for';
@@ -217,6 +249,28 @@ export interface For {
   cond: Expr;
   step: { lv: LValue; expr: Expr };
   body: Stmt;
+  loc: Loc;
+}
+
+export interface While {
+  type: 'while';
+  cond: Expr;
+  body: Stmt;
+  loc: Loc;
+}
+
+export interface Repeat {
+  type: 'repeat';
+  count: Expr;
+  body: Stmt;
+  loc: Loc;
+}
+
+export interface TaskCall {
+  type: 'taskcall';
+  name: string;
+  path?: HierSeg[];
+  args: Expr[];
   loc: Loc;
 }
 
@@ -286,6 +340,8 @@ export interface LValue {
   path?: HierSeg[];
   sel: Select | null;
   sels?: Select[] | null;
+  /** Present for left-hand concatenation targets `{a, b[3:0], c}` (G1.4). */
+  parts?: LValue[];
 }
 
 export type Select = PartSelect | BitSelect | PlusSelect | MinusSelect;

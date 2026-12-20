@@ -17,11 +17,13 @@ import {
   evalArithBit2,
   evalCmp2,
   evalLogical2,
+  evalPow2,
   evalShift2,
   evalUnary2,
   isArithBitBinOp,
   isCmpBinOp,
   isLogicalBinOp,
+  isPowerBinOp,
   isReductionUnaryOp,
   isShiftBinOp,
   isUnaryOp,
@@ -207,7 +209,7 @@ function carriesLosslessValue(e: Expr, env: ConstEnv): boolean {
       return carriesLosslessValue(e.e, env);
     case 'bin':
       if (e.op === '&&' || e.op === '||' || CMP_OPS.has(e.op)) return false;
-      if (e.op === '<<' || e.op === '<<<' || e.op === '>>' || e.op === '>>>') {
+      if (e.op === '<<' || e.op === '<<<' || e.op === '>>' || e.op === '>>>' || e.op === '**') {
         return carriesLosslessValue(e.l, env);
       }
       return carriesLosslessValue(e.l, env) || carriesLosslessValue(e.r, env);
@@ -411,6 +413,11 @@ export function sizeConst(e: Expr, mode: ConstMode = SIZED, env: ConstEnv = new 
                 : mode;
         if (nextMode === LOSSLESS && ls.signed) nextMode = UPSIZE;
         return { width: ls.width, signed: ls.signed, mode: nextMode };
+      }
+      if (e.op === '**') {
+        const ls = sizeConst(e.l, mode, env);
+        sizeConst(e.r, SIZED, env);
+        return { width: ls.width, signed: ls.signed, mode: ls.mode };
       }
       if (
         e.op === '+' ||
@@ -624,6 +631,11 @@ export function evalInContext(e: Expr, W: number, S: boolean, env: ConstEnv): bi
         // IEEE 1364 §5.1.12: shift counts are always treated as unsigned
         const sh = evalConstant(e.r, env).bits;
         return evalShift2(e.op, lv, sh, W, S);
+      }
+      if (isPowerBinOp(e.op)) {
+        const lv = evalInContext(e.l, W, S, env);
+        const rc = evalConstant(e.r, env);
+        return evalPow2(lv, rc.bits, W, S, rc.signed, rc.width);
       }
       if (isArithBitBinOp(e.op)) {
         const lv = evalInContext(e.l, W, S, env);
