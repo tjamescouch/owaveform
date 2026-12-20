@@ -24,7 +24,7 @@ function wideValAt(list: Change[] | undefined, t: number): bigint | undefined {
   if (!list) return undefined;
   let wv: bigint | undefined;
   for (const e of list) {
-    if (e[0] <= t) wv = e[3] ?? BigInt(e[1] >>> 0);
+    if (e[0] <= t) wv = e[3] !== undefined ? BigInt(e[3]) : BigInt(e[1] >>> 0);
     else break;
   }
   return wv;
@@ -144,6 +144,13 @@ describe('>32-bit traces and synthesis (G3.4)', () => {
     expect(wideValAt(ch, 0)).toBe(0x00000001_00000000n);
     expect(wideValAt(ch, 5)).toBe(0x00000002_00000000n);
     expect(wideValAt(ch, 10)).toBe(0xdeadbeef_00000000n);
+    // F215: sim.changes for >32-bit signals (including X planes) must JSON.stringify cleanly
+    const serialized = JSON.stringify(Object.fromEntries(sim.changes));
+    expect(JSON.parse(serialized).bus).toEqual([
+      [0, 0, 0, '0x100000000'],
+      [5, 0, 0, '0x200000000'],
+      [10, 0, 0, '0xdeadbeef00000000'],
+    ]);
   });
 
   it('synthesizes, constant-folds, techmaps, and matches Icarus 13.0 on a 64-bit ALU/shifter', () => {
@@ -206,6 +213,9 @@ describe('>32-bit traces and synthesis (G3.4)', () => {
     expect(extracted).not.toBeNull();
     const timed = simulateExtractedDutTimed(extracted);
     expect(timed.violations).toHaveLength(0);
+    // F215: 36-bit products and 48-bit accumulators in both RTL and Gate Timing JSON.stringify cleanly
+    expect(() => JSON.stringify(Object.fromEntries(refSim.changes))).not.toThrow();
+    expect(() => JSON.stringify(Object.fromEntries(timed.changes))).not.toThrow();
     const rtlFinal = wideValAt(refSim.changes.get('dut.acc'), refSim.endTime);
     const timedFinal = wideValAt(timed.changes.get('dut.acc'), timed.endTimePs);
     expect(rtlFinal).toBeDefined();

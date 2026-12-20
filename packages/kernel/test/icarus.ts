@@ -1,10 +1,10 @@
 // Differential-test helper: run a self-contained testbench under Icarus
-// Verilog (the oracle, working agreement 2) and under our kernel, and return
-// both $display/$monitor output streams for comparison.
+// Verilog 13.0 (the pinned oracle, working agreement 2) and under our kernel,
+// and return both $display/$monitor output streams for comparison.
 //
 // Ground rules for diff testbenches:
 // - initialize every reg at t=0, or test x-propagation deliberately
-//   (the kernel is 4-state; wide signals and memories remain 2-state)
+//   (the kernel is 4-state across all widths; memories remain 2-state)
 // - display padding is Icarus-matched since display-format.test.ts;
 //   bare %d is fine now, %0d keeps transcripts compact
 // - end with $finish
@@ -15,15 +15,38 @@ import { join } from 'node:path';
 import { parse } from '@owaveform/grammar';
 import { elaborate, simulate } from '../src/index.js';
 
+export const PINNED_ICARUS_VERSION = '13.0';
+
+export function parseIcarusVersion(output: string): string | null {
+  const m = /Icarus Verilog version\s+(\d+\.\d+)/.exec(output);
+  return m ? m[1] : null;
+}
+
+export function assertIcarusVersion(output: string): string {
+  const version = parseIcarusVersion(output);
+  if (version !== PINNED_ICARUS_VERSION) {
+    throw new Error(
+      `iverilog version ${version ?? 'unknown'} found, but this suite requires Icarus Verilog ${PINNED_ICARUS_VERSION} (v13_0)`,
+    );
+  }
+  return version;
+}
+
 export function hasIcarus(): boolean {
+  let out: string;
   try {
-    execFileSync('iverilog', ['-V'], { stdio: 'pipe' });
-    return true;
+    out = execFileSync('iverilog', ['-V'], { stdio: 'pipe', encoding: 'utf8' });
   } catch {
     // in CI an absent oracle is a broken build, not a shorter test run
-    if (process.env.CI) throw new Error('iverilog is required in CI: no differential test can run');
+    if (process.env.CI) {
+      throw new Error(
+        `iverilog ${PINNED_ICARUS_VERSION} is required in CI: no differential test can run`,
+      );
+    }
     return false;
   }
+  assertIcarusVersion(out);
+  return true;
 }
 
 export function runIcarus(src: string, gen = '-g2001'): string[] {

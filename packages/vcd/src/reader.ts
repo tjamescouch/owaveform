@@ -8,15 +8,15 @@
  * 4-state mapping (D13): x and z bits land in the change entry's xmask (value
  * bits are 0 there); signals that ever carried x/z are also listed in sawXZ.
  * Vectors wider than 32 bits keep their low 32 bits at entry[1..2] AND their
- * full BigInt value/xmask at entry[3..4] (up to MAX_VCD_WIDTH = 4096 bits).
+ * full `'0x...'` hex value/xmask at entry[3..4] (up to MAX_VCD_WIDTH = 4096 bits).
  */
 
 export type VcdChange = [
   time: number,
   value: number,
   xmask?: number,
-  wideVal?: bigint,
-  wideX?: bigint,
+  wideVal?: string | bigint,
+  wideX?: string | bigint,
 ];
 
 export const MAX_VCD_WIDTH = 4096;
@@ -293,11 +293,15 @@ export class VcdParser {
       return;
     }
 
+    const wvHex = `0x${wideVal.toString(16)}`;
     const wx = wideX ?? 0n;
+    const wxHex = wx !== 0n ? `0x${wx.toString(16)}` : undefined;
     const buildEntry = (): VcdChange =>
-      wx !== 0n ? [this.time, value, xmask, wideVal, wx] : [this.time, value, xmask, wideVal];
+      wxHex !== undefined
+        ? [this.time, value, xmask, wvHex, wxHex]
+        : [this.time, value, xmask, wvHex];
     const sameAs = (e: VcdChange): boolean =>
-      e[1] === value && (e[2] ?? 0) === xmask && e[3] === wideVal && (e[4] ?? 0n) === wx;
+      e[1] === value && (e[2] ?? 0) === xmask && e[3] === wvHex && e[4] === wxHex;
 
     if (last && last[0] === this.time) {
       list[list.length - 1] = buildEntry();

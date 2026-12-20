@@ -668,20 +668,24 @@ export class Kernel {
       }
       return;
     }
+    const wvHex = `0x${wideVal.toString(16)}`;
     const wx = wideX ?? 0n;
+    const wxHex = wx !== 0n ? `0x${wx.toString(16)}` : undefined;
     const sameAs = (e: Change): boolean =>
-      e[1] === value && (e[2] ?? 0) === xmask && e[3] === wideVal && (e[4] ?? 0n) === wx;
+      e[1] === value && (e[2] ?? 0) === xmask && e[3] === wvHex && e[4] === wxHex;
     if (last && last[0] === this.time) {
       last[1] = value;
       last[2] = xmask;
-      last[3] = wideVal;
-      if (wx !== 0n) last[4] = wx;
+      last[3] = wvHex;
+      if (wxHex !== undefined) last[4] = wxHex;
       else if (last.length > 4) last.length = 4;
       const prev = arr[arr.length - 2];
       if (prev && sameAs(prev)) arr.pop();
     } else if (!last || !sameAs(last)) {
       arr.push(
-        wx !== 0n ? [this.time, value, xmask, wideVal, wx] : [this.time, value, xmask, wideVal],
+        wxHex !== undefined
+          ? [this.time, value, xmask, wvHex, wxHex]
+          : [this.time, value, xmask, wvHex],
       );
     }
   }

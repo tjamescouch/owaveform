@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **Full-width (`>32`-bit) traces, VCD round-trip, hierarchical synthesis, and
+  testbench Gate Timing** (G3.2–G3.4, F215). Signals wider than 32 bits now
+  carry all bits across `sim.changes`, VCD import/export (up to `4,096` bits),
+  `WaveView`, word-level synthesis/optimization/techmap (up to `1,024` bits;
+  memories remain capped at `32`-bit words for `DP16KD`), and testbench-extracted
+  DUT Gate Timing. **Trace `Change` entry format note**: entries for signals
+  `<= 32` bits remain `[time, value, xmask?]`; entries for signals `> 32` bits
+  append JSON-safe `'0x...'` hex strings
+  `[time, low32Value, low32Xmask, wideValHex, wideXHex?]` (omitting `wideXHex`
+  when `0`) so `JSON.stringify(Object.fromEntries(sim.changes))` serializes
+  without `BigInt` errors while existing 3-element readers continue to read the
+  low 32 bits (`wideValueAt` / `writeVcd` / `fmtVal` accept `'0x...'` or
+  `BigInt`).
+
 - **Static timing and picosecond gate-delay simulation** (D26). Synthesizable
   designs show live ECP5 `LUT4`/`FF`/`DSP`/`BRAM` counts, $f_{\max}$, named
   critical-path hops, and setup/hold slack in `#timingBar` above the waveforms,

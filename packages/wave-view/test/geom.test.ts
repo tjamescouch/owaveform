@@ -131,15 +131,15 @@ describe('busLaneGeom', () => {
 
   it('routes upper-word (>32-bit) unknown runs into xline and carries wideVal/wideX in labels', () => {
     const wideList: ChangeList = [
-      [0, 0xcafebabe, 0, 0x00000000_cafebaben, 0xffff0000_00000000n],
-      [40, 0xcafebabe, 0, 0xdeadbeef_cafebaben],
+      [0, 0xcafebabe, 0, '0xcafebabe', '0xffff000000000000'],
+      [40, 0xcafebabe, 0, '0xdeadbeefcafebabe'],
     ];
     const g = busLaneGeom(wideList, 0, 100, 1, AMP, 10);
     expect(g.xline.length).toBeGreaterThan(0);
     expect(g.line.length).toBeGreaterThan(0);
     expect(g.labels).toEqual([
-      [0, 40, 0xcafebabe, 0, 0x00000000_cafebaben, 0xffff0000_00000000n],
-      [40, 100, 0xcafebabe, 0, 0xdeadbeef_cafebaben],
+      [0, 40, 0xcafebabe, 0, '0xcafebabe', '0xffff000000000000'],
+      [40, 100, 0xcafebabe, 0, '0xdeadbeefcafebabe'],
     ]);
   });
 });

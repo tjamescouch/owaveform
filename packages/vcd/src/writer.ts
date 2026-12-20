@@ -84,8 +84,10 @@ export function writeVcd(input: WriteVcdInput): string {
     if (width === 1) return `${xmask & 1 ? 'x' : value & 1}${id}\n`;
     if (width > 32) {
       const mask = (1n << BigInt(width)) - 1n;
-      const bv = (entry?.[3] ?? BigInt(value >>> 0)) & mask;
-      const bx = (entry?.[4] ?? BigInt(xmask >>> 0)) & mask;
+      const rawV = entry?.[3];
+      const rawX = entry?.[4];
+      const bv = (rawV !== undefined ? BigInt(rawV) : BigInt(value >>> 0)) & mask;
+      const bx = (rawX !== undefined ? BigInt(rawX) : BigInt(xmask >>> 0)) & mask;
       if (bx === 0n) return `b${bv.toString(2)} ${id}\n`;
       let bits = '';
       for (let i = width - 1; i >= 0; i--) {

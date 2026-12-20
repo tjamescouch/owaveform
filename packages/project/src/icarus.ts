@@ -88,7 +88,7 @@ export interface IcarusDiffOptions {
   signals?: string[];
 }
 
-type AnyChange = [number, number, number?, bigint?, bigint?];
+type AnyChange = [number, number, number?, (string | bigint)?, (string | bigint)?];
 
 function pairAt(list: AnyChange[] | undefined, t: number): [bigint, bigint] {
   if (!list) return [0n, 0n];
@@ -96,8 +96,8 @@ function pairAt(list: AnyChange[] | undefined, t: number): [bigint, bigint] {
   let x = 0n;
   for (const e of list) {
     if (e[0] > t) break;
-    v = e[3] ?? BigInt(e[1] >>> 0);
-    x = e[4] ?? BigInt((e[2] ?? 0) >>> 0);
+    v = e[3] !== undefined ? BigInt(e[3]) : BigInt(e[1] >>> 0);
+    x = e[4] !== undefined ? BigInt(e[4]) : BigInt((e[2] ?? 0) >>> 0);
   }
   return [v, x];
 }

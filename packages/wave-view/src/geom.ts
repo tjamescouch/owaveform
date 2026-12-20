@@ -8,16 +8,17 @@
  * Coordinates: x in time units, y lane-local (level band ±amp/2 around 0).
  * The caller translates each lane into place.
  */
+import { hasWideUnknown, type WideTracePlane } from './format.js';
 
-export type ChangeList = [number, number, number?, bigint?, bigint?][];
+export type ChangeList = [number, number, number?, WideTracePlane?, WideTracePlane?][];
 
 export type BusLabelRun = [
   tStart: number,
   tEnd: number,
   value: number,
   xmask: number,
-  wideVal?: bigint,
-  wideX?: bigint,
+  wideVal?: WideTracePlane,
+  wideX?: WideTracePlane,
 ];
 
 export interface BitLaneGeom {
@@ -67,8 +68,8 @@ function walk(
     v: number,
     x: number,
     edgeAtB: boolean,
-    wv: bigint | undefined,
-    wx: bigint | undefined,
+    wv: WideTracePlane | undefined,
+    wx: WideTracePlane | undefined,
   ) => void,
   onBand: (a: number, b: number, vEnd: number) => void,
 ): void {
@@ -168,7 +169,7 @@ export function busLaneGeom(
     t1,
     colW,
     (a, b, v, x, edge, wv, wx) => {
-      const hasX = x !== 0 || (wx !== undefined && wx !== 0n);
+      const hasX = x !== 0 || hasWideUnknown(wx);
       const rails = hasX ? xline : line;
       const a2 = a + (a === t0 ? 0 : XW / 2);
       const b2 = b - (edge ? XW / 2 : 0);
