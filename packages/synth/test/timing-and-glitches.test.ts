@@ -105,6 +105,34 @@ describe('Static Timing Analysis (ROADMAP stage 5)', () => {
     expect(() => analyzeTiming(cyclic)).toThrow(SynthError);
     expect(() => analyzeTiming(cyclic)).toThrow(/combinational loop/i);
   });
+
+  it('gives posedge <-> negedge half-cycle paths half the clock period in fmax and slack (F211)', () => {
+    const halfCyc = mapSource(`
+      module half_cyc(input clk, input rst, output reg [15:0] q);
+        reg s;
+        always @(posedge clk) if (rst) s <= 1'b0; else s <= ~s;
+        always @(negedge clk) q <= {16{s}} + 16'd1;
+      endmodule
+    `);
+    const rep = analyzeTiming(halfCyc, { periodPs: 10_000 });
+    expect(rep.criticalClockedPath).not.toBeNull();
+    expect(rep.criticalClockedPath!.halfCycle).toBe(true);
+    expect(rep.criticalClockedPath!.slackPs).toBeLessThan(0);
+    // ~8.3 ns half-cycle path requires ~16.7 ns full clock period (~60 MHz, not 120 MHz)
+    expect(rep.fmaxMhz!).toBeLessThan(70);
+    expect(rep.fmaxMhz!).toBeGreaterThan(50);
+
+    // At 20 ns (50 MHz), slack is positive and Gate Timing captures clean 1, 0, 1, 0
+    const rep20 = analyzeTiming(halfCyc, { periodPs: 20_000 });
+    expect(rep20.criticalClockedPath!.slackPs).toBeGreaterThan(0);
+    const sim20 = simulateTimedMapped(halfCyc, { periodPs: 20_000, cycles: 8, resetCycles: 2 });
+    expect(sim20.violations).toEqual([]);
+    const qCh = sim20.changes.get('q')!;
+    expect(sampleAt(qCh, 48_000)).toEqual({ v: 1, x: 0 });
+    expect(sampleAt(qCh, 68_000)).toEqual({ v: 0, x: 0 });
+    expect(sampleAt(qCh, 88_000)).toEqual({ v: 1, x: 0 });
+    expect(sampleAt(qCh, 108_000)).toEqual({ v: 0, x: 0 });
+  });
 });
 
 describe('Timed gate-level simulation: glitches ("bouncing"), inertial filtering, and setup/hold', () => {
@@ -270,5 +298,144 @@ describe('Timed gate-level simulation: glitches ("bouncing"), inertial filtering
       resetCycles: 2,
     });
     expect(overSim.violations.some((v) => v.kind === 'setup')).toBe(true);
+  });
+
+  it('delivers transport-delayed flop outputs even when clk-to-Q + wire delay >= periodPs (F210)', () => {
+    const m = mapSource(`
+      module hi_fan(input clk, input rst, output reg q);
+        always @(posedge clk) q <= !rst;
+      endmodule
+    `);
+    const sim = simulateTimedMapped(m, { periodPs: 500, cycles: 96, resetCycles: 2 });
+    expect(sim.violations).toEqual([]);
+    const qRise = sim.changes.get('q')!.find(([, v, x]) => v === 1 && (x ?? 0) === 0);
+    // rst releases at 1000 ps -> !rst rises at 1400 ps -> captured at 1750 ps -> q rises at 2250 ps
+    expect(qRise?.[0]).toBe(2_250);
+  });
+
+  it('drives automatic inputs cleanly for negedge designs, posedge multipliers, and odd periods without drift (F212)', () => {
+    // 1. Negedge register at 10 ns, 96 cycles: 0 violations, counts 1, 2, 3...
+    const negFlop = mapSource(`
+      module neg_dff(input clk, input [3:0] d, output reg [3:0] q);
+        always @(negedge clk) q <= d;
+      endmodule
+    `);
+    const negSim = simulateTimedMapped(negFlop, { periodPs: 10_000, cycles: 96 });
+    expect(negSim.violations).toEqual([]);
+    const nq = negSim.changes.get('q')!;
+    expect(sampleAt(nq, 15_000)).toEqual({ v: 1, x: 0 });
+    expect(sampleAt(nq, 25_000)).toEqual({ v: 2, x: 0 });
+    expect(sampleAt(nq, 35_000)).toEqual({ v: 3, x: 0 });
+
+    // 2. Posedge 8x8 multiplier at 4 ns: 0 violations, outputs 1 right after the 6 ns edge
+    const mulPos = mapSource(`
+      module mul_ff(input clk, input [7:0] a, input [7:0] b, output reg [15:0] q);
+        always @(posedge clk) q <= a * b;
+      endmodule
+    `);
+    const mulSim = simulateTimedMapped(mulPos, { periodPs: 4_000, cycles: 8 });
+    expect(mulSim.violations).toEqual([]);
+    const mq = mulSim.changes.get('q')!;
+    expect(sampleAt(mq, 7_500)).toEqual({ v: 1, x: 0 });
+    expect(sampleAt(mq, 11_500)).toEqual({ v: 4, x: 0 });
+
+    // 3. Odd period (6667 ps = 150 MHz) over 4000 cycles: zero clock/input drift violations
+    const oddFlop = mapSource(`
+      module odd_dff(input clk, input [3:0] d, output reg [3:0] q);
+        always @(posedge clk) q <= d;
+      endmodule
+    `);
+    const oddSim = simulateTimedMapped(oddFlop, { periodPs: 6_667, cycles: 4_000 });
+    expect(oddSim.violations).toEqual([]);
+  });
+
+  it('clears combinational transition counters on primary input steps when unclocked (F213)', () => {
+    const inv = mapSource(`
+      module inv1(input a, output y);
+        assign y = ~a;
+      endmodule
+    `);
+    const sim = simulateTimedMapped(inv, { periodPs: 10_000, cycles: 96 });
+    expect(sim.glitchTransitions).toBe(0);
+  });
+
+  it('poisons BRAM words to X on X-data, X-address, or setup-violating writes (F214)', () => {
+    const ram = mapSource(`
+      module ram4(
+        input clk,
+        input we,
+        input [1:0] wa,
+        input [7:0] di,
+        input [1:0] ra,
+        output reg [7:0] dout
+      );
+        reg [7:0] mem [0:3];
+        always @(posedge clk) begin
+          if (we) mem[wa] <= di;
+          dout <= mem[ra];
+        end
+      endmodule
+    `);
+    const sim = simulateTimedMapped(ram, {
+      maxTimePs: 40_000,
+      stimulus: {
+        clk: [
+          { timePs: 0, value: 0 },
+          { timePs: 5_000, value: 1 }, // write 0x5A to addr 1
+          { timePs: 10_000, value: 0 },
+          { timePs: 15_000, value: 1 }, // write X data to addr 1
+          { timePs: 20_000, value: 0 },
+          { timePs: 25_000, value: 1 }, // read addr 1 -> must be X, not stale 0x5A!
+          { timePs: 30_000, value: 0 },
+          { timePs: 35_000, value: 1 }, // write with X address -> poisons all words; read addr 0 -> X
+        ],
+        we: [
+          { timePs: 0, value: 1 },
+          { timePs: 20_000, value: 0 },
+          { timePs: 30_000, value: 1 },
+        ],
+        wa: [
+          { timePs: 0, value: 1 },
+          { timePs: 30_000, value: 0, xmask: 0b11 },
+        ],
+        di: [
+          { timePs: 0, value: 0x5a },
+          { timePs: 10_000, value: 0, xmask: 0xff },
+          { timePs: 30_000, value: 0x33 },
+        ],
+        ra: [
+          { timePs: 0, value: 1 },
+          { timePs: 30_000, value: 0 },
+        ],
+      },
+    });
+    const dout = sim.changes.get('dout')!;
+    // After 25 ns read of poisoned addr 1: dout is all-X (0xff)
+    expect(sampleAt(dout, 28_000)).toEqual({ v: 0, x: 0xff });
+    // After 35 ns write to unknown address + next read: mem[0] was poisoned too
+    const sim2 = simulateTimedMapped(ram, {
+      maxTimePs: 30_000,
+      stimulus: {
+        clk: [
+          { timePs: 0, value: 0 },
+          { timePs: 5_000, value: 1 }, // write 0x42 to addr 0
+          { timePs: 10_000, value: 0 },
+          { timePs: 15_000, value: 1 }, // write with X wa
+          { timePs: 20_000, value: 0 },
+          { timePs: 25_000, value: 1 }, // read addr 0 -> poisoned to X
+        ],
+        we: [
+          { timePs: 0, value: 1 },
+          { timePs: 20_000, value: 0 },
+        ],
+        wa: [
+          { timePs: 0, value: 0 },
+          { timePs: 10_000, value: 0, xmask: 0b01 },
+        ],
+        di: [{ timePs: 0, value: 0x42 }],
+        ra: [{ timePs: 0, value: 0 }],
+      },
+    });
+    expect(sampleAt(sim2.changes.get('dout')!, 28_000)).toEqual({ v: 0, x: 0xff });
   });
 });

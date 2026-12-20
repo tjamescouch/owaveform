@@ -42,6 +42,8 @@ export interface StimulusPoint {
   xmask?: number;
   wideVal?: string | bigint;
   wideX?: string | bigint;
+  /** Optional unshifted clock-edge base time (ps) when testbench input launched on an active clock edge (F216). */
+  clkEdgeBasePs?: number;
 }
 
 export interface TimedSimOptions {
@@ -322,6 +324,7 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
     });
     return arr;
   });
+  const bramMemX: Uint32Array[] = m.brams.map((r) => new Uint32Array(1 << r.ra.length));
 
   // Build input stimulus events
   const heap = new EventHeap();
@@ -381,6 +384,23 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
     }
   };
 
+  // Determine active clock polarity and flop clk->Q launch offset for auto-stimulus (F212):
+  const hasPosSeq =
+    m.ffs.some((f) => f.edge === 'posedge') || m.brams.some((r) => r.edge === 'posedge');
+  const hasNegSeq =
+    m.ffs.some((f) => f.edge === 'negedge') || m.brams.some((r) => r.edge === 'negedge');
+  const negOnlyAuto = !hasPosSeq && hasNegSeq;
+  const rstLaunchDelayPs = Math.min(model.ffClkToQPs + model.wireBasePs, Math.floor(periodPs / 2));
+  const dataLaunchDelayPs = Math.min(
+    Math.max(model.wireBasePs, Math.max(model.ffHoldPs, model.bramHoldPs) + 20),
+    Math.floor(periodPs / 2),
+  );
+  const primaryInputBits = new Set<BitId>();
+  for (const p of inputPorts) {
+    if (p.name === clkPort?.name) continue;
+    for (const b of m.portBits.get(p.name) ?? []) if (b > 1) primaryInputBits.add(b);
+  }
+
   const customStim = opts.stimulus ?? {};
   for (const p of inputPorts) {
     if (Object.prototype.hasOwnProperty.call(customStim, p.name)) {
@@ -391,29 +411,39 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
       continue;
     }
 
-    // Default auto-bench stimulus (matches RTL auto mode, scaled to picoseconds):
+    // Default auto-bench stimulus (drift-free clock anchored to c * periodPs, inputs launched
+    // after the active clock edge so both posedge and negedge designs get a full period, F212):
     if (clkPort && p.name === clkPort.name) {
       setPortAtZero(p.name, 0);
-      for (let t = halfPeriodPs, hi = 1; t <= maxTimePs; t += halfPeriodPs, hi ^= 1) {
-        schedulePortTransition(p.name, t, hi);
+      for (let c = 0; ; c++) {
+        const tRise = c * periodPs + halfPeriodPs;
+        if (tRise > maxTimePs) break;
+        schedulePortTransition(p.name, tRise, 1);
+        const tFall = (c + 1) * periodPs;
+        if (tFall > maxTimePs) break;
+        schedulePortTransition(p.name, tFall, 0);
       }
     } else if (rstPort && p.name === rstPort.name) {
       const activeVal = rstActiveLow ? 0 : 1;
       const inactiveVal = rstActiveLow ? 1 : 0;
       if (resetCycles > 0) {
         setPortAtZero(p.name, activeVal);
-        // Release reset half a cycle after `resetCycles` rising edges so reset
-        // recovery has clean half-period margin relative to clock edges.
-        const releasePs = resetCycles * periodPs;
-        schedulePortTransition(p.name, releasePs, inactiveVal);
+        const lastResetEdgePs = negOnlyAuto
+          ? resetCycles * periodPs
+          : (resetCycles - 1) * periodPs + halfPeriodPs;
+        schedulePortTransition(p.name, lastResetEdgePs + rstLaunchDelayPs, inactiveVal);
       } else {
         setPortAtZero(p.name, inactiveVal);
       }
     } else {
-      // Other data inputs increment once per clock cycle (falling edge so setup is clean).
       setPortAtZero(p.name, 0);
       for (let c = 1; c <= cycles; c++) {
-        schedulePortTransition(p.name, c * periodPs, c);
+        const launchPs = !clkPort
+          ? c * periodPs
+          : negOnlyAuto
+            ? (c - 1) * periodPs + dataLaunchDelayPs
+            : (c - 1) * periodPs + halfPeriodPs + dataLaunchDelayPs;
+        schedulePortTransition(p.name, launchPs, c);
       }
     }
   }
@@ -512,12 +542,11 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
     heap.push({ timePs: duePs, seq: seq++, kind: 'bit', bit, val: nextVal, token: tok });
   };
 
+  // F210: register/BRAM clock-to-output propagation is pure transport delay (token: 0),
+  // so a new clock edge never cancels an in-flight output transition whose delay exceeds periodPs.
   const scheduleTransportBit = (bit: BitId, nextVal: BitVal, duePs: number): void => {
     if (bit <= 1 || duePs > maxTimePs) return;
-    const tok = ++bitToken[bit];
-    pendingBitVal[bit] = nextVal;
-    pendingBitDue[bit] = duePs;
-    heap.push({ timePs: duePs, seq: seq++, kind: 'bit', bit, val: nextVal, token: tok });
+    heap.push({ timePs: duePs, seq: seq++, kind: 'bit', bit, val: nextVal, token: 0 });
   };
 
   const readAddrOrX = (bits: BitId[]): number | null => {
@@ -608,54 +637,82 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
         return false;
       };
 
-      let violated = checkPin(r.we, 'we') || checkPin(r.re, 're');
-      if (vals[r.we] !== 0) {
+      const weViol = checkPin(r.we, 'we');
+      const reViol = checkPin(r.re, 're');
+      let waViol = false;
+      let diViol = false;
+      let raViol = false;
+      if (vals[r.we] !== 0 || weViol) {
         r.wa.forEach((b, i) => {
-          if (checkPin(b, `wa[${i}]`)) violated = true;
+          if (checkPin(b, `wa[${i}]`)) waViol = true;
         });
         r.di.forEach((b, i) => {
-          if (checkPin(b, `di[${i}]`)) violated = true;
+          if (checkPin(b, `di[${i}]`)) diViol = true;
         });
       }
-      if (vals[r.re] !== 0) {
+      if (vals[r.re] !== 0 || reViol) {
         r.ra.forEach((b, i) => {
-          if (checkPin(b, `ra[${i}]`)) violated = true;
+          if (checkPin(b, `ra[${i}]`)) raViol = true;
         });
       }
+      const readViolated = reViol || raViol;
 
       const mem = bramMem[bramIdx];
+      const memX = bramMemX[bramIdx];
+      const wordMask = r.di.length >= 32 ? 0xffffffff : ((1 << r.di.length) - 1) >>> 0;
       const weVal = vals[r.we];
       const reVal = vals[r.re];
       const wa = readAddrOrX(r.wa);
       const ra = readAddrOrX(r.ra);
 
-      if (reVal === 1) {
-        if (violated || ra === null || (weVal === 1 && wa === ra)) {
+      // Read-first semantics (before this edge's write mutates mem/memX):
+      if (reVal === 1 && !reViol) {
+        const writeCollision = (weVal !== 0 || weViol) && (wa === null || waViol || wa === ra);
+        if (readViolated || ra === null || writeCollision) {
           for (const b of r.do) {
             scheduleTransportBit(b, BIT_X, nowPs + outDelay + wireDelayPs(fanout[b], model));
           }
         } else {
           const word = mem[ra] ?? 0;
+          const wx = memX[ra] ?? 0;
           r.do.forEach((b, i) => {
-            const bitVal = ((word >>> i) & 1) as 0 | 1;
+            const bitVal: BitVal = (wx >>> i) & 1 ? BIT_X : (((word >>> i) & 1) as 0 | 1);
             scheduleTransportBit(b, bitVal, nowPs + outDelay + wireDelayPs(fanout[b], model));
           });
         }
-      } else if (reVal === BIT_X) {
+      } else if (reVal === BIT_X || reViol) {
         for (const b of r.do) {
           scheduleTransportBit(b, BIT_X, nowPs + outDelay + wireDelayPs(fanout[b], model));
         }
       }
 
-      if (!violated && weVal === 1 && wa !== null) {
-        let diWord = 0;
-        let diHasX = false;
-        for (let i = 0; i < r.di.length; i++) {
-          const bv = vals[r.di[i]];
-          if (bv === BIT_X) diHasX = true;
-          else if (bv === 1) diWord |= 1 << i;
+      // F214: BRAM writes with X data, X address, or setup violations poison stored word(s) to X
+      if (weViol || weVal === BIT_X) {
+        if (wa !== null && !waViol) {
+          mem[wa] = 0;
+          memX[wa] = wordMask;
+        } else {
+          mem.fill(0);
+          memX.fill(wordMask);
         }
-        if (!diHasX) mem[wa] = diWord >>> 0;
+      } else if (weVal === 1) {
+        if (wa === null || waViol) {
+          mem.fill(0);
+          memX.fill(wordMask);
+        } else if (diViol) {
+          mem[wa] = 0;
+          memX[wa] = wordMask;
+        } else {
+          let diWord = 0;
+          let diXMask = 0;
+          for (let i = 0; i < r.di.length; i++) {
+            const bv = vals[r.di[i]];
+            if (bv === BIT_X) diXMask |= 1 << i;
+            else if (bv === 1) diWord |= 1 << i;
+          }
+          mem[wa] = diWord >>> 0;
+          memX[wa] = diXMask >>> 0;
+        }
       }
     }
   };
@@ -665,6 +722,7 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
   // at the exact same picosecond coalesce cleanly while staggered picosecond arrivals
   // appear as distinct waveform transitions!
   let nowPs = 0;
+  let lastCombResetPs = -1;
   while (heap.length > 0) {
     const first = heap.peek()!;
     if (first.timePs > maxTimePs) break;
@@ -686,6 +744,13 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
       if (oldVal === ev.val) continue;
       vals[b] = ev.val;
       lastChangePs[b] = nowPs;
+
+      // F213: purely combinational designs have no clock edges, so reset per-vector
+      // combinational bounce counters whenever a primary input port transitions.
+      if (clockBits.size === 0 && primaryInputBits.has(b) && lastCombResetPs !== nowPs) {
+        combTransitionCount.fill(0);
+        lastCombResetPs = nowPs;
+      }
 
       if (combDrivenBits.has(b)) {
         combTransitionCount[b]++;
@@ -721,22 +786,45 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
         const r = m.brams[bramIdx];
         const sinceClk = nowPs - bramLastClkEdgePs[bramIdx];
         if (sinceClk >= 0 && sinceClk < model.bramHoldPs) {
-          recordViolation({
-            kind: 'hold',
-            timePs: nowPs,
-            target: pinLabel,
-            dataBit: labelOf(b),
-            clockBit: labelOf(r.clk),
-            observedSkewPs: sinceClk,
-            requiredPs: model.bramHoldPs,
-            slackPs: sinceClk - model.bramHoldPs,
-          });
-          for (const outB of r.do) {
-            const due = Math.max(
-              nowPs + 1,
-              bramLastClkEdgePs[bramIdx] + model.bramClkToOutPs + wireDelayPs(fanout[outB], model),
-            );
-            scheduleTransportBit(outB, BIT_X, due);
+          const pinLeaf = pinLabel.slice(pinLabel.indexOf('.') + 1);
+          const isWritePin =
+            pinLeaf === 'we' || pinLeaf.startsWith('wa[') || pinLeaf.startsWith('di[');
+          const isReadPin = pinLeaf === 're' || pinLeaf.startsWith('ra[');
+          const writeActive = pinLeaf === 'we' || vals[r.we] !== 0;
+          const readActive = pinLeaf === 're' || vals[r.re] !== 0;
+          if ((isWritePin && writeActive) || (isReadPin && readActive)) {
+            recordViolation({
+              kind: 'hold',
+              timePs: nowPs,
+              target: pinLabel,
+              dataBit: labelOf(b),
+              clockBit: labelOf(r.clk),
+              observedSkewPs: sinceClk,
+              requiredPs: model.bramHoldPs,
+              slackPs: sinceClk - model.bramHoldPs,
+            });
+            if (isWritePin && writeActive) {
+              const wordMask = r.di.length >= 32 ? 0xffffffff : ((1 << r.di.length) - 1) >>> 0;
+              const wa = pinLeaf.startsWith('wa[') ? null : readAddrOrX(r.wa);
+              if (wa !== null) {
+                bramMem[bramIdx][wa] = 0;
+                bramMemX[bramIdx][wa] = wordMask;
+              } else {
+                bramMem[bramIdx].fill(0);
+                bramMemX[bramIdx].fill(wordMask);
+              }
+            }
+            if (isReadPin && readActive) {
+              for (const outB of r.do) {
+                const due = Math.max(
+                  nowPs + 1,
+                  bramLastClkEdgePs[bramIdx] +
+                    model.bramClkToOutPs +
+                    wireDelayPs(fanout[outB], model),
+                );
+                scheduleTransportBit(outB, BIT_X, due);
+              }
+            }
           }
         }
       }
