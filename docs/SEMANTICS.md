@@ -21,6 +21,13 @@ documented here. The seed differential corpus lives in
   interval refinement yet. Traces record
   `[time, value, xmask]` with a seeded t=0 entry per signal; the VCD writer emits
   `x` bits.
+- **Single operator table (`ops.ts`, D24 Phase 4).** Every unary (`10`) and
+  binary (`24`) operator is defined once on 4-state BigInt planes (`(v, x)`)
+  with 2-state projections in `packages/kernel/src/ops.ts`, shared across
+  elaboration-time constant evaluation (`constant.ts`), wide runtime evaluation
+  (`wide.ts`), and synthesis constant folding (`synth/src/passes.ts`), and held
+  in exhaustive 1–4 bit and boundary/random 31–33 bit parity with `eval.ts` and
+  `compile.ts` (`packages/kernel/test/ops.test.ts`).
 - **Deliberate 2-state islands**, each folding x pessimistically (D13 stage C
   shrinks this list): function bodies (an x argument returns all-x without
   executing the body), memories (uninitialized words read 0; an x-valued write stores the value plane).
@@ -38,23 +45,37 @@ documented here. The seed differential corpus lives in
   forever), matching 4-state simulators; the loop guard still catches
   definite-valued oscillation.
 - **Context-determined widths** (repaired 2026-12-16, ROADMAP stage 2; past 32
-  bits since D22; the deviation was found while building `packages/synth`
-  stage 1). Expressions follow IEEE 1364-2005 §5.4/5.5: each operand group —
-  an assignment RHS with its LHS width, both sides of a comparison, a case
-  subject with its items — evaluates at the group's width (the max of the
-  self-determined widths involved) and the group's signedness (signed only
-  when _every_ operand is signed). Leaves sign-extend into a signed context
-  and zero-extend otherwise; narrow contexts wrap before width-sensitive
-  operators (`(a + b) >> 1` on 8-bit operands shifts the wrapped 8-bit sum).
-  Division and modulus are signed in signed contexts (truncating, remainder
-  keeps the dividend's sign). Directed differential tests live in
-  `kernel/test/signed-width.test.ts`; the diffuzz signed-mode corpus
-  (s-seeds 2001–2100) fuzzes the calculus against Icarus, and the wide corpus (w-seeds) does
-  so at widths up to 130 bits, comparing every bit. An operand group wider
-  than 32 bits evaluates with BigInt planes (`kernel/src/wide.ts`); narrow
-  subtrees stay on the 32-bit path. `===`/`!==` evaluate both sides in the
-  comparison context, like `==` — the larger of the two self-widths — so a
-  fill literal replicates to the other operand's width (F119).
+  bits since D22; unified with unsized-constant expansion in D24, 2026-12-19).
+  Expressions follow IEEE 1364-2005 §5.4/5.5 extended with the five-level
+  unsized-constant mode rule of Icarus default mode (`iverilog -g2005-sv`):
+  each operand group — an assignment RHS with its LHS width, both sides of a
+  comparison, a case subject with its items — evaluates at the group's width
+  and signedness (signed only when _every_ operand is signed). Leaves
+  sign-extend into a signed context and zero-extend otherwise; narrow contexts
+  wrap before width-sensitive operators (`(a + b) >> 1` on 8-bit operands shifts
+  the wrapped 8-bit sum). Division and modulus are signed in signed contexts
+  (truncating, remainder keeps the dividend's sign). Directed differential tests
+  live in `kernel/test/signed-width.test.ts`, `kernel/test/constant.test.ts`,
+  `diffuzz/test/params-fuzz.test.ts`, and `diffuzz/test/mixed-fuzz.test.ts`;
+  the diffuzz signed-mode corpus (s-seeds 2001–2100) and wide corpus (w-seeds,
+  up to 130 bits) fuzz the calculus against Icarus. An operand group wider than
+  32 bits evaluates with BigInt planes (`kernel/src/wide.ts`); narrow subtrees
+  stay on the 32-bit path. `===`/`!==` evaluate both sides in the comparison
+  context, like `==`, so a fill literal replicates to the other operand's width
+  (F119).
+- **Five-level unsized-constant width mode rule (D24, 2026-12-19)**: matching
+  Icarus default mode (`iverilog -g2005-sv`, Option A), both constant folding
+  (`kernel/src/constant.ts`) and runtime sizing (`kernel/src/eval.ts`,
+  `wide.ts`, `compile.ts`) propagate a monotonic five-level mode
+  `SIZED (0) < UNSIZED (1) < EXPAND (2) < LOSSLESS (3) < UPSIZE (4)`. Unsized
+  decimals whose magnitude plus a zero sign bit needs at least 32 bits
+  (`>= 2^30`), unsized based literals of 32+ bits, and unranged parameters
+  derived from them raise their operand group to `LOSSLESS` (mixing signed and
+  unsigned operands at `LOSSLESS` raises to `UPSIZE`, enforcing a 32-bit floor
+  on non-boolean results). At `EXPAND` and above, `+`/`-` add 1 carry bit, `*`
+  sums operand widths, and constant left shifts (`<<`, `<<<`) on unsized
+  operands add the shift count; a constant shift on a `LOSSLESS` left operand
+  in a `SIZED` context promotes the outer context to `EXPAND`.
 - **Division/modulo by zero** yield `0` instead of x, at every width.
 - **Selects outside the vector** read x and write nothing, as the LRM and
   Icarus have it; a signed index keeps its sign (`a[i]` with `i = -1` is
@@ -71,9 +92,6 @@ documented here. The seed differential corpus lives in
   Ascending ranges (`[0:7]`) are refused on signals; on a parameter they set
   the width, and selecting from it is refused. A name declared twice with
   different lowest indices is refused.
-- **Unsized decimals in a sum or product**: Icarus evaluates `a - 1278332734` one
-  bit (a product: more) wider than the LRM's context, so a `%`, `/` or `>>` of it
-  can differ. owaveform follows the LRM. Sized literals agree.
 - **A signed `case` selector against unsigned items** is zero-extended, as the LRM
   says and Icarus 13 does. Icarus 12 sign-extends it.
 
@@ -170,11 +188,12 @@ second frozen corpus, sv2-seeds 4001-4100, whose generator draws enum
 FSMs and case qualifiers):
 
 - **`typedef`** of a packed base (`typedef logic [7:0] byte_t;`) or an
-  enum; a later `byte_t a, b;` resolves against the module's typedefs
-  at elaboration — an unknown type name is an elaboration error that
-  names it.
-- **`enum`**, typedef'd or inline: every member becomes a module
-  constant (localparam-like, never overridable), counting up from 0
+  enum; a later `byte_t a, b;` resolves lexically against enclosing
+  scopes' typedefs at elaboration — an unknown type name is an
+  elaboration error that names it.
+- **`enum`**, typedef'd or inline: every member becomes a lexical
+  constant in the declaring scope (localparam-like, never overridable),
+  counting up from 0
   unless a member states a value. A member takes the base type's width
   AND signedness (F120): `enum logic signed [2:0] {N = -2}` makes N a
   3-bit signed constant that compares and prints as −2, an unranged
@@ -212,67 +231,95 @@ FSMs and case qualifiers):
 
 An outside behavioural review (2026-12-18) re-measured this boundary;
 the list below is what actually rejects at HEAD. Replication,
-`generate`, `signed`, `for` loops, `integer` declarations, indexed
-part-selects and 2-D arrays, once listed here, are supported now.
+`generate`, `signed`, `$signed`/`$unsigned`, `<<<`, `for` loops,
+`integer` declarations, indexed part-selects, 2-D arrays, and
+hierarchical references (including indexed generate scopes), once listed
+here, are supported now.
 
-- `real`, gates/UDPs, `specify`, `task`, named blocks,
+- `real`, gates/UDPs, `specify`, `task`, named procedural blocks,
   `while`/`repeat`/`forever` loops, `wait`, event control inside
   statements (`repeat (n) @(posedge clk)` and friends), intra-assignment
   delays (`a = #5 b`), `defparam`.
-- `$signed`/`$unsigned`, the power operator `**`, `<<<` as an operator,
-  concatenation on the left-hand side, string literals as expression
-  arguments.
+- The power operator `**`, concatenation on the left-hand side, and
+  string literals as expression arguments.
 
 - Rejections surface as raw parser errors today; friendlier
   "`task` is not supported yet" messages are on the roadmap.
-- `inout` ports parse but are rejected at elaboration.
+- `inout` ports must connect to plain signal identifiers (aliased to one net);
+  slices and expressions on `inout` connections are rejected.
 - Selecting from a memory word (`m[i][3:0]`, read or written) is refused by
   name: read the word into a signal, then select. So are two selects on a
   vector (`v[7:4][1]`) and part-selects with reversed bounds.
-- Part-select bounds must be constant after parameter folding.
+- Part-select widths (`+:` / `-:`) and `part` `[msb:lsb]` bounds must be constant
+  after parameter folding.
 - Mixed edge and level sensitivity (`@(posedge clk or a)`) is rejected.
 - Functions: locals are the inputs and the return name only (no local regs), no
   recursion, single return value; bodies are combinational (no delays, no NBA).
 
 ## Elaboration
 
-- Hierarchy is flattened; instance signals get dotted names (`u0.q`) in traces.
-- Parameters fold to 32-bit constants at elaboration; `localparam` is not
-  overridable; positional overrides fill `parameter`s in declaration order.
-  A parameter's declared range sets its width and makes it unsigned unless
-  it is declared `signed`, and
-  that width is seen by constant expressions. A value or override
-  evaluates in a 32-bit context when it has no declared range and a
-  `+`, `-` or `*` carries to its top through `?:` branches, the bitwise
-  operators, `/` or `%` (so sums over narrow parameters keep their
-  carry, also inside `A ? A+B : B` and `(A+B) | A`; shifts and `~` cut
-  the carry off, F38). A ranged parameter never takes the 32-bit
-  context: `[7:0] P = (A+B) / 8'd2` drops the carry before dividing,
-  as in Icarus (F42). Every other
-  expression runs at the larger of its own width and the declared range
-  width, then extends by its own sign — so on an unranged parameter
-  `~8'h0F` is 240 and `-8'd1` is 255, while `[15:0] INV = ~A` with
-  8-bit A is 65335 and `[11:0] K = -8'd1` is 4095, as in Icarus (F35,
-  F37).
-  Reduction `~&`, `~|` and `~^`/`^~` are single prefix operators that
-  return one bit, in any context.
+- **Two-pass lexical & hierarchical elaboration (`F160`, `F162`)**:
+  - **Pass 1** constructs the full module-instance and `generate`-block scope
+    tree (`LexScope`), evaluates parameters, `localparam`s, `enum` members,
+    and `generate` constructs, and declares all ports, signals, 1D/2D memories,
+    and function headers across the entire hierarchy.
+  - **Pass 2** elaborates function bodies, declaration initializers,
+    continuous assignments, behavioral processes, port connections, and
+    hierarchical names against the completed scope tree. Forward and
+    cross-sibling hierarchical paths (`u_fwd.y`, `u_fwd.K`, `loop[2].tap`,
+    `loop[1].uc.y`, `blk.fn(x)`, `top.blk.s`) resolve regardless of source
+    order.
+- **Lexical `generate` scopes (`F160`)**: every `generate if` branch and
+  `generate for` iteration owns a distinct lexical child scope. Labeled blocks
+  use their `: label` (`blk.sig`, `loop[k].sig`); unlabeled constructs use
+  IEEE 1364-2005 §12.4.3 per-scope construct numbering (`genblk1.sig`,
+  `genblk2[k].sig`, where bare `else if` shares the construct index and
+  explicit `else begin if (...) end` nests). `localparam`, `typedef`, `enum`,
+  `genvar`, signals, memories, and functions declared inside a generate block
+  shadow outer declarations lexically up to the enclosing module boundary, while
+  flattened runtime names carry the dotted scope prefix (`loop[0].tap`).
+- **Single BigInt `Constant` & parameter storage (`D24`)**: every parameter,
+  `localparam`, `enum` member, and `genvar` is stored as one
+  `{ bits: bigint, width, signed, sized }` entry (`kernel/src/constant.ts`),
+  backed by `kernel/src/ops.ts`.
+  - `localparam` (and `parameter` inside `generate`) is not overridable;
+    positional overrides fill module-level `parameter`s in declaration order.
+  - **Ranged parameters** (`parameter [msb:lsb] P = e`) evaluate `e` starting
+    at `SIZED` in `max(rangeWidth, exprWidth)` using `e`'s signedness, mask to
+    `rangeWidth`, take `signed` from the declaration (`false` unless declared
+    `signed`), and record `sized = true` (F35, F37, F42).
+  - **Unranged parameters** (`parameter P = e`) evaluate `e` starting at
+    `EXPAND`. If the resulting mode is `< LOSSLESS`, `P` keeps the computed
+    width and `sized = true` (preserving `+`/`-`/`*` carries across narrow
+    operands while cutting carries under `~` and shifts, F38). If the mode is
+    `LOSSLESS` or `UPSIZE`, `P` trims to the minimal signed/zero-sign bit
+    width needed to represent the value, pads to at least 32 bits, and records
+    `sized = false` so downstream constant and runtime expressions continue to
+    widen without 32-bit truncation (`F157`, `F159`).
+  - Reduction `~&`, `~|` and `~^`/`^~` are single prefix operators that
+    return one bit, in any context.
 - Port connections become continuous assigns (inputs: parent→child; outputs:
-  child→parent, and the parent side must be a signal or bit/part-select).
-  Unconnected inputs stay 0; unconnected outputs float locally.
-- Undeclared identifiers become implicit 1-bit wires (loose implicit-net rule; no
-  `default_nettype` control). A later declaration may widen a port; conflicting
-  widths are not diagnosed (widest-so-far wins).
+  child→parent, and the parent side must be a signal or bit/part-select;
+  `inout`: aliased to a plain parent signal).
+  Unconnected inputs stay x (or 0 for 2-state types); unconnected outputs float
+  locally.
+- Undeclared simple identifiers not found in any enclosing lexical scope up to
+  the module boundary become implicit 1-bit wires in the current scope. A later
+  declaration may widen a port; conflicting widths are not diagnosed
+  (widest-so-far wins).
 - `casez`/`casex` don't-care masks come only from literal constants in case items;
   a non-literal case item compares exactly.
 
 ## Execution modes (D5)
 
 - Since D13 the datapath (assignment RHS, conditions, case subjects/items) always
-  evaluates through the interpreted dual-plane evaluator (`eval4`) in both modes.
-- Default mode still compiles function bodies and index/monitor/display
+  evaluates through the interpreted dual-plane evaluator (`eval4` / `evalBig`) in
+  both modes.
+- Default mode still compiles ≤32-bit function bodies and index/monitor/display
   expressions to JS closures (`new Function`); `interpret: true` interprets those
-  too. The two must agree — enforced by agreement tests and by running the
-  differential corpus in both modes.
+  too, and >32-bit functions automatically run via the BigInt interpreter. The
+  evaluators must agree — enforced by exhaustive/random parity tests (`ops.test.ts`)
+  and by running the differential corpora in both modes.
 - Statement-level process compilation is future work (D8, plan §7.5).
 
 ## VCD import (Phase 2)
@@ -302,67 +349,46 @@ part-selects and 2-D arrays, once listed here, are supported now.
   (`wire w = a;`) the same syntax is a continuous assign.
 - **Signedness**: `signed` declarations and `integer` (32-bit signed reg).
   Comparisons are signed only when _both_ operands are signed (LRM); plain decimal
-  literals are signed, based literals unsigned. `>>>` is arithmetic when its left
-  operand is signed and the context is signed. A `signed` memory's element reads
-  are signed operands that extend by their context, like every other signed leaf
-  (see the context-determined width entry above, updated 2026-12-16).
+  literals are signed, based literals unsigned unless `'s` is given. `>>>` is
+  arithmetic when its left operand is signed and the context is signed. A
+  `signed` memory's element reads are signed operands that extend by their
+  context, like every other signed leaf.
 - **Wide memories**: words may be any width up to the signal limit (refused
   until D22).
 - **Wide signals (>32 bits)** are ordinary operands in every construct (D22):
   arithmetic, conditions, cases, selects, ports, memories, function arguments
-  and results. Multiple or tristate drivers on one are refused. Constants follow
-  the same rules; a whole-signal constant assign
-  evaluates at the LARGER of the target's width and the expression's own
-  width, then cuts to the target, fixed-width as Icarus does (F47, F49,
-  F52): every intermediate is cut to that context width (a carry does
-  not survive into a shift, but a 64-bit operand keeps its high bits in
-  a 40-bit assignment until the final cut), `>>` is logical on the
-  masked bits, `>>>` is arithmetic only when the whole expression is
-  signed, a literal of any width keeps its DECLARED width (`40'h0` is 40
-  bits, not two words) and sign-extends from it only when the whole
-  expression is signed (`b = 8'shff` fills every word; `32'shffffffff +
-64'h0` does not), `?:` conditions and shift counts are evaluated at
-  their own width (`(4'd15 + 4'd1)` tests and shifts as 0), and an
-  unsized decimal of 2147483648 or more is a SIGNED literal just wide
-  enough to hold its value with a zero sign bit (33 bits for
-  3000000000, 65 for 2^63): the value stays positive -- 2^63
-  zero-extends, `3000000000 >>> 32` is 0 -- while negative values
-  beside it keep their sign, so `s > -2147483648` is `s > -2^31` and
-  `-5 % 3000000000` is `-5` (F66, F75). Any RUN-TIME expression holding
-  such a literal also takes the wide path (F113): the 33-bit literal
-  widens the whole expression, as Icarus does, so `3000000000 > 5` is
-  true, `3000000000 / 2` is 1500000000 and `s < 3000000000` holds for any signed 32-bit `s` — a 32-bit ASSIGNMENT still truncates the final
-  value, like Icarus. A $display argument is self-determined and prints
-  the full magnitude (`3000000000 * 5` prints 15000000000), and an
-  unsized parameter keeps its value's own width and sign (`localparam
-P = 3000000000 + 5` is the positive 3000000005). Covers sized and wide unsized literals,
-  `~`, unary `-`, `+ - * / % & | ^ ^~`, comparisons, constant shifts,
-  `?:`, nested concatenation and replication, and ranged parameters
-  wider than 32 bits. Known deviation: a constant multiply whose
-  unsized-decimal operand makes the product overflow the context width
-  folds context-dependently in Icarus (one subexpression, three
-  contexts, three answers when probed); owaveform cuts it at the
-  context width like every other operator. Sized multiplies agree
-  everywhere tested. The wide path also covers (F125, F127): values
-  DERIVED from a 2^31+ parameter (`localparam DIV = FREQ / BAUD`,
-  generate conditions, signal ranges, instance overrides reaching
-  child-derived params); `if`/`for` conditions, `&&`/`||`, reductions,
-  `===`/`!==` and case items (a 32-bit subject never aliases a 33-bit
-  item); part selects, memory reads and function results beside a 2^31+
-  decimal (resolved in place at their self width); and `%h` of a
-  negated 2^31+ decimal, which wraps at the operand's own width
-  (`-3000000000` prints `14d2fa200`). A constant built only from unsized
-  decimals is held in as few bits as its value needs, with a sign bit, as
-  Icarus folds it: `%h` of `-4294967296` is the 33-bit `100000000`; a
-  parameter of that kind is never narrower than 32 bits and keeps its sign
-  in what is derived from it (`1000000000 - FREQ` is negative, F132). A
-  `generate` condition tests every bit of its value, so 4294967296 is
-  true (F127). Division by zero evaluates at 32
-  bits and zero-extends; a function whose body holds a 2^31+ decimal
-  runs interpreted instead of compiled (F124). Synthesis REFUSES a
-  2^31+ unsized decimal (`SynthError`, F126): cut to 32 bits it would
-  make wrong logic for signed compares; size the literal instead.
-  Traces and the viewer carry the low 32 bits.
+  and results. Multiple or tristate drivers on one are refused. Constants and
+  runtime expressions share the five-level mode rule (`D24`): a whole-signal
+  assignment evaluates at the larger of the target's width and the expression's
+  mode-sized width, then cuts to the target (`F47`, `F49`, `F52`); `>>` is
+  logical on the masked bits; `>>>` is arithmetic only when the context is
+  signed; a sized literal keeps its declared width (`40'h0` is 40 bits) and
+  sign-extends only in a signed context; `?:` conditions and shift counts are
+  self-determined; and an unsized decimal of `2^30` or more enters `LOSSLESS`
+  mode with enough bits to hold its non-negative magnitude plus a zero sign bit
+  (33 bits for `3000000000`, 65 for `2^63`, `F66`, `F75`, `F113`). A `$display`
+  argument is self-determined and prints the full magnitude (`3000000000 * 5`
+  prints `15000000000`), and an unranged `LOSSLESS` parameter keeps its trimmed
+  width (`>= 32`) and sign in derived parameters and runtime expressions
+  (`F125`, `F127`, `F132`, `F157`, `F159`). A `generate` condition tests every
+  bit of its value (`40'h100000000` and `4294967296` are true, `F127`).
+  Synthesis refuses a `2^31+` unsized decimal (`SynthError`, `F126`): size the
+  literal instead. Traces and the viewer carry the low 32 bits.
+- **Known differences from upstream Icarus bugs**:
+  1. Shift-count expressions wider than 32 bits: `owaveform` uses the unsigned
+     shift count directly; Icarus pads `<<`/`<<<` width by `+65536`.
+  2. Bare `generate if (P)` where `P` is wider than 63 bits: `owaveform` tests
+     all bits (`bits !== 0n`); Icarus truncates `P` to 63 bits (`as_long()`).
+  3. Shifting a `LOSSLESS` unsized constant left by a runtime variable:
+     `owaveform` evaluates at the operand width cleanly; Icarus aborts in
+     `expr_synth.cc:106` on continuous assigns and truncates to 32 bits in
+     procedural blocks.
+  4. `enum` declarations inside `generate` blocks: `owaveform` scopes them per
+     generate block/iteration; Icarus `ivl` segfaults.
+  5. `%h` on an all-`x` vector whose width is not a multiple of 4: `owaveform`
+     prints lowercase `x` consistently; Icarus prints lowercase `x` on a bare
+     signal (`u27`) and uppercase `X` on the top nibble of an expression
+     (`u27 * 1'b1`).
 - **Indexed part-selects** `[base +: w]` / `[base -: w]`: width constant, base may
   be dynamic (reads, blocking/non-blocking writes, functions).
 - **Tristate (Z-plane lite)**: whole-signal continuous assigns evaluate a (value,
