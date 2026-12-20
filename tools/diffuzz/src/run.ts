@@ -13,6 +13,7 @@ import { parse } from '@owaveform/grammar';
 import { elaborate, simulate } from '@owaveform/kernel';
 import { parseVcd } from '@owaveform/vcd';
 import { generate, type GenCase } from './gen.js';
+import { generateMixed } from './gen-mixed.js';
 import { generateWide } from './gen-wide.js';
 
 export interface Mismatch {
@@ -154,6 +155,37 @@ export function runWideCase(seed: number): string | null {
         b = want[i].split(' ');
       const k = b.findIndex((t, j) => t !== a[j]);
       return `${mode} line ${i}: ours ${a[k]}, Icarus ${b[k]}`;
+    }
+  }
+  return null;
+}
+
+/** Run one mixed signal + large-constant program (gen-mixed.ts) under
+ * Icarus (-g2005-sv) and both evaluator modes, comparing all printed lines. */
+export function runMixedCase(seed: number): string | null {
+  const source = generateMixed(seed);
+  const dir = mkdtempSync(join(tmpdir(), 'owaveform-diffuzz-'));
+  let want: string[];
+  try {
+    writeFileSync(join(dir, 'tb.v'), source);
+    execFileSync('iverilog', ['-g2005-sv', '-o', join(dir, 'tb.vvp'), join(dir, 'tb.v')], {
+      stdio: 'pipe',
+    });
+    want = execFileSync('vvp', [join(dir, 'tb.vvp')], { stdio: 'pipe' })
+      .toString()
+      .split('\n')
+      .filter((l) => l && !l.includes('$finish called'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  if (want.length !== 24) return `Icarus printed ${want.length} lines, expected 24`;
+  for (const interpret of [false, true]) {
+    const sim = simulate(elaborate(parse(source)), { interpret });
+    const mode = interpret ? 'interpreted' : 'compiled';
+    if (sim.output.length !== want.length) return `${mode}: ${sim.output.length} lines`;
+    for (let i = 0; i < want.length; i++) {
+      if (sim.output[i] === want[i]) continue;
+      return `${mode} line ${i}:\n  ours  : ${sim.output[i]}\n  Icarus: ${want[i]}`;
     }
   }
   return null;

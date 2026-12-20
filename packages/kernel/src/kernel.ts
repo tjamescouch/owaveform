@@ -26,11 +26,9 @@ import {
   caseCtx,
   eval4,
   evalConst,
-  evalBigLitSelf,
   evalExpr,
   evalZ,
-  exprSigned,
-  exprWidth,
+  exprDisplaySize,
   makeInterpretedFn,
   maskOf,
   parity,
@@ -615,7 +613,11 @@ export class Kernel {
 
   /** evaluate a $display/$monitor argument with x plane and static width */
   private dispArg(e: RtExpr): DisplayArg {
-    const folded = evalDisplayConstant(e as Expr);
+    let folded = evalDisplayConstant(e as Expr);
+    if (!folded && e.type === 'cond') {
+      const cc = evalDisplayConstant(e.c as Expr);
+      if (cc) folded = evalDisplayConstant((cc.bits !== 0n ? e.t : e.f) as Expr);
+    }
     if (folded) {
       return {
         v: Number(folded.bits & 0xffffffffn) >>> 0,
@@ -625,23 +627,12 @@ export class Kernel {
         ...(folded.width > 32 ? { big: folded.bits } : {}),
       };
     }
-    const wide = evalBigLitSelf(e, this.ctx);
-    if (wide) {
-      return {
-        v: Number(wide.big & 0xffffffffn) >>> 0,
-        x: 0,
-        w: wide.w,
-        s: wide.s,
-        big: wide.big,
-      };
-    }
-    const w = exprWidth(e, this.ctx),
-      s = exprSigned(e, this.ctx);
-    if (w > 32) {
-      const r = evalBig(e, this.ctx);
+    const { width: w, signed: s } = exprDisplaySize(e, this.ctx);
+    if (w > 32 || hasWide(e, this.ctx)) {
+      const r = evalBig(e, this.ctx, w, s);
       return { v: low32(r.v), x: low32(r.x), w, s, big: r.v, ...(r.x ? { bigX: r.x } : {}) };
     }
-    const r = this.eval4(e);
+    const r = this.eval4(e, w, s);
     return { v: r.v, x: r.x, w, s };
   }
 

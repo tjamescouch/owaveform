@@ -7,7 +7,18 @@
  */
 import type { Case, Num } from '@owaveform/grammar';
 import type { CompiledExpr, Design, RtExpr, RtFunction, RtStmt } from './types.js';
-import { constPos, evalConst, exprSigned, exprWidth, maskOf, partOf } from './eval.js';
+import {
+  caseCtx,
+  cmpCtx,
+  constPos,
+  evalConst,
+  exprSigned,
+  exprSysCastSize,
+  exprWidth,
+  maskOf,
+  numSignExtends,
+  partOf,
+} from './eval.js';
 
 interface CompileScope {
   design: Design;
@@ -75,7 +86,7 @@ function exprSrc(e: RtExpr, sc: CompileScope, W?: number, S?: boolean): string {
       if (f) return lit(f === '1' ? maskOf(W) : 0);
       // literals extend statically
       let v = (e.value & maskOf(e.width)) >>> 0;
-      if (sx && e.width < W && e.width < 32) {
+      if (numSignExtends(e, sx) && e.width < W && e.width < 32) {
         const sh = 32 - e.width;
         v = (((v << sh) >> sh) & maskOf(W)) >>> 0;
       }
@@ -140,8 +151,7 @@ function exprSrc(e: RtExpr, sc: CompileScope, W?: number, S?: boolean): string {
         case '<=':
         case '>=': {
           // comparison operands form their own context
-          const cw = Math.max(widthOf(e.l, sc), widthOf(e.r, sc));
-          const cs = signedOf(e.l, sc) && signedOf(e.r, sc);
+          const [cw, cs] = cmpCtx(e, { design: sc.design, LW: sc.locals, LS: sc.localSigned });
           const l = `(${exprSrc(e.l, sc, cw, cs)})`,
             r = `(${exprSrc(e.r, sc, cw, cs)})`;
           if (e.op === '==') return `(${l} === ${r} ? 1 : 0)`;
@@ -218,8 +228,14 @@ function exprSrc(e: RtExpr, sc: CompileScope, W?: number, S?: boolean): string {
     }
     case 'sys':
       if ((e.name === 'signed' || e.name === 'unsigned') && e.args?.length === 1) {
-        const aw = widthOf(e.args[0], sc);
-        return `(${extSrc(`(${exprSrc(e.args[0], sc)})`, aw, W, sx)})`;
+        const c = exprSysCastSize(e.name, e.args[0], {
+          design: sc.design,
+          LW: sc.locals,
+          LS: sc.localSigned,
+        });
+        let inner = `(${exprSrc(e.args[0], sc, c.innerW, c.innerS)})`;
+        if (c.lossless && c.innerW < 32) inner = `(${extSrc(inner, c.innerW, 32, c.innerS)})`;
+        return `(${extSrc(inner, c.castW, W, c.outS && sx)})`;
       }
       if (e.name === 'time') return `(K.time >>> 0)`;
       throw new Error('unsupported system function: $' + e.name);
@@ -238,15 +254,7 @@ function caseCtxOf(
   s: { subject: RtExpr; items: { exprs: RtExpr[] | null }[] },
   sc: CompileScope,
 ): [number, boolean] {
-  let w = widthOf(s.subject, sc);
-  let sg = signedOf(s.subject, sc);
-  for (const item of s.items) {
-    for (const it of item.exprs ?? []) {
-      w = Math.max(w, widthOf(it, sc));
-      sg = sg && signedOf(it, sc);
-    }
-  }
-  return [w, sg];
+  return caseCtx(s, { design: sc.design, LW: sc.locals, LS: sc.localSigned });
 }
 
 function caseCondSrc(

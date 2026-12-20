@@ -11,10 +11,13 @@
 import type { MemoryTable, RtExpr, Signal } from './types.js';
 import {
   caseCtx,
+  CMP_OPS,
   cmpCtx,
   eval4,
+  exprSysCastSize,
   constPos,
   maskOf,
+  numSignExtends,
   selfSigned,
   selfWidth,
   type EvalCtx,
@@ -67,6 +70,7 @@ export function hasWide(e: RtExpr, ctx: EvalCtx): boolean {
   if (c !== undefined) return c;
   const n = e as unknown as Record<string, RtExpr | undefined>;
   let wide = selfWidth(e, ctx) > 32;
+  if (!wide && e.type === 'bin' && CMP_OPS.has(e.op)) wide = cmpCtx(e, ctx)[0] > 32;
   for (const k of CHILDREN) {
     const sub = n[k];
     if (!wide && sub && typeof sub === 'object') wide = hasWide(sub, ctx);
@@ -173,20 +177,19 @@ export function evalBig(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): VXB {
   const allX: VXB = { v: 0n, x: m };
   switch (e.type) {
     case 'num': {
-      const n = e as typeof e & {
-        fill?: string;
-        wideWords?: number[];
-        wideX?: number[];
-        wideZ?: number[];
-      };
-      if (n.fill) return n.fill === '1' ? { v: m, x: 0n } : n.fill === '0' ? ZERO : allX;
-      const w = selfWidth(e, ctx);
+      if (e.fill) return e.fill === '1' ? { v: m, x: 0n } : e.fill === '0' ? ZERO : allX;
+      const w =
+        e.fromConst || !e.unsized
+          ? e.width
+          : !e.based || e.based === 10
+            ? Math.max(selfWidth(e, ctx), W)
+            : Math.max(32, e.basedWidth ?? e.uwidth ?? 32);
       const x =
-        ((n.wideX ? wordsToBig(n.wideX) : BigInt((n.xmask ?? 0) >>> 0)) |
-          (n.wideZ ? wordsToBig(n.wideZ) : BigInt((n.zmask ?? 0) >>> 0))) &
+        ((e.wideX ? wordsToBig(e.wideX) : BigInt((e.xmask ?? 0) >>> 0)) |
+          (e.wideZ ? wordsToBig(e.wideZ) : BigInt((e.zmask ?? 0) >>> 0))) &
         maskB(w);
-      const v = n.wideWords ? wordsToBig(n.wideWords) : BigInt(n.value >>> 0);
-      return extB({ v: v & maskB(w) & ~x, x }, w, W, sx);
+      const v = e.wideWords ? wordsToBig(e.wideWords) : BigInt(e.value >>> 0);
+      return extB({ v: v & maskB(w) & ~x, x }, w, W, numSignExtends(e, sx));
     }
     case 'id':
       return extB(readId(e.name, ctx), selfWidth(e, ctx), W, sx);
@@ -281,8 +284,10 @@ export function evalBig(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): VXB {
     }
     case 'sys': {
       if ((e.name === 'signed' || e.name === 'unsigned') && e.args?.length === 1) {
-        const aw = selfWidth(e.args[0], ctx);
-        return extB(evalBig(e.args[0], ctx), aw, W, sx);
+        const c = exprSysCastSize(e.name, e.args[0], ctx);
+        let r = evalBig(e.args[0], ctx, c.innerW, c.innerS);
+        if (c.lossless && c.innerW < 32) r = extB(r, c.innerW, 32, c.innerS);
+        return extB(r, c.castW, W, c.outS && sx);
       }
       const r = eval4(e, ctx);
       return { v: BigInt(r.v >>> 0), x: BigInt(r.x >>> 0) };

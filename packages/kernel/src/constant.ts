@@ -329,13 +329,8 @@ export function sizeConst(e: Expr, mode: ConstMode = SIZED, env: ConstEnv = new 
     }
     case 'un': {
       if (REDUCTION_OR_NOT.has(e.op)) {
-        const sub = sizeConst(e.e, SIZED, env);
-        const nextMode =
-          sub.mode >= LOSSLESS
-            ? (Math.max(mode, LOSSLESS) as ConstMode)
-            : sub.mode >= UNSIZED
-              ? (Math.max(mode, UNSIZED) as ConstMode)
-              : mode;
+        const sub = sizeConst(e.e, mode >= LOSSLESS ? mode : SIZED, env);
+        const nextMode = Math.max(mode, sub.mode) as ConstMode;
         return { width: 1, signed: false, mode: nextMode };
       }
       if (e.op === '~' || e.op === '-') {
@@ -355,7 +350,7 @@ export function sizeConst(e: Expr, mode: ConstMode = SIZED, env: ConstEnv = new 
       }
       if (e.op === '<<' || e.op === '<<<') {
         const subMode =
-          mode >= EXPAND &&
+          (mode >= EXPAND || mode === SIZED) &&
           e.l.type === 'bin' &&
           ['<<', '<<<', '>>', '>>>'].includes(e.l.op) &&
           carriesLosslessValue(e.l, env)
@@ -363,10 +358,16 @@ export function sizeConst(e: Expr, mode: ConstMode = SIZED, env: ConstEnv = new 
             : SIZED;
         const ls = sizeConst(e.l, subMode, env);
         const rc = evalConstant(e.r, env);
+        const expandShift =
+          (mode >= EXPAND && ls.mode >= UNSIZED) || (mode === SIZED && ls.mode >= LOSSLESS);
         const nextMode: ConstMode =
-          ls.mode >= UNSIZED ? (Math.max(mode, UNSIZED) as ConstMode) : mode;
+          mode === SIZED && ls.mode >= LOSSLESS
+            ? EXPAND
+            : ls.mode >= UNSIZED
+              ? (Math.max(mode, UNSIZED) as ConstMode)
+              : mode;
         let w = ls.width;
-        if (mode >= EXPAND && ls.mode >= UNSIZED) {
+        if (expandShift) {
           // IEEE 1364 §5.1.12: shift counts are unsigned self-determined values
           const count = rc.bits;
           if (count > BigInt(MAX_CONST_WIDTH)) {
@@ -378,7 +379,6 @@ export function sizeConst(e: Expr, mode: ConstMode = SIZED, env: ConstEnv = new 
       }
       if (e.op === '>>' || e.op === '>>>') {
         const subMode =
-          mode >= EXPAND &&
           e.l.type === 'bin' &&
           ['<<', '<<<', '>>', '>>>'].includes(e.l.op) &&
           carriesLosslessValue(e.l, env)
@@ -387,7 +387,11 @@ export function sizeConst(e: Expr, mode: ConstMode = SIZED, env: ConstEnv = new 
         const ls = sizeConst(e.l, subMode, env);
         sizeConst(e.r, SIZED, env);
         let nextMode: ConstMode =
-          ls.mode >= UNSIZED ? (Math.max(mode, UNSIZED) as ConstMode) : mode;
+          mode === SIZED && ls.mode >= LOSSLESS
+            ? EXPAND
+            : ls.mode >= UNSIZED
+              ? (Math.max(mode, UNSIZED) as ConstMode)
+              : mode;
         if (nextMode === LOSSLESS && ls.signed) nextMode = UPSIZE;
         return { width: ls.width, signed: ls.signed, mode: nextMode };
       }
@@ -744,13 +748,20 @@ export function evalInContext(e: Expr, W: number, S: boolean, env: ConstEnv): bi
  * as used for ranges, generate conditions/steps, replication counts, and
  * self-determined subtrees).
  */
+function isOneBitBooleanConst(e: Expr): boolean {
+  return (
+    (e.type === 'un' && REDUCTION_OR_NOT.has(e.op)) ||
+    (e.type === 'bin' && (e.op === '&&' || e.op === '||' || CMP_OPS.has(e.op)))
+  );
+}
+
 export function evalConstant(
   e: Expr,
   env: ConstEnv = new Map(),
   mode: ConstMode = SIZED,
 ): Constant & { mode: ConstMode } {
   const sz = sizeConst(e, mode, env);
-  const width = sz.mode === UPSIZE ? Math.max(sz.width, 32) : sz.width;
+  const width = sz.mode === UPSIZE && !isOneBitBooleanConst(e) ? Math.max(sz.width, 32) : sz.width;
   const bits = evalInContext(e, width, sz.signed, env);
   return {
     bits,
@@ -947,10 +958,18 @@ export function evalDisplayConstant(e: Expr): Constant | null {
       sized: !e.unsized,
     };
   }
-  const r = evalConstant(e, new Map(), carriesLosslessValue(e, new Map()) ? EXPAND : SIZED);
-  if (r.mode >= LOSSLESS && r.width > 32) {
-    const t = trimLosslessValue(r.bits, r.width, r.signed, r.signed);
-    return { bits: t.bits, width: t.width, signed: r.signed, sized: false };
+  const hasLossless = carriesLosslessValue(e, new Map());
+  const r = evalConstant(e, new Map(), hasLossless ? EXPAND : SIZED);
+  if ((r.mode >= LOSSLESS || hasLossless) && r.width > 32 && e.type !== 'num') {
+    // Compound >32-bit LOSSLESS constant expressions in $display trim to their
+    // minimal signed / zero-sign representation without the 32-bit floor.
+    const fit = r.signed
+      ? Math.min(r.width, minSignedBits(BigInt.asIntN(r.width, r.bits)))
+      : Math.min(r.width, minZeroSignBits(r.bits));
+    const bits = r.signed
+      ? BigInt.asUintN(fit, BigInt.asIntN(r.width, r.bits))
+      : r.bits & maskConst(fit);
+    return { bits, width: fit, signed: r.signed, sized: false };
   }
   return { bits: r.bits, width: r.width, signed: r.signed, sized: r.sized };
 }
