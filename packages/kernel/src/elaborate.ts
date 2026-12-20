@@ -192,6 +192,9 @@ function scrub<T extends object>(c: T): T {
   delete r._ac;
   delete r._wd;
   delete r._bl;
+  delete r._cl;
+  delete r._sz;
+  delete r._sc;
   return c;
 }
 

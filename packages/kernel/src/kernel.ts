@@ -752,17 +752,15 @@ export class Kernel {
       };
     }
     const { width: w, signed: s } = exprDisplaySize(e, this.ctx);
-    if (exprCarriesLossless(e)) {
-      const trimmed = evalFoldedLosslessDisplay(e as Expr, w, s);
-      if (trimmed) {
-        return {
-          v: Number(trimmed.bits & 0xffffffffn) >>> 0,
-          x: 0,
-          w: trimmed.width,
-          s: trimmed.signed,
-          ...(trimmed.width > 32 ? { big: trimmed.bits } : {}),
-        };
-      }
+    const trimmed = evalFoldedLosslessDisplay(e as Expr, w, s, exprCarriesLossless(e));
+    if (trimmed) {
+      return {
+        v: Number(trimmed.bits & 0xffffffffn) >>> 0,
+        x: 0,
+        w: trimmed.width,
+        s: trimmed.signed,
+        ...(trimmed.width > 32 ? { big: trimmed.bits } : {}),
+      };
     }
     if (w > 32 || hasWide(e, this.ctx)) {
       const r = evalBig(e, this.ctx, w, s);

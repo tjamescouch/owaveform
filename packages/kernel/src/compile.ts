@@ -18,6 +18,8 @@ import {
   maskOf,
   numSignExtends,
   partOf,
+  selfSigned,
+  selfWidth,
 } from './eval.js';
 
 interface CompileScope {
@@ -32,11 +34,13 @@ function lit(n: number): string {
 }
 
 function widthOf(e: RtExpr, sc: CompileScope): number {
-  return exprWidth(e, { design: sc.design, LW: sc.locals });
+  const ctx = { design: sc.design, LW: sc.locals, LS: sc.localSigned };
+  return sc.locals ? exprWidth(e, ctx) : selfWidth(e, ctx);
 }
 
 function signedOf(e: RtExpr, sc: CompileScope): boolean {
-  return exprSigned(e, { design: sc.design, LW: sc.locals, LS: sc.localSigned });
+  const ctx = { design: sc.design, LW: sc.locals, LS: sc.localSigned };
+  return sc.locals ? exprSigned(e, ctx) : selfSigned(e, ctx);
 }
 
 /** source that extends a masked leaf value from its width into context (W, S) */
@@ -240,8 +244,7 @@ function exprSrc(e: RtExpr, sc: CompileScope, W?: number, S?: boolean): string {
           LW: sc.locals,
           LS: sc.localSigned,
         });
-        let inner = `(${exprSrc(e.args[0], sc, c.innerW, c.innerS)})`;
-        if (c.lossless && c.innerW < 32) inner = `(${extSrc(inner, c.innerW, 32, c.innerS)})`;
+        const inner = `(${exprSrc(e.args[0], sc, c.castW, c.innerS)})`;
         return `(${extSrc(inner, c.castW, W, c.outS && sx)})`;
       }
       if (e.name === 'time') return `(K.time >>> 0)`;

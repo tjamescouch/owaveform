@@ -41,6 +41,8 @@ export type ConstMode =
 export interface Constant {
   /** Unsigned two's-complement bit pattern masked to `width` bits (`0 <= bits < 2^width`). */
   bits: bigint;
+  /** Optional 4-state unknown mask (1 where a bit is x/z, e.g. out-of-range parameter select). */
+  xbits?: bigint;
   width: number;
   signed: boolean;
   sized: boolean;
@@ -79,6 +81,47 @@ function extendConst(bits: bigint, fromW: number, toW: number, signExt: boolean)
   if (toW <= fromW) return masked & maskConst(toW);
   if (!signExt || fromW <= 0) return masked;
   return BigInt.asUintN(toW, BigInt.asIntN(fromW, masked));
+}
+
+function extendPlanesConst(
+  v: bigint,
+  x: bigint,
+  fromW: number,
+  toW: number,
+  signExt: boolean,
+): { v: bigint; x: bigint } {
+  const mFrom = maskConst(fromW);
+  const mv = v & mFrom & ~x;
+  const mx = x & mFrom;
+  if (toW <= fromW) {
+    const mTo = maskConst(toW);
+    return { v: mv & mTo, x: mx & mTo };
+  }
+  if (!signExt || fromW <= 0) return { v: mv, x: mx };
+  const sb = 1n << BigInt(fromW - 1);
+  const pad = maskConst(toW) ^ mFrom;
+  if (mx & sb) return { v: mv, x: mx | pad };
+  if (mv & sb) return { v: mv | pad, x: mx };
+  return { v: mv, x: mx };
+}
+
+function sliceParamPlanes(c: Constant, lo: bigint, width: number): { v: bigint; x: bigint } {
+  const m = maskConst(width);
+  if (lo >= BigInt(c.width) || lo <= BigInt(-width)) {
+    return { v: 0n, x: m };
+  }
+  const inside = maskConst(c.width);
+  const cx = (c.xbits ?? 0n) & inside;
+  const cv = c.bits & inside & ~cx;
+  if (lo >= 0n) {
+    const have = (inside >> lo) & m;
+    const x = ((cx >> lo) & m) | (m ^ have);
+    return { v: (cv >> lo) & m & ~x, x };
+  }
+  const sh = -lo;
+  const have = (inside << sh) & m;
+  const x = ((cx << sh) & m) | (m ^ have);
+  return { v: (cv << sh) & m & ~x, x };
 }
 
 /** Fewest bits needed to represent signed integer `v` in two's complement (at least 1). */
@@ -133,9 +176,11 @@ function lookupParam(name: string, env: ConstEnv): ParamEntry {
   return { c: raw, lsb: 0 };
 }
 
-/** Convert a `Constant` back into a standalone `Num` AST literal preserving width, sign, and sizedness. */
+/** Convert a `Constant` back into a standalone `Num` AST literal preserving width, sign, xbits, and sizedness. */
 export function constToNum(c: Constant): Num {
-  const bits = c.bits & maskConst(c.width);
+  const xbits = (c.xbits ?? 0n) & maskConst(c.width);
+  const bits = c.bits & maskConst(c.width) & ~xbits;
+  const xmask = Number(xbits & 0xffffffffn) >>> 0;
   return {
     type: 'num',
     width: c.width,
@@ -144,7 +189,9 @@ export function constToNum(c: Constant): Num {
     ...(c.signed ? { signed: true } : {}),
     ...(!c.sized ? { unsized: true } : {}),
     ...(!c.sized && c.width > 32 ? { uwidth: c.width } : {}),
+    ...(xmask ? { xmask } : {}),
     ...(c.width > 32 ? { wideWords: bigIntToWords(bits, c.width) } : {}),
+    ...(c.width > 32 && xbits ? { wideX: bigIntToWords(xbits, c.width) } : {}),
   };
 }
 
@@ -188,45 +235,112 @@ function trimLosslessValue(
   };
 }
 
+interface EnvSizeCache {
+  size: number;
+  lossless: WeakMap<Expr, boolean>;
+  sizes: WeakMap<Expr, (ConstSize | undefined)[]>;
+}
+
+const envCaches = new WeakMap<object, EnvSizeCache>();
+
+function getEnvCache(env: ConstEnv): EnvSizeCache {
+  const key = env as unknown as object;
+  let c = envCaches.get(key);
+  const sz = env.size;
+  if (!c || c.size !== sz) {
+    c = { size: sz, lossless: new WeakMap(), sizes: new WeakMap() };
+    envCaches.set(key, c);
+  }
+  return c;
+}
+
 /** Whether `e`'s primary value path carries an unsized `LOSSLESS` leaf (even through shifts). */
 function carriesLosslessValue(e: Expr, env: ConstEnv): boolean {
+  const cache = getEnvCache(env).lossless;
+  const hit = cache.get(e);
+  if (hit !== undefined) return hit;
+  let res: boolean;
   switch (e.type) {
     case 'num': {
-      if (e.fill) return false;
-      if (e.fromConst) return !!e.unsized;
-      if (!e.unsized) return false;
+      if (e.fill) {
+        res = false;
+        break;
+      }
+      if (e.fromConst) {
+        res = !!e.unsized;
+        break;
+      }
+      if (!e.unsized) {
+        res = false;
+        break;
+      }
       const v = numValueBits(e);
-      if (!e.based || e.based === 10) return minZeroSignBits(v) >= 32;
-      return (e.basedWidth ?? e.uwidth ?? 32) >= 32;
+      if (!e.based || e.based === 10) {
+        res = minZeroSignBits(v) >= 32;
+        break;
+      }
+      res = (e.basedWidth ?? e.uwidth ?? 32) >= 32;
+      break;
     }
     case 'id':
-      return !lookupParam(e.name, env).c.sized;
+      res = !lookupParam(e.name, env).c.sized;
+      break;
     case 'sel':
     case 'concat':
     case 'repl':
-      return false;
+      res = false;
+      break;
     case 'un':
-      return carriesLosslessValue(e.e, env);
+      res = carriesLosslessValue(e.e, env);
+      break;
     case 'bin':
-      if (e.op === '&&' || e.op === '||' || CMP_OPS.has(e.op)) return false;
-      if (e.op === '<<' || e.op === '<<<' || e.op === '>>' || e.op === '>>>' || e.op === '**') {
-        return carriesLosslessValue(e.l, env);
+      if (e.op === '&&' || e.op === '||' || CMP_OPS.has(e.op)) {
+        res = false;
+      } else if (
+        e.op === '<<' ||
+        e.op === '<<<' ||
+        e.op === '>>' ||
+        e.op === '>>>' ||
+        e.op === '**'
+      ) {
+        res = carriesLosslessValue(e.l, env);
+      } else {
+        res = carriesLosslessValue(e.l, env) || carriesLosslessValue(e.r, env);
       }
-      return carriesLosslessValue(e.l, env) || carriesLosslessValue(e.r, env);
+      break;
     case 'cond':
-      return carriesLosslessValue(e.t, env) || carriesLosslessValue(e.f, env);
+      res = carriesLosslessValue(e.t, env) || carriesLosslessValue(e.f, env);
+      break;
     case 'sys':
-      if ((e.name === 'signed' || e.name === 'unsigned') && e.args?.length === 1) {
-        return carriesLosslessValue(e.args[0], env);
-      }
-      return false;
+      res =
+        (e.name === 'signed' || e.name === 'unsigned') && e.args?.length === 1
+          ? carriesLosslessValue(e.args[0], env)
+          : false;
+      break;
     case 'call':
-      return false;
+      res = false;
+      break;
     default: {
       const _exhaustive: never = e;
-      return _exhaustive;
+      res = _exhaustive;
     }
   }
+  cache.set(e, res);
+  return res;
+}
+
+function sizeSysCast(
+  name: 'signed' | 'unsigned',
+  arg: Expr,
+  env: ConstEnv,
+): { innerW: number; innerS: boolean; castW: number; outSigned: boolean; lossless: boolean } {
+  const hasLossless = carriesLosslessValue(arg, env);
+  const sz = sizeConst(arg, hasLossless ? EXPAND : SIZED, env);
+  const innerW =
+    sz.mode === UPSIZE && !isOneBitBooleanConst(arg) ? Math.max(sz.width, 32) : sz.width;
+  const lossless = sz.mode >= LOSSLESS || hasLossless;
+  const castW = lossless ? Math.max(innerW, 32) : innerW;
+  return { innerW, innerS: sz.signed, castW, outSigned: name === 'signed', lossless };
 }
 
 function evalSysCast(
@@ -234,19 +348,11 @@ function evalSysCast(
   arg: Expr,
   env: ConstEnv,
 ): { bits: bigint; width: number; signed: boolean; lossless: boolean } {
-  const hasLossless = carriesLosslessValue(arg, env);
-  const inner = evalConstant(arg, env, hasLossless ? EXPAND : SIZED);
-  const outSigned = name === 'signed';
-  const lossless = inner.mode >= LOSSLESS || hasLossless;
-  if (lossless && inner.width < 32) {
-    return {
-      bits: extendConst(inner.bits, inner.width, 32, inner.signed),
-      width: 32,
-      signed: outSigned,
-      lossless: true,
-    };
-  }
-  return { bits: inner.bits, width: inner.width, signed: outSigned, lossless };
+  const c = sizeSysCast(name, arg, env);
+  // Evaluate `arg` directly in `(castW, innerS)` so unary `~`/`-` over 1-bit
+  // lossless reductions invert/negate all `castW` (32) bits (F191).
+  const bits = evalInContext(arg, c.castW, c.innerS, env);
+  return { bits, width: c.castW, signed: c.outSigned, lossless: c.lossless };
 }
 
 function selectBounds(
@@ -259,6 +365,7 @@ function selectBounds(
   const off = BigInt(lsb0);
   const idxVal = (x: Expr): bigint => {
     const c = evalConstant(x, env);
+    if (c.xbits) throw new Error(`unknown (x/z) select index on ${name}`);
     // An index of 32+ bits or declared signed is interpreted as a signed position (F154)
     return c.signed || c.width >= 32 ? BigInt.asIntN(c.width, c.bits) : c.bits;
   };
@@ -290,6 +397,21 @@ function selectBounds(
 }
 
 export function sizeConst(e: Expr, mode: ConstMode = SIZED, env: ConstEnv = new Map()): ConstSize {
+  const sizesMap = getEnvCache(env).sizes;
+  let slots = sizesMap.get(e);
+  if (slots) {
+    const hit = slots[mode];
+    if (hit !== undefined) return hit;
+  } else {
+    slots = [undefined, undefined, undefined, undefined, undefined];
+    sizesMap.set(e, slots);
+  }
+  const res = sizeConstUncached(e, mode, env);
+  slots[mode] = res;
+  return res;
+}
+
+function sizeConstUncached(e: Expr, mode: ConstMode, env: ConstEnv): ConstSize {
   switch (e.type) {
     case 'num': {
       if (e.fill) return { width: 1, signed: false, mode };
@@ -367,7 +489,7 @@ export function sizeConst(e: Expr, mode: ConstMode = SIZED, env: ConstEnv = new 
         const subMode =
           (mode >= EXPAND || mode === SIZED) &&
           e.l.type === 'bin' &&
-          ['<<', '<<<', '>>', '>>>'].includes(e.l.op) &&
+          ['<<', '<<<', '>>', '>>>', '**'].includes(e.l.op) &&
           carriesLosslessValue(e.l, env)
             ? EXPAND
             : SIZED;
@@ -378,7 +500,7 @@ export function sizeConst(e: Expr, mode: ConstMode = SIZED, env: ConstEnv = new 
         const nextMode: ConstMode =
           ls.mode === UPSIZE && ls.width < 32
             ? UPSIZE
-            : mode === SIZED && ls.mode >= LOSSLESS
+            : mode === SIZED && ls.mode >= EXPAND
               ? EXPAND
               : ls.mode >= UNSIZED
                 ? (Math.max(mode, UNSIZED) as ConstMode)
@@ -397,7 +519,7 @@ export function sizeConst(e: Expr, mode: ConstMode = SIZED, env: ConstEnv = new 
       if (e.op === '>>' || e.op === '>>>') {
         const subMode =
           e.l.type === 'bin' &&
-          ['<<', '<<<', '>>', '>>>'].includes(e.l.op) &&
+          ['<<', '<<<', '>>', '>>>', '**'].includes(e.l.op) &&
           carriesLosslessValue(e.l, env)
             ? EXPAND
             : SIZED;
@@ -406,7 +528,7 @@ export function sizeConst(e: Expr, mode: ConstMode = SIZED, env: ConstEnv = new 
         let nextMode: ConstMode =
           ls.mode === UPSIZE && ls.width < 32
             ? UPSIZE
-            : mode === SIZED && ls.mode >= LOSSLESS
+            : mode === SIZED && ls.mode >= EXPAND
               ? EXPAND
               : ls.mode >= UNSIZED
                 ? (Math.max(mode, UNSIZED) as ConstMode)
@@ -415,9 +537,61 @@ export function sizeConst(e: Expr, mode: ConstMode = SIZED, env: ConstEnv = new 
         return { width: ls.width, signed: ls.signed, mode: nextMode };
       }
       if (e.op === '**') {
-        const ls = sizeConst(e.l, mode, env);
-        sizeConst(e.r, SIZED, env);
-        return { width: ls.width, signed: ls.signed, mode: ls.mode };
+        const subMode =
+          (mode >= EXPAND || mode === SIZED) &&
+          e.l.type === 'bin' &&
+          ['<<', '<<<', '>>', '>>>', '**'].includes(e.l.op) &&
+          carriesLosslessValue(e.l, env)
+            ? EXPAND
+            : SIZED;
+        const ls = sizeConst(e.l, subMode, env);
+        const rc = evalConstant(e.r, env);
+        const isSizedNumLiteral = e.l.type === 'num' && !e.l.unsized && !e.l.fromConst && !e.l.fill;
+        const expandPow =
+          (mode >= EXPAND && !isSizedNumLiteral) || (mode === SIZED && ls.mode >= LOSSLESS);
+        if (!expandPow) {
+          const nextMode = (
+            ls.mode === UPSIZE && ls.width < 32 ? UPSIZE : Math.max(mode, Math.min(ls.mode, EXPAND))
+          ) as ConstMode;
+          return { width: ls.width, signed: ls.signed, mode: nextMode };
+        }
+        const expVal = rc.signed ? constSignedValue(rc) : rc.bits;
+        if (expVal <= 0n || rc.xbits) {
+          const nextMode = (
+            ls.mode >= LOSSLESS
+              ? Math.max(mode, ls.mode)
+              : Math.max(mode, Math.min(ls.mode, EXPAND))
+          ) as ConstMode;
+          return { width: ls.width, signed: ls.signed, mode: nextMode };
+        }
+        if (expVal > BigInt(MAX_CONST_WIDTH)) {
+          throw new Error(`constant power exponent too large: ${expVal}`);
+        }
+        const expNum = Number(expVal);
+        const maxW = checkWidth(ls.width * expNum, 'power **');
+        if (
+          ls.mode >= UNSIZED &&
+          !(e.l.type === 'bin' && ls.mode < LOSSLESS) &&
+          !mayHaveUnknownConst(e.l, env)
+        ) {
+          const lv = evalInContext(e.l, ls.width, ls.signed, env);
+          const baseVal = ls.signed ? BigInt.asIntN(ls.width, lv) : lv;
+          const powVal = baseVal ** expVal;
+          const fitSign = powVal >= 0n ? minZeroSignBits(powVal) : minSignedBits(powVal);
+          const fit = ls.signed ? fitSign : powVal === 0n ? 1 : powVal.toString(2).length;
+          if (fitSign < 32 && ls.mode < LOSSLESS) {
+            return { width: 32, signed: ls.signed, mode: Math.max(mode, UNSIZED) as ConstMode };
+          }
+          return {
+            width: checkWidth(Math.max(32, fit), 'power **'),
+            signed: ls.signed,
+            mode: ls.mode === UPSIZE ? UPSIZE : LOSSLESS,
+          };
+        }
+        const nextMode = (
+          ls.mode >= LOSSLESS ? Math.max(mode, ls.mode) : Math.max(mode, EXPAND)
+        ) as ConstMode;
+        return { width: maxW, signed: ls.signed, mode: nextMode };
       }
       if (
         e.op === '+' ||
@@ -437,7 +611,7 @@ export function sizeConst(e: Expr, mode: ConstMode = SIZED, env: ConstEnv = new 
         const l = sizeConst(e.l, r1.mode, env);
         let r = r1;
         let m = l.mode;
-        if (beforeL < LOSSLESS && m >= LOSSLESS) {
+        if ((beforeL < EXPAND && m >= EXPAND) || (beforeL < LOSSLESS && m >= LOSSLESS)) {
           r = sizeConst(e.r, m, env);
           m = Math.max(m, r.mode) as ConstMode;
         }
@@ -463,7 +637,7 @@ export function sizeConst(e: Expr, mode: ConstMode = SIZED, env: ConstEnv = new 
       const f = sizeConst(e.f, t1.mode, env);
       let t = t1;
       let m = f.mode;
-      if (beforeF < LOSSLESS && m >= LOSSLESS) {
+      if ((beforeF < EXPAND && m >= EXPAND) || (beforeF < LOSSLESS && m >= LOSSLESS)) {
         t = sizeConst(e.t, m, env);
         m = Math.max(m, t.mode) as ConstMode;
       }
@@ -488,9 +662,9 @@ export function sizeConst(e: Expr, mode: ConstMode = SIZED, env: ConstEnv = new 
     }
     case 'sys': {
       if ((e.name === 'signed' || e.name === 'unsigned') && e.args?.length === 1) {
-        const cast = evalSysCast(e.name, e.args[0], env);
+        const cast = sizeSysCast(e.name, e.args[0], env);
         const nextMode = cast.lossless ? (Math.max(mode, LOSSLESS) as ConstMode) : mode;
-        return { width: cast.width, signed: cast.signed, mode: nextMode };
+        return { width: cast.castW, signed: cast.outSigned, mode: nextMode };
       }
       throw new Error(`unsupported constant system function: $${e.name}`);
     }
@@ -515,7 +689,7 @@ function sizeComparison(
   const l = sizeConst(left, r1.mode, env);
   let r = r1;
   let cm = l.mode;
-  if (beforeL < LOSSLESS && cm >= LOSSLESS) {
+  if ((beforeL < EXPAND && cm >= EXPAND) || (beforeL < LOSSLESS && cm >= LOSSLESS)) {
     r = sizeConst(right, cm, env);
     cm = Math.max(cm, r.mode) as ConstMode;
   }
@@ -526,18 +700,78 @@ function sizeComparison(
   return { width: cw, signed: l.signed && r.signed };
 }
 
-/** Combined x|z mask of an expression in context `(W, S)` for 4-state `===`/`!==` on constants. */
+function mayHaveUnknownConst(e: Expr, env: ConstEnv): boolean {
+  switch (e.type) {
+    case 'num':
+      return !!(e.fill === 'x' || e.fill === 'z' || e.xmask || e.zmask || e.wideX || e.wideZ);
+    case 'id':
+      return !!(env.has(e.name) && lookupParam(e.name, env).c.xbits);
+    case 'sel':
+      return true;
+    case 'un':
+      return mayHaveUnknownConst(e.e, env);
+    case 'bin':
+      if (e.op === '===' || e.op === '!==') return false;
+      return mayHaveUnknownConst(e.l, env) || mayHaveUnknownConst(e.r, env);
+    case 'cond':
+      return (
+        mayHaveUnknownConst(e.c, env) ||
+        mayHaveUnknownConst(e.t, env) ||
+        mayHaveUnknownConst(e.f, env)
+      );
+    case 'concat':
+      return e.parts.some((p) => mayHaveUnknownConst(p, env));
+    case 'repl':
+      return mayHaveUnknownConst(e.count, env) || e.parts.some((p) => mayHaveUnknownConst(p, env));
+    case 'sys':
+      return !!e.args?.some((a) => mayHaveUnknownConst(a, env));
+    default:
+      return false;
+  }
+}
+
+/** Combined x|z mask of an expression in context `(W, S)` for 4-state `===`/`!==` and parameter selects. */
 function evalUnknownMask(e: Expr, W: number, S: boolean, env: ConstEnv): bigint {
+  const m = maskConst(W);
   switch (e.type) {
     case 'num': {
       const u = numUnknownBits(e, Math.max(W, e.uwidth ?? e.width));
       if (u === 0n) return 0n;
       const ownW = e.fill ? W : e.unsized ? Math.max(32, e.basedWidth ?? e.uwidth ?? 32) : e.width;
-      return extendConst(u, ownW, W, !!e.signed && (S || !!e.unsized));
+      // IEEE 1364-2005 §3.5.1: an unsized based literal whose leading digit is
+      // x or z pads with x or z across wider contexts regardless of signedness (F170).
+      const leadXZExtend = !!e.unsized && !e.fromConst && !!e.based && e.based !== 10;
+      return extendConst(u, ownW, W, leadXZExtend || (!!e.signed && (S || !!e.unsized)));
+    }
+    case 'id': {
+      const { c } = lookupParam(e.name, env);
+      if (!c.xbits) return 0n;
+      return extendConst(c.xbits, c.width, W, c.signed && (S || !c.sized));
+    }
+    case 'sel': {
+      const entry = lookupParam(e.name, env);
+      const { lo, width } = selectBounds(e.name, e.sel, entry.lsb, env);
+      const { x } = sliceParamPlanes(entry.c, lo, width);
+      return extendConst(x, width, W, false);
+    }
+    case 'un': {
+      if (isReductionUnaryOp(e.op)) {
+        const sub = evalConstant(e.e, env);
+        return sub.xbits ? 1n : 0n;
+      }
+      if (e.op === '~') return evalUnknownMask(e.e, W, S, env) & m;
+      if (e.op === '-') return evalUnknownMask(e.e, W, S, env) ? m : 0n;
+      return 0n;
     }
     case 'cond': {
       const c = evalConstant(e.c, env);
-      return evalUnknownMask(c.bits !== 0n ? e.t : e.f, W, S, env);
+      if (c.bits !== 0n) return evalUnknownMask(e.t, W, S, env);
+      if (!c.xbits) return evalUnknownMask(e.f, W, S, env);
+      const tu = evalUnknownMask(e.t, W, S, env);
+      const fu = evalUnknownMask(e.f, W, S, env);
+      const tv = evalInContext(e.t, W, S, env);
+      const fv = evalInContext(e.f, W, S, env);
+      return (tu | fu | (tv ^ fv)) & m;
     }
     case 'concat': {
       let u = 0n;
@@ -546,7 +780,7 @@ function evalUnknownMask(e: Expr, W: number, S: boolean, env: ConstEnv): bigint 
         const pw = ps.mode === UPSIZE ? Math.max(ps.width, 32) : ps.width;
         u = (u << BigInt(pw)) | (evalUnknownMask(p, pw, ps.signed, env) & maskConst(pw));
       }
-      return u & maskConst(W);
+      return u & m;
     }
     case 'repl': {
       const countC = evalConstant(e.count, env);
@@ -561,7 +795,15 @@ function evalUnknownMask(e: Expr, W: number, S: boolean, env: ConstEnv): bigint 
       }
       let out = 0n;
       for (let i = 0; i < n; i++) out = (out << BigInt(unitW)) | unitU;
-      return out & maskConst(W);
+      return out & m;
+    }
+    case 'sys': {
+      if ((e.name === 'signed' || e.name === 'unsigned') && e.args?.length === 1) {
+        const c = sizeSysCast(e.name, e.args[0], env);
+        const ux = evalUnknownMask(e.args[0], c.castW, c.innerS, env);
+        return extendConst(ux, c.castW, W, c.outSigned && S);
+      }
+      return 0n;
     }
     default:
       return 0n;
@@ -595,14 +837,8 @@ export function evalInContext(e: Expr, W: number, S: boolean, env: ConstEnv): bi
     case 'sel': {
       const entry = lookupParam(e.name, env);
       const { lo, width } = selectBounds(e.name, e.sel, entry.lsb, env);
-      let slice = 0n;
-      if (lo < BigInt(entry.c.width) && lo + BigInt(width) > 0n) {
-        slice =
-          lo >= 0n
-            ? (entry.c.bits >> lo) & maskConst(width)
-            : (entry.c.bits << -lo) & maskConst(width);
-      }
-      return extendConst(slice, width, W, false);
+      const { v } = sliceParamPlanes(entry.c, lo, width);
+      return extendConst(v, width, W, false);
     }
     case 'un': {
       if (!isUnaryOp(e.op)) throw new Error(`unknown unary operator: ${(e as { op: string }).op}`);
@@ -710,9 +946,11 @@ export function evalConstant(
 ): Constant & { mode: ConstMode } {
   const sz = sizeConst(e, mode, env);
   const width = sz.mode === UPSIZE && !isOneBitBooleanConst(e) ? Math.max(sz.width, 32) : sz.width;
-  const bits = evalInContext(e, width, sz.signed, env);
+  const xbits = mayHaveUnknownConst(e, env) ? evalUnknownMask(e, width, sz.signed, env) : 0n;
+  const bits = evalInContext(e, width, sz.signed, env) & ~xbits;
   return {
     bits,
+    ...(xbits ? { xbits } : {}),
     width,
     signed: sz.signed,
     sized: sz.mode < LOSSLESS,
@@ -745,9 +983,12 @@ export function storeParam(
     const sz = sizeConst(e, SIZED, env);
     const exprW = sz.mode === UPSIZE ? Math.max(sz.width, 32) : sz.width;
     const evalW = Math.max(rangeWidth, exprW);
-    const bits = evalInContext(e, evalW, sz.signed, env) & maskConst(rangeWidth);
+    const m = maskConst(rangeWidth);
+    const xbits = mayHaveUnknownConst(e, env) ? evalUnknownMask(e, evalW, sz.signed, env) & m : 0n;
+    const bits = evalInContext(e, evalW, sz.signed, env) & m & ~xbits;
     return {
       bits,
+      ...(xbits ? { xbits } : {}),
       width: rangeWidth,
       signed: declSigned,
       sized: true,
@@ -756,16 +997,25 @@ export function storeParam(
   const r = evalConstant(e, env, EXPAND);
   let width = r.width;
   let bits = r.bits;
+  let xbits = r.xbits ?? 0n;
   let sized = true;
   const finalSigned = declSigned ? true : r.signed;
   if (r.mode >= LOSSLESS) {
-    const t = trimLosslessValue(bits, width, r.signed, finalSigned);
-    bits = t.bits;
-    width = t.width;
+    if (xbits === 0n) {
+      const t = trimLosslessValue(bits, width, r.signed, finalSigned);
+      bits = t.bits;
+      width = t.width;
+    } else {
+      const ext = extendPlanesConst(bits, xbits, width, Math.max(width, 32), finalSigned);
+      bits = ext.v;
+      xbits = ext.x;
+      width = Math.max(width, 32);
+    }
     sized = false;
   }
   return {
     bits,
+    ...(xbits ? { xbits } : {}),
     width,
     signed: finalSigned,
     sized,
@@ -831,13 +1081,14 @@ export function substConstExpr(e: Expr, env: ConstEnv): Expr {
 }
 
 /** Interpret a constant as a signed vector/array/genvar integer position (F154). */
-export function constPosition(c: Pick<Constant, 'bits' | 'width' | 'signed'>): number {
+export function constPosition(c: Pick<Constant, 'bits' | 'xbits' | 'width' | 'signed'>): number {
+  if (c.xbits) throw new Error('constant index or bound is unknown (x/z)');
   const v =
     c.signed || c.width >= 32 ? BigInt.asIntN(c.width, c.bits) : c.bits & maskConst(c.width);
   return Number(v);
 }
 
-function isPure2StateConst(e: Expr): boolean {
+export function isPure2StateConst(e: Expr): boolean {
   switch (e.type) {
     case 'num':
       if (e.fill === 'x' || e.fill === 'z') return false;
@@ -940,17 +1191,26 @@ function foldConstConds(e: Expr): Expr {
 }
 
 /**
- * Fold constant-condition ternaries inside a LOSSLESS `$display` expression.
- * If folding eliminates all runtime signals and leaves a pure 2-state constant,
- * evaluate it in the full expression's `(w, signed)` context and trim to its
- * minimal signed / zero-sign width (matching Icarus 13.0).
+ * Fold constant-condition ternaries inside a `$display` expression.
+ * - If folding reduces to a bare substituted parameter (`fromConst`), format it
+ *   using the parameter's own width and signedness even when the dead branch
+ *   was a runtime signal (F177).
+ * - If `hasLossless` is true and folding eliminates all runtime signals leaving
+ *   a pure 2-state constant, evaluate it in `(w, signed)` and trim to its
+ *   minimal signed / zero-sign width (matching Icarus 13.0).
  */
-export function evalFoldedLosslessDisplay(e: Expr, w: number, signed: boolean): Constant | null {
+export function evalFoldedLosslessDisplay(
+  e: Expr,
+  w: number,
+  signed: boolean,
+  hasLossless = true,
+): Constant | null {
   const folded = foldConstConds(e);
   if (folded === e || !isPure2StateConst(folded)) return null;
   if (folded.type === 'num' && folded.fromConst) {
     return evalDisplayConstant(folded);
   }
+  if (!hasLossless) return null;
   const raw = evalInContext(folded, w, signed, new Map());
   const fit = signed
     ? Math.min(w, minSignedBits(BigInt.asIntN(w, raw)))
@@ -980,7 +1240,7 @@ export function evalDisplayConstant(e: Expr): Constant | null {
     const bits = r.signed
       ? BigInt.asUintN(fit, BigInt.asIntN(r.width, r.bits))
       : r.bits & maskConst(fit);
-    return { bits, width: fit, signed: r.signed, sized: false };
+    return { bits, width: fit, signed: r.signed, sized: r.sized };
   }
   return { bits: r.bits, width: r.width, signed: r.signed, sized: r.sized };
 }
