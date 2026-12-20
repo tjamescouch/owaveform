@@ -14,3 +14,27 @@ export type {
   TechmapOptions,
   BitId,
 } from './techmap.js';
+export {
+  analyzeTiming,
+  buildBitLabels,
+  ECP5_TIMING_MODEL,
+  wireDelayPs,
+  type HoldCheck,
+  type PathCategory,
+  type ResourceCounts,
+  type TimingHop,
+  type TimingModel,
+  type TimingNodeKind,
+  type TimingOptions,
+  type TimingPath,
+  type TimingReport,
+} from './timing.js';
+export {
+  evalLut4State,
+  simulateTimedMapped,
+  type BitVal,
+  type StimulusPoint,
+  type TimedSimOptions,
+  type TimedSimResult,
+  type TimingViolation,
+} from './timed-sim.js';

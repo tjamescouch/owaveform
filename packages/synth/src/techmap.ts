@@ -100,6 +100,8 @@ export interface MappedNetlist {
   ports: PortDecl[];
   /** per port, LSB-first bit ids (input ports: leaf ids; outputs: drivers) */
   portBits: Map<string, BitId[]>;
+  /** per named RTL signal (ports, regs, wires), LSB-first bit ids */
+  sigBits?: Map<string, BitId[]>;
   luts: Lut[];
   ffs: MappedFf[];
   muls: MappedMul[];
@@ -516,10 +518,16 @@ class Mapper {
     for (const p of nl.ports)
       if (p.dir === 'output') portBits.set(p.name, this.signal(p.name).slice(0, p.width));
 
+    const sigBits = new Map(this.sigBits);
+    for (const [pName, pBits] of portBits) {
+      if (!sigBits.has(pName)) sigBits.set(pName, pBits);
+    }
+
     return {
       name: nl.name,
       ports: nl.ports,
       portBits,
+      sigBits,
       luts: this.luts,
       ffs: this.ffs,
       muls: this.muls,
