@@ -19,7 +19,7 @@
     "typecheck": "tsc -b",
     "lint": "prettier --check .",
     "format": "prettier --write .",
-    "bench": "pnpm --filter @owaveform/bench exec tsx src/bench.ts"
+    "bench": "pnpm --filter @owaveform/bench exec node --import tsx src/bench.ts"
   },
   "devDependencies": {
     "prettier": "^3.3.3",

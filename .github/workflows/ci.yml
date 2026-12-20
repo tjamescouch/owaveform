@@ -41,6 +41,8 @@ jobs:
       - run: pnpm test
       - name: Parameter fuzzer (D24)
         run: pnpm diffuzz:params -- -n 200
+      - name: Performance & elaboration speed budgets (G1.5)
+        run: pnpm bench
       - run: pnpm build
       - run: pnpm smoke:dist
       - run: pnpm build:single
