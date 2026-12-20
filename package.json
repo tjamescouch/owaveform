@@ -14,6 +14,7 @@
     "smoke:dist": "node --conditions=owaveform-dist scripts/smoke-dist.mjs",
     "test:sem": "vitest run --project kernel",
     "diffuzz": "pnpm --filter @owaveform/diffuzz exec tsx src/cli.ts",
+    "diffuzz:params": "pnpm --filter @owaveform/diffuzz exec node --import tsx src/report-params.ts",
     "typecheck": "tsc -b",
     "lint": "prettier --check .",
     "format": "prettier --write .",

@@ -467,3 +467,20 @@ whole word and `v[7:4][1] = 1` writing the whole vector, are refused by name.
 selects inside function bodies, which no program did before; the kernel
 before this change disagrees with Icarus on 54 of 60 such programs. After it,
 6,700 new ones agree in both evaluator modes.
+
+## D24 — Unsized constants follow Icarus default widths, not -gstrict-expr-width (2026-12-19)
+
+Icarus Verilog has two constant-sizing modes:
+
+- **Option A (Icarus default, `iverilog -g2005-sv`)**: arithmetic on unranged
+  parameters and unsized literals expands so constant carries and products do
+  not silently overflow 32 bits (`localparam A = 100000; localparam P = A*A;`
+  is `10000000000` at 64 bits; `localparam P = 3000000000;` is `3000000000`
+  at 33 signed bits).
+- **Option B (`iverilog -g2005-sv -gstrict-expr-width`)**: clips unsized
+  constant expressions at 32 bits (`1410065408` and `-1294967296`).
+
+We choose **Option A**. Working agreement 2 makes Icarus's default mode the
+oracle, every existing differential suite and frozen corpus runs without
+`-gstrict-expr-width`, and Option B would reverse the semantics behind F66,
+F75, F113, F125, F127, and F132.
