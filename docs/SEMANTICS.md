@@ -241,37 +241,50 @@ FSMs and case qualifiers):
   still catches genuine comb loops between blocks, and when it trips,
   the drained blocks stay wakeable (both halves of F117's freeze).
 
+## SystemVerilog RTL & testbench expansion (Tiers 1–3, 2026-12-21)
+
+Held to Icarus Verilog 13.0 (`-g2012`) in both compiled and interpreted modes:
+
+- **2-state integer types & signing**: `byte` (8b), `shortint` (16b), `int` (32b), and `longint` (64b) default to `signed` and accept `unsigned`; `bit`/`logic`/`reg`/`wire`/`integer` accept `signed` or `unsigned`.
+- **Typed parameters, `parameter type`, and casts**: `parameter int W = 8`, `localparam state_t S = IDLE`, and `parameter type T = shortint` (overridable via `#(.T(pkt_t))`); static casts (`T'(e)`, `int'(e)`), width casts (`W'(e)`, `(W+1)'(e)` preserving operand signedness), and sign casts (`signed'(e)`, `unsigned'(e)`).
+- **Preprocessor & system functions**: function-like macros with nested calls, `` ` `` stringification, ` ` `token pasting,` `elsif ``, `$clog2` (constant and runtime/synthesizable), `$bits(type_or_expr)`, array query functions (`$left`, `$right`, `$low`, `$high`, `$increment`, `$size`, `$dimensions`, `$unpacked_dimensions`), `$sformatf`, string literal packing, and `$info`/`$warning`/`$error`/`$fatal`.
+- **Operators, procedural control flow & connections**: wildcard equality (`==?`, `!=?` with asymmetric RHS `x`/`z`/`?` don't-cares; synthesizable for constant or 2-state RHS), compound assignments (`+=`..`>>>=`), `++`/`--` statements and `for` steps, inline typed `for (int i = 0; ...)` loops, `do..while`, `forever`, `break`, `continue`, early `return`, `function void` + `void'(fn())`, `automatic` vs. static function locals, default/omitted subroutine arguments, named procedural blocks (`begin : lbl ... end : lbl`) with block-local declarations, end-labels, inline `@(event)` and `wait(cond)` controls, and `.port` / `.*` port connection shorthands.
+- **Packed aggregates, multi-dimensional packed arrays & assignment patterns (`D27`)**: `struct packed (signed|unsigned)?` (MSB-first member packing; `twoState` iff every member is `twoState`), `union packed (signed|unsigned)?` (equal-width overlaid members; width mismatches refused by name), multi-dimensional packed arrays (`logic [3:0][7:0]`, ascending `[0:2][7:0]`, and `word_t [1:0]`), chained `.member` and `[idx]`/`[msb:lsb]`/`[base +: w]` projections on RHS and LHS, and positional/replicated assignment patterns (`'{e0, e1, ...}`, `'{N{...}}`) across packed structs/arrays/vectors and 1D/2D unpacked arrays (`int rom [4] = '{10, 20, 30, 40};`). Unpacked `struct`/`union` declarations are refused by name. Contextual SV keywords (`byte`, `shortint`, `longint`, `unsigned`, `type`, `void`, `do`, `return`, `break`, `continue`, `struct`, `union`, `packed`) remain legal identifiers in Verilog-2001 code (`F121`/`F128`).
+
 ## Language subset boundary (rejected today; deferred)
 
 Replication, `generate`, `signed`, `$signed`/`$unsigned`, `<<<`, `**`,
-`for`/`while`/`repeat` loops, `integer` declarations, indexed part-selects,
-2-D arrays, left-hand concatenations (`{a, b} = expr` and `assign {c, s} = ...`),
-gate primitives (`and`, `nand`, `or`, `nor`, `xor`, `xnor`, `not`, `buf`),
-static `task` declarations and calls (with `input`/`output`/`inout` ports,
-local declarations, and `#n` delays; `automatic` tasks are refused by name),
-constant bit-select sensitivity (`@(posedge count[3])`), and hierarchical
+`for`/`while`/`do..while`/`repeat`/`forever` loops, `integer` and SV 2-state
+integer declarations, indexed part-selects, multi-dimensional packed arrays,
+packed `struct`/`union`, positional/replicated assignment patterns, 1D/2D
+unpacked memories, left-hand concatenations (`{a, b} = expr` and
+`assign {c, s} = ...`), gate primitives (`and`, `nand`, `or`, `nor`, `xor`,
+`xnor`, `not`, `buf`), static `task` declarations and calls (with
+`input`/`output`/`inout` ports, default input values, local declarations, and
+`#n`/`@`/`wait` timing controls; `automatic` tasks are refused by name),
+`automatic` and static functions (including `function void` and block-local
+variables), named procedural blocks (`begin : blk`), constant bit-select
+sensitivity (`@(posedge count[3])`), `.port`/`.*` connections, and hierarchical
 references (including indexed generate scopes) are supported.
 
 What still rejects at HEAD:
 
-- `real`, UDPs (`primitive`), `specify`, `automatic` tasks, named procedural
-  blocks (`begin : blk` with block-local declarations), `forever` loops, `wait`,
-  event control inside statements (`repeat (n) @(posedge clk)` and friends),
-  intra-assignment delays (`a = #5 b`), `defparam`.
-- String literals as general expression arguments (outside `$display`/`$write`/`$monitor` format strings).
-
-- Rejections surface as raw parser errors today; friendlier
-  "`task` is not supported yet" messages are on the roadmap.
+- `real`, UDPs (`primitive`), `specify`, `automatic` tasks, unpacked
+  `struct`/`union`, `interface`/`modport`, `inside`, `'{default: ...}` keyed
+  patterns, OOP (`class`), SVA (`property`/`assert property`), intra-assignment
+  delays (`a = #5 b`), `defparam`.
 - `inout` ports must connect to plain signal identifiers (aliased to one net);
   slices and expressions on `inout` connections are rejected.
-- Selecting from a memory word (`m[i][3:0]`, read or written) is refused by
-  name: read the word into a signal, then select. So are two selects on a
-  vector (`v[7:4][1]`) and part-selects with reversed bounds.
+- Selecting bits from a plain 1D-vector memory word (`m[i][3:0]`, read or
+  written) is refused by name: read the word into a signal, then select
+  (member/element projections on unpacked arrays of packed `struct`/`union` or
+  multi-dimensional packed elements are lowered cleanly). Two selects on a 1D
+  vector (`v[7:4][1]`) and part-selects with reversed bounds are refused.
 - Part-select widths (`+:` / `-:`) and `part` `[msb:lsb]` bounds must be constant
   after parameter folding.
 - Mixed edge and level sensitivity (`@(posedge clk or a)`) is rejected.
-- Functions: locals are the inputs and the return name only (no local regs), no
-  recursion, single return value; bodies are combinational (no delays, no NBA).
+- Functions remain combinational (no `#` delays, `@` event controls, `wait`,
+  task calls, or non-blocking assignments).
 
 ## Elaboration
 

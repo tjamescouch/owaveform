@@ -5,17 +5,19 @@
  *
  * Pass 1 builds the lexical/hierarchical scope tree (`LexScope`): evaluates
  * module parameters (including typed parameters and `parameter type`), enum
- * constants, and generate constructs (`genif` / `genfor`, numbered per
- * IEEE 1364-2005 §12.4.3), instantiates child modules, creates lexical scopes
- * for named/declaration-bearing procedural blocks, and declares all ports,
- * signals, memories, tasks, and function headers.
+ * constants, packed structs/unions/arrays, and generate constructs (`genif` /
+ * `genfor`, numbered per IEEE 1364-2005 §12.4.3), instantiates child modules,
+ * creates lexical scopes for named/declaration-bearing procedural blocks, and
+ * declares all ports, signals, memories, tasks, and function headers.
  *
  * Pass 2 elaborates function bodies, declaration initializers, continuous
- * assignments, processes, casts, array/bit query system functions, and port
- * connections across the completed scope tree.
+ * assignments, processes, casts, assignment patterns, packed projections,
+ * array/bit query system functions, and port connections across the completed
+ * scope tree.
  */
 import type {
   Always,
+  AssignPattern,
   Block,
   BlockDeclItem,
   Conn,
@@ -28,6 +30,7 @@ import type {
   GenIf,
   GenItem,
   HierSeg,
+  HierStep,
   Initial,
   IntKind,
   Loc,
@@ -42,7 +45,16 @@ import type {
   TaskCall,
   TypeSpec,
 } from '@owaveform/grammar';
-import type { Design, RtExpr, RtFunction, RtLValue, RtStmt, RtTask, Signal } from './types.js';
+import type {
+  ContAssign,
+  Design,
+  RtExpr,
+  RtFunction,
+  RtLValue,
+  RtStmt,
+  RtTask,
+  Signal,
+} from './types.js';
 import {
   builtinTypeInfo,
   constPosition,
@@ -51,9 +63,14 @@ import {
   evalConstant,
   intKindProps,
   isPure2StateConst,
+  lowerConstPackedPattern,
+  lowerPackedPatternAST,
+  maskConst,
   resolveCastTargetInEnv,
+  resolveKindAndRange,
   resolveTypeSpecInEnv,
   SIZED,
+  sliceParamPlanes,
   storeParam,
   strToNum,
   substConstExpr,
@@ -75,15 +92,33 @@ function errWithLoc(msg: string, loc?: Loc): Error {
 
 type ScopeEntry =
   | { kind: 'sig'; flat: string }
-  | { kind: 'mem'; flat: string }
+  | { kind: 'mem'; flat: string; left: number; right: number }
   | { kind: 'fn'; flat: string }
   | { kind: 'task'; flat: string }
-  | { kind: 'mem2d'; flat: string; base0: number; size0: number; base1: number; size1: number };
+  | {
+      kind: 'mem2d';
+      flat: string;
+      base0: number;
+      size0: number;
+      base1: number;
+      size1: number;
+      left0: number;
+      right0: number;
+      left1: number;
+      right1: number;
+    };
 
 /** The names local to a function body: its arguments, block locals, and return variable. */
 type Locals = Map<
   string,
-  { slot?: string; width: number; lsb: number; signed?: boolean; twoState?: boolean }
+  {
+    slot?: string;
+    width: number;
+    lsb: number;
+    signed?: boolean;
+    twoState?: boolean;
+    typeInfo?: ResolvedTypeInfo;
+  }
 >;
 
 interface PortInfo {
@@ -91,6 +126,7 @@ interface PortInfo {
   dir: 'input' | 'output' | 'inout';
   flat: string;
   hasDefault?: boolean;
+  typeInfo?: ResolvedTypeInfo;
 }
 
 type Pass2Action =
@@ -116,6 +152,8 @@ interface LexScope {
   params: Map<string, ParamEntry>;
   paramEnv: ConstEnv;
   typedefs: Map<string, TypeSpec>;
+  /** Resolved packed type metadata per declared signal, memory element, or parameter. */
+  types: Map<string, ResolvedTypeInfo>;
   dims: Map<string, ResolvedDimsInfo>;
   genvars: Set<string>;
   /** Declared lowest index of a vector in this scope, where it is not 0 (F154). */
@@ -214,6 +252,7 @@ function createScope(
     params: new Map(),
     paramEnv: new Map(),
     typedefs: new Map(),
+    types: new Map(),
     dims: new Map(),
     genvars: new Set(),
     lsb: new Map(),
@@ -343,6 +382,14 @@ const numNode = (value: number): Expr => ({
 
 const SCALAR = { width: 1, lsb: 0 };
 
+const SCALAR_TYPE: ResolvedTypeInfo = {
+  width: 1,
+  lsb: 0,
+  signed: false,
+  twoState: false,
+  dims: [{ left: 0, right: 0 }],
+};
+
 /** Is this an elaborated expression without names, so a constant? */
 function isConstNode(e: RtExpr): boolean {
   switch (e.type) {
@@ -382,7 +429,7 @@ function rebase(i: RtExpr, off: number, width: () => number, signed: () => boole
 }
 
 /** Honest x-init (D13) at the signal's width; SystemVerilog's 2-state types
- * (`bit`, `byte`, `shortint`, `int`, `longint`) start at 0 instead. */
+ * (`bit`, `byte`, `shortint`, `int`, `longint`, 2-state structs) start at 0 instead. */
 function initPlanes(s: Signal): void {
   const n = Math.ceil(s.width / 32);
   s.wide = s.width > 32 ? new Uint32Array(n) : null;
@@ -450,13 +497,35 @@ function declareInScope(
   signed = false,
   twoState = false,
   packedDims?: DimBounds[],
+  typeInfo?: ResolvedTypeInfo,
 ): void {
   const flat = flatName(scope.path, name);
   const k = kind === 'logic' || kind === 'bit' ? 'reg' : kind;
   declareSignal(out, flat, dir, k, width, signed, twoState || kind === 'bit');
   if (!scope.names.has(name)) scope.names.set(name, { kind: 'sig', flat });
+  if (typeInfo) {
+    if (hasExplicitRange || !scope.types.has(name)) {
+      scope.types.set(name, typeInfo);
+    } else {
+      const prevT = scope.types.get(name)!;
+      if (signed && !prevT.signed) scope.types.set(name, { ...prevT, signed: true });
+      if ((twoState || kind === 'bit') && !prevT.twoState) {
+        scope.types.set(name, { ...scope.types.get(name)!, twoState: true });
+      }
+    }
+  } else if (!scope.types.has(name)) {
+    scope.types.set(name, {
+      width,
+      lsb,
+      signed,
+      twoState: twoState || kind === 'bit',
+      dims: packedDims ?? [{ left: lsb + width - 1, right: lsb }],
+    });
+  }
   if (packedDims) {
-    scope.dims.set(name, { dims: packedDims, unpacked: 0 });
+    if (hasExplicitRange || !scope.dims.has(name)) {
+      scope.dims.set(name, { dims: packedDims, unpacked: 0 });
+    }
   } else if (!scope.dims.has(name)) {
     scope.dims.set(name, {
       dims: [{ left: lsb + width - 1, right: lsb }],
@@ -494,6 +563,7 @@ interface ParamDef {
   value: Expr;
   overridable: boolean;
   range: Range | null;
+  packedDims?: Range[];
   signed?: boolean;
   dataType?: TypeSpec;
   enum?: { width: number | null; signed: boolean; twoState: boolean };
@@ -525,28 +595,45 @@ function collectEnumDefs(espec: EnumTypeSpec, into: ParamDef[]): void {
       value,
       overridable: false,
       range: base?.range ?? null,
+      packedDims: base?.packedDims,
       enum: en,
     });
     prev = m.name;
   }
 }
 
+function collectEnumsFromTypeSpec(spec: TypeSpec | undefined, into: ParamDef[]): void {
+  if (!spec) return;
+  if (spec.t === 'enum') {
+    collectEnumDefs(spec, into);
+  } else if (spec.t === 'struct' || spec.t === 'union') {
+    for (const m of spec.members) collectEnumsFromTypeSpec(m.spec, into);
+  }
+}
+
+function evalEnumsFromTypeSpecInScope(scope: LexScope, spec: TypeSpec | undefined): void {
+  if (!spec) return;
+  const defs: ParamDef[] = [];
+  collectEnumsFromTypeSpec(spec, defs);
+  for (const d of defs) evalParamDefInScope(scope, d);
+}
+
 function evalParamDefInScope(scope: LexScope, def: ParamDef, ovExpr?: Expr): void {
-  if (def.dataType) {
-    const info = resolveTypeSpecInEnv(def.dataType, scope.paramEnv);
-    const c: Constant =
-      ovExpr !== undefined
-        ? storeParam(ovExpr, new Map(), {
-            rangeWidth: info.width,
-            declSigned: info.signed,
-            twoState: info.twoState,
-          })
-        : storeParam(def.value, scope.paramEnv, {
-            rangeWidth: info.width,
-            declSigned: info.signed,
-            twoState: info.twoState,
-          });
-    scope.params.set(def.name, { c, lsb: info.lsb });
+  const emptyEnv = new Map() as unknown as ConstEnv;
+  if (def.dataType || (def.packedDims && def.packedDims.length > 1)) {
+    const info = def.dataType
+      ? resolveTypeSpecInEnv(def.dataType, scope.paramEnv)
+      : resolveKindAndRange('logic', !!def.signed, def.range, scope.paramEnv, def.packedDims);
+    const rawExpr = ovExpr !== undefined ? ovExpr : def.value;
+    const evalEnv = ovExpr !== undefined ? emptyEnv : scope.paramEnv;
+    const expr = lowerConstPackedPattern(rawExpr, info, evalEnv);
+    const c: Constant = storeParam(expr, evalEnv, {
+      rangeWidth: info.width,
+      declSigned: info.signed,
+      twoState: info.twoState,
+    });
+    scope.params.set(def.name, { c, lsb: info.lsb, typeInfo: info });
+    scope.types.set(def.name, info);
     scope.dims.set(def.name, { dims: info.dims, unpacked: 0 });
     return;
   }
@@ -554,6 +641,7 @@ function evalParamDefInScope(scope: LexScope, def: ParamDef, ovExpr?: Expr): voi
   let rangeWidth: number | null = null;
   let paramLsb: number | null = 0;
   let dims: DimBounds[] | undefined;
+  let rangeInfo: ResolvedTypeInfo | undefined;
   if (def.range != null) {
     // Parameters accept ascending ranges: `[0:7]` is 8 bits with `lsb = null` (F22, F154)
     const msb = constPosition(evalConstant(def.range.msb, scope.paramEnv));
@@ -561,19 +649,38 @@ function evalParamDefInScope(scope: LexScope, def: ParamDef, ovExpr?: Expr): voi
     rangeWidth = Math.abs(msb - lsb) + 1;
     paramLsb = lsb <= msb ? lsb : null;
     dims = [{ left: msb, right: lsb }];
+    rangeInfo = {
+      width: rangeWidth,
+      lsb: paramLsb ?? 0,
+      signed: def.enum ? def.enum.signed : !!def.signed,
+      twoState: def.enum ? def.enum.twoState : false,
+      dims,
+    };
   } else if (def.enum != null) {
     rangeWidth = def.enum.width;
     if (rangeWidth != null) dims = [{ left: rangeWidth - 1, right: 0 }];
   }
   const declSigned = def.enum ? def.enum.signed : !!def.signed;
   const twoState = def.enum ? def.enum.twoState : false;
-  const c: Constant =
-    ovExpr !== undefined
-      ? storeParam(ovExpr, new Map(), { rangeWidth, declSigned, twoState })
-      : storeParam(def.value, scope.paramEnv, { rangeWidth, declSigned, twoState });
-  scope.params.set(def.name, { c, lsb: paramLsb });
+  const rawExpr = ovExpr !== undefined ? ovExpr : def.value;
+  const evalEnv = ovExpr !== undefined ? emptyEnv : scope.paramEnv;
+  const expr =
+    rangeInfo && rawExpr.type === 'pattern'
+      ? lowerConstPackedPattern(rawExpr, rangeInfo, evalEnv)
+      : rawExpr;
+  const c: Constant = storeParam(expr, evalEnv, { rangeWidth, declSigned, twoState });
+  const finalDims = dims ?? [{ left: c.width - 1, right: 0 }];
+  const finalInfo: ResolvedTypeInfo = rangeInfo ?? {
+    width: c.width,
+    lsb: paramLsb ?? 0,
+    signed: c.signed,
+    twoState,
+    dims: finalDims,
+  };
+  scope.params.set(def.name, { c, lsb: paramLsb, typeInfo: finalInfo });
+  scope.types.set(def.name, finalInfo);
   scope.dims.set(def.name, {
-    dims: dims ?? [{ left: c.width - 1, right: 0 }],
+    dims: finalDims,
     unpacked: 0,
   });
 }
@@ -625,8 +732,10 @@ function resolveBaseInfoForDecl(
   opts: {
     kind: NetKind | IntKind | 'enum' | null;
     tname?: string;
+    dataType?: TypeSpec;
     signed?: boolean;
     range: Range | null;
+    packedDims?: Range[];
     enumSpec?: EnumTypeSpec;
   },
   declNames?: string[],
@@ -638,7 +747,22 @@ function resolveBaseInfoForDecl(
   netOrRegKind: 'wire' | 'reg' | 'logic' | 'bit' | null;
   hasExplicitRange: boolean;
   dims: DimBounds[];
+  typeInfo: ResolvedTypeInfo;
 } {
+  if (opts.dataType) {
+    const resolved = resolveTypeSpecInEnv(opts.dataType, scope.paramEnv);
+    if (resolved.width > 1024) throw new Error('signal widths > 1024 are not supported');
+    return {
+      width: resolved.width,
+      lsb: resolved.lsb,
+      signed: resolved.signed,
+      twoState: resolved.twoState,
+      netOrRegKind: resolved.twoState ? 'bit' : 'reg',
+      hasExplicitRange: resolved.width > 1 || resolved.lsb !== 0,
+      dims: resolved.dims,
+      typeInfo: resolved,
+    };
+  }
   if (opts.tname) {
     const found = findTypedef(scope, opts.tname);
     const builtin = !found ? builtinTypeInfo(opts.tname) : undefined;
@@ -648,7 +772,12 @@ function resolveBaseInfoForDecl(
       );
     }
     const resolved = resolveTypeSpecInEnv(
-      { t: 'ref', name: opts.tname, ...(opts.range ? { range: opts.range } : {}) },
+      {
+        t: 'ref',
+        name: opts.tname,
+        ...(opts.range ? { range: opts.range } : {}),
+        ...(opts.packedDims ? { packedDims: opts.packedDims } : {}),
+      },
       scope.paramEnv,
     );
     if (resolved.width > 1024) throw new Error('signal widths > 1024 are not supported');
@@ -658,8 +787,10 @@ function resolveBaseInfoForDecl(
       signed: resolved.signed,
       twoState: resolved.twoState,
       netOrRegKind: resolved.twoState ? 'bit' : 'reg',
-      hasExplicitRange: resolved.width > 1 || resolved.lsb !== 0 || !!opts.range,
+      hasExplicitRange:
+        resolved.width > 1 || resolved.lsb !== 0 || !!opts.range || !!opts.packedDims,
       dims: resolved.dims,
+      typeInfo: resolved,
     };
   }
   if (opts.kind === 'enum' && opts.enumSpec) {
@@ -671,34 +802,74 @@ function resolveBaseInfoForDecl(
       signed: resolved.signed,
       twoState: resolved.twoState,
       netOrRegKind: resolved.twoState ? 'bit' : 'reg',
-      hasExplicitRange: !!opts.enumSpec.base?.range,
+      hasExplicitRange: !!opts.enumSpec.base?.range || !!opts.enumSpec.base?.packedDims,
       dims: resolved.dims,
+      typeInfo: resolved,
     };
   }
   if (isIntKind(opts.kind)) {
     const p = intKindProps(opts.kind);
+    const signed = opts.signed ?? true;
+    const dims = [{ left: p.width - 1, right: 0 }];
     return {
       width: p.width,
       lsb: 0,
-      signed: opts.signed ?? true,
+      signed,
       twoState: p.twoState,
       netOrRegKind: 'reg',
       hasExplicitRange: false,
-      dims: [{ left: p.width - 1, right: 0 }],
+      dims,
+      typeInfo: {
+        width: p.width,
+        lsb: 0,
+        signed,
+        twoState: p.twoState,
+        dims,
+      },
+    };
+  }
+  if (opts.packedDims && opts.packedDims.length > 1) {
+    const effKind = (opts.kind ?? 'wire') as NetKind;
+    const resolved = resolveKindAndRange(
+      effKind,
+      !!opts.signed,
+      opts.range,
+      scope.paramEnv,
+      opts.packedDims,
+    );
+    if (resolved.width > 1024) throw new Error('signal widths > 1024 are not supported');
+    return {
+      width: resolved.width,
+      lsb: resolved.lsb,
+      signed: resolved.signed,
+      twoState: resolved.twoState,
+      netOrRegKind: opts.kind as 'wire' | 'reg' | 'logic' | 'bit' | null,
+      hasExplicitRange: true,
+      dims: resolved.dims,
+      typeInfo: resolved,
     };
   }
   const vec = vectorInScope(scope, opts.range);
   const twoState = opts.kind === 'bit';
+  const signed = !!opts.signed;
+  const dims = opts.range
+    ? [{ left: vec.lsb + vec.width - 1, right: vec.lsb }]
+    : [{ left: 0, right: 0 }];
   return {
     width: vec.width,
     lsb: vec.lsb,
-    signed: !!opts.signed,
+    signed,
     twoState,
     netOrRegKind: opts.kind as 'wire' | 'reg' | 'logic' | 'bit' | null,
     hasExplicitRange: !!opts.range,
-    dims: opts.range
-      ? [{ left: vec.lsb + vec.width - 1, right: vec.lsb }]
-      : [{ left: 0, right: 0 }],
+    dims,
+    typeInfo: {
+      width: vec.width,
+      lsb: vec.lsb,
+      signed,
+      twoState,
+      dims,
+    },
   };
 }
 
@@ -725,12 +896,9 @@ function instantiatePass1(
     if (p.isType) {
       const spec = typeOverrides.get(p.name) ?? p.defaultType!;
       modScope.typedefs.set(p.name, spec);
-      if (spec.t === 'enum') {
-        const enumDefs: ParamDef[] = [];
-        collectEnumDefs(spec, enumDefs);
-        for (const d of enumDefs) evalParamDefInScope(modScope, d);
-      }
+      evalEnumsFromTypeSpecInScope(modScope, spec);
     } else {
+      evalEnumsFromTypeSpecInScope(modScope, p.dataType);
       evalParamDefInScope(
         modScope,
         {
@@ -738,6 +906,7 @@ function instantiatePass1(
           value: p.value,
           overridable: true,
           range: p.range ?? null,
+          packedDims: p.packedDims,
           signed: p.signed,
           dataType: p.dataType,
         },
@@ -755,8 +924,10 @@ function instantiatePass1(
               ? typeOverrides.get(tp.name)!
               : tp.spec;
           modScope.typedefs.set(tp.name, spec);
+          evalEnumsFromTypeSpecInScope(modScope, spec);
         }
       } else {
+        evalEnumsFromTypeSpecInScope(modScope, item.dataType);
         for (const p of item.params) {
           evalParamDefInScope(
             modScope,
@@ -765,6 +936,7 @@ function instantiatePass1(
               value: p.value,
               overridable: item.kind === 'parameter',
               range: item.range,
+              packedDims: item.packedDims,
               signed: item.signed,
               dataType: item.dataType,
             },
@@ -774,15 +946,13 @@ function instantiatePass1(
       }
     } else if (item.type === 'typedef') {
       modScope.typedefs.set(item.name, item.base);
-      if (item.base.t === 'enum') {
-        const enumDefs: ParamDef[] = [];
-        collectEnumDefs(item.base, enumDefs);
-        for (const d of enumDefs) evalParamDefInScope(modScope, d);
+      evalEnumsFromTypeSpecInScope(modScope, item.base);
+    } else if (item.type === 'decl') {
+      if (item.kind === 'enum' && item.enum) {
+        evalEnumsFromTypeSpecInScope(modScope, item.enum);
+      } else if (item.dataType) {
+        evalEnumsFromTypeSpecInScope(modScope, item.dataType);
       }
-    } else if (item.type === 'decl' && item.kind === 'enum' && item.enum) {
-      const enumDefs: ParamDef[] = [];
-      collectEnumDefs(item.enum, enumDefs);
-      for (const d of enumDefs) evalParamDefInScope(modScope, d);
     }
   }
 
@@ -790,13 +960,18 @@ function instantiatePass1(
   let prevAnsi: (typeof mod.ports)[number] | null = null;
   for (const p of mod.ports) {
     const eff = p.type === 'ansi' ? p : prevAnsi;
-    if (p.type === 'ansi') prevAnsi = p;
+    if (p.type === 'ansi') {
+      prevAnsi = p;
+      evalEnumsFromTypeSpecInScope(modScope, p.dataType);
+    }
     if (eff && eff.type === 'ansi') {
       const info = resolveBaseInfoForDecl(modScope, {
         kind: eff.kind,
         tname: eff.tname,
+        dataType: eff.dataType,
         signed: eff.signed,
         range: eff.range,
+        packedDims: eff.packedDims,
       });
       declareInScope(
         modScope,
@@ -809,6 +984,7 @@ function instantiatePass1(
         info.signed,
         info.twoState,
         info.dims,
+        info.typeInfo,
       );
     } else {
       declareInScope(modScope, out, p.name, null, null, false, SCALAR);
@@ -833,7 +1009,14 @@ function instantiatePass1(
     const dir = sig?.dir;
     if (!dir) throw new Error(`port ${name} of ${mod.name} has no direction`);
     const hasDefault = !!(p.type === 'ansi' && p.init);
-    return { name, dir, flat, ...(hasDefault ? { hasDefault: true } : {}) };
+    const typeInfo = modScope.types.get(name);
+    return {
+      name,
+      dir,
+      flat,
+      ...(hasDefault ? { hasDefault: true } : {}),
+      ...(typeInfo ? { typeInfo } : {}),
+    };
   });
 
   return { scope: modScope, ports };
@@ -845,8 +1028,10 @@ function elaborateDeclPass1(item: Decl, scope: LexScope, out: Design): void {
     {
       kind: item.kind,
       tname: item.tname,
+      dataType: item.dataType,
       signed: item.signed,
       range: item.range,
+      packedDims: item.packedDims,
       enumSpec: item.enum,
     },
     item.names,
@@ -883,7 +1068,19 @@ function elaborateDeclPass1(item: Decl, scope: LexScope, out: Design): void {
         data: new Uint32Array(size0 * size1 * Math.ceil(w / 32)),
         listeners: [],
       });
-      scope.names.set(n, { kind: 'mem2d', flat, base0, size0, base1, size1 });
+      scope.names.set(n, {
+        kind: 'mem2d',
+        flat,
+        base0,
+        size0,
+        base1,
+        size1,
+        left0: a0,
+        right0: b0,
+        left1: a1,
+        right1: b1,
+      });
+      scope.types.set(n, info.typeInfo);
       scope.dims.set(n, {
         dims: [{ left: a0, right: b0 }, { left: a1, right: b1 }, ...info.dims],
         unpacked: 2,
@@ -905,7 +1102,8 @@ function elaborateDeclPass1(item: Decl, scope: LexScope, out: Design): void {
         data: new Uint32Array(size * Math.ceil(w / 32)),
         listeners: [],
       });
-      scope.names.set(n, { kind: 'mem', flat });
+      scope.names.set(n, { kind: 'mem', flat, left: a, right: b });
+      scope.types.set(n, info.typeInfo);
       scope.dims.set(n, {
         dims: [{ left: a, right: b }, ...info.dims],
         unpacked: 1,
@@ -922,6 +1120,7 @@ function elaborateDeclPass1(item: Decl, scope: LexScope, out: Design): void {
         info.signed,
         info.twoState,
         info.dims,
+        info.typeInfo,
       );
     }
   });
@@ -929,7 +1128,8 @@ function elaborateDeclPass1(item: Decl, scope: LexScope, out: Design): void {
   for (const di of item.inits ?? []) {
     if (di.init) {
       const isWire =
-        item.kind === 'wire' || (item.kind === null && !item.tname && item.dir !== 'output');
+        item.kind === 'wire' ||
+        (item.kind === null && !item.tname && !item.dataType && item.dir !== 'output');
       scope.actions.push({ kind: 'declInit', name: di.name, isWire, expr: di.init });
     }
   }
@@ -939,14 +1139,19 @@ function elaborateBlockLocalItemPass1(item: BlockDeclItem, scope: LexScope, out:
   switch (item.type) {
     case 'paramdecl':
       if (item.isType && item.typeParams) {
-        for (const tp of item.typeParams) scope.typedefs.set(tp.name, tp.spec);
+        for (const tp of item.typeParams) {
+          scope.typedefs.set(tp.name, tp.spec);
+          evalEnumsFromTypeSpecInScope(scope, tp.spec);
+        }
       } else {
+        evalEnumsFromTypeSpecInScope(scope, item.dataType);
         for (const p of item.params) {
           evalParamDefInScope(scope, {
             name: p.name,
             value: p.value,
             overridable: false,
             range: item.range,
+            packedDims: item.packedDims,
             signed: item.signed,
             dataType: item.dataType,
           });
@@ -955,11 +1160,7 @@ function elaborateBlockLocalItemPass1(item: BlockDeclItem, scope: LexScope, out:
       break;
     case 'typedef':
       scope.typedefs.set(item.name, item.base);
-      if (item.base.t === 'enum') {
-        const enumDefs: ParamDef[] = [];
-        collectEnumDefs(item.base, enumDefs);
-        for (const d of enumDefs) evalParamDefInScope(scope, d);
-      }
+      evalEnumsFromTypeSpecInScope(scope, item.base);
       break;
     case 'typeddecl':
       elaborateDeclPass1(
@@ -968,7 +1169,8 @@ function elaborateBlockLocalItemPass1(item: BlockDeclItem, scope: LexScope, out:
           dir: null,
           kind: null,
           tname: item.tname,
-          range: null,
+          range: item.range ?? null,
+          packedDims: item.packedDims,
           names: item.names,
           inits: item.inits,
           dims: item.dims,
@@ -980,9 +1182,9 @@ function elaborateBlockLocalItemPass1(item: BlockDeclItem, scope: LexScope, out:
       break;
     case 'decl':
       if (item.kind === 'enum' && item.enum) {
-        const enumDefs: ParamDef[] = [];
-        collectEnumDefs(item.enum, enumDefs);
-        for (const d of enumDefs) evalParamDefInScope(scope, d);
+        evalEnumsFromTypeSpecInScope(scope, item.enum);
+      } else if (item.dataType) {
+        evalEnumsFromTypeSpecInScope(scope, item.dataType);
       }
       elaborateDeclPass1(item, scope, out);
       break;
@@ -1052,6 +1254,33 @@ function resolveTypeOverrideInCaller(c: Conn, callerScope: LexScope, instLoc?: L
     return substConstTypeSpec({ t: 'ref', name: c.expr.name }, callerScope.paramEnv);
   }
   throw errWithLoc(`type parameter override requires a type specification`, instLoc);
+}
+
+function resolveSubroutinePortType(
+  scope: LexScope,
+  opts: {
+    dataType?: TypeSpec;
+    range: Range | null;
+    packedDims?: Range[];
+    signed?: boolean;
+  },
+): ResolvedTypeInfo {
+  if (opts.dataType) {
+    return resolveTypeSpecInEnv(opts.dataType, scope.paramEnv);
+  }
+  if (opts.packedDims && opts.packedDims.length > 1) {
+    return resolveKindAndRange('reg', !!opts.signed, opts.range, scope.paramEnv, opts.packedDims);
+  }
+  const vec = vectorInScope(scope, opts.range);
+  return {
+    width: vec.width,
+    lsb: vec.lsb,
+    signed: !!opts.signed,
+    twoState: false,
+    dims: opts.range
+      ? [{ left: vec.lsb + vec.width - 1, right: vec.lsb }]
+      : [{ left: 0, right: 0 }],
+  };
 }
 
 function elaborateItemsPass1(
@@ -1141,14 +1370,19 @@ function elaborateItemsPass1(
       case 'paramdecl': {
         if (!skipModuleTopParams) {
           if (item.isType && item.typeParams) {
-            for (const tp of item.typeParams) scope.typedefs.set(tp.name, tp.spec);
+            for (const tp of item.typeParams) {
+              scope.typedefs.set(tp.name, tp.spec);
+              evalEnumsFromTypeSpecInScope(scope, tp.spec);
+            }
           } else {
+            evalEnumsFromTypeSpecInScope(scope, item.dataType);
             for (const p of item.params) {
               evalParamDefInScope(scope, {
                 name: p.name,
                 value: p.value,
                 overridable: false,
                 range: item.range,
+                packedDims: item.packedDims,
                 signed: item.signed,
                 dataType: item.dataType,
               });
@@ -1161,11 +1395,7 @@ function elaborateItemsPass1(
       case 'typedef': {
         if (!skipModuleTopParams) {
           scope.typedefs.set(item.name, item.base);
-          if (item.base.t === 'enum') {
-            const enumDefs: ParamDef[] = [];
-            collectEnumDefs(item.base, enumDefs);
-            for (const d of enumDefs) evalParamDefInScope(scope, d);
-          }
+          evalEnumsFromTypeSpecInScope(scope, item.base);
         }
         break;
       }
@@ -1177,7 +1407,8 @@ function elaborateItemsPass1(
             dir: null,
             kind: null,
             tname: item.tname,
-            range: null,
+            range: item.range ?? null,
+            packedDims: item.packedDims,
             names: item.names,
             inits: item.inits,
             dims: item.dims,
@@ -1190,10 +1421,12 @@ function elaborateItemsPass1(
       }
 
       case 'decl': {
-        if (item.kind === 'enum' && item.enum && !skipModuleTopParams) {
-          const enumDefs: ParamDef[] = [];
-          collectEnumDefs(item.enum, enumDefs);
-          for (const d of enumDefs) evalParamDefInScope(scope, d);
+        if (!skipModuleTopParams) {
+          if (item.kind === 'enum' && item.enum) {
+            evalEnumsFromTypeSpecInScope(scope, item.enum);
+          } else if (item.dataType) {
+            evalEnumsFromTypeSpecInScope(scope, item.dataType);
+          }
         }
         elaborateDeclPass1(item, scope, out);
         break;
@@ -1202,37 +1435,39 @@ function elaborateItemsPass1(
       case 'function': {
         const flat = flatName(scope.path, item.name);
         scope.names.set(item.name, { kind: 'fn', flat });
-        const retInfo = item.isVoid
+        evalEnumsFromTypeSpecInScope(scope, item.retType);
+        for (const inp of item.inputs) evalEnumsFromTypeSpecInScope(scope, inp.dataType);
+        const retInfo: ResolvedTypeInfo = item.isVoid
           ? { width: 1, lsb: 0, signed: false, twoState: true, dims: [] }
-          : item.retType
-            ? resolveTypeSpecInEnv(item.retType, scope.paramEnv)
-            : {
-                ...vectorInScope(scope, item.range),
-                signed: !!item.signed,
-                twoState: false,
-                dims: [],
-              };
+          : resolveSubroutinePortType(scope, {
+              dataType: item.retType,
+              range: item.range,
+              packedDims: item.packedDims,
+              signed: item.signed,
+            });
         if (retInfo.width > 1024) throw new Error('signal widths > 1024 are not supported');
         const result = {
           width: retInfo.width,
           lsb: retInfo.lsb,
           ...(retInfo.signed ? { signed: true } : {}),
           ...(retInfo.twoState ? { twoState: true } : {}),
+          typeInfo: retInfo,
         };
         const inputEntries = item.inputs.map((inp) => {
-          const inpInfo = inp.dataType
-            ? resolveTypeSpecInEnv(inp.dataType, scope.paramEnv)
-            : {
-                ...vectorInScope(scope, inp.range),
-                signed: !!inp.signed,
-                twoState: false,
-              };
+          const inpInfo = resolveSubroutinePortType(scope, {
+            dataType: inp.dataType,
+            range: inp.range,
+            packedDims: inp.packedDims,
+            signed: inp.signed,
+          });
+          if (inpInfo.width > 1024) throw new Error('signal widths > 1024 are not supported');
           return {
             name: inp.name,
             width: inpInfo.width,
             lsb: inpInfo.lsb,
             ...(inpInfo.signed ? { signed: true } : {}),
             ...(inpInfo.twoState ? { twoState: true } : {}),
+            typeInfo: inpInfo,
             ...(inp.defaultExpr ? { rawDefault: inp.defaultExpr } : {}),
           };
         });
@@ -1244,6 +1479,7 @@ function elaborateItemsPass1(
               lsb: e.lsb,
               ...(e.signed ? { signed: true } : {}),
               ...(e.twoState ? { twoState: true } : {}),
+              typeInfo: e.typeInfo,
             },
           ]),
         );
@@ -1254,11 +1490,13 @@ function elaborateItemsPass1(
           width: result.width,
           ...(result.signed ? { signed: true } : {}),
           ...(result.twoState ? { twoState: true } : {}),
+          ...(!item.isVoid ? { retTypeInfo: retInfo } : {}),
           inputs: inputEntries.map((e) => ({
             name: e.name,
             width: e.width,
             ...(e.signed ? { signed: true } : {}),
             ...(e.twoState ? { twoState: true } : {}),
+            typeInfo: e.typeInfo,
             ...(e.rawDefault ? { rawDefault: e.rawDefault } : {}),
           })),
           body: { type: 'block', stmts: [] },
@@ -1286,35 +1524,26 @@ function elaborateItemsPass1(
               `default argument value is only supported on input task ports: ${p.name}`,
             );
           }
-          const pInfo = p.dataType
-            ? resolveTypeSpecInEnv(p.dataType, scope.paramEnv)
-            : {
-                ...vectorInScope(scope, p.range),
-                signed: !!p.signed,
-                twoState: false,
-                dims: p.range
-                  ? [
-                      {
-                        left:
-                          vectorInScope(scope, p.range).lsb +
-                          vectorInScope(scope, p.range).width -
-                          1,
-                        right: vectorInScope(scope, p.range).lsb,
-                      },
-                    ]
-                  : [{ left: 0, right: 0 }],
-              };
+          evalEnumsFromTypeSpecInScope(taskScope, p.dataType);
+          const pInfo = resolveSubroutinePortType(taskScope, {
+            dataType: p.dataType,
+            range: p.range,
+            packedDims: p.packedDims,
+            signed: p.signed,
+          });
+          if (pInfo.width > 1024) throw new Error('signal widths > 1024 are not supported');
           declareInScope(
             taskScope,
             out,
             p.name,
             null,
             'reg',
-            !!p.range || pInfo.width > 1 || pInfo.lsb !== 0,
+            !!p.range || !!p.packedDims || pInfo.width > 1 || pInfo.lsb !== 0,
             { width: pInfo.width, lsb: pInfo.lsb },
             pInfo.signed,
             pInfo.twoState,
             pInfo.dims,
+            pInfo,
           );
           ports.push({
             name: p.name,
@@ -1322,6 +1551,7 @@ function elaborateItemsPass1(
             flat: flatName(flat, p.name),
             width: pInfo.width,
             ...(pInfo.signed ? { signed: true } : {}),
+            typeInfo: pInfo,
             ...(p.defaultExpr ? { rawDefault: p.defaultExpr } : {}),
           });
         }
@@ -1412,10 +1642,17 @@ function elaborateItemsPass1(
 }
 
 type ResolvedRef =
-  | { kind: 'local'; flat: string; lsb: number }
-  | { kind: 'param'; entry: ParamEntry }
-  | { kind: 'sig'; flat: string; lsb: number; dims?: ResolvedDimsInfo }
-  | { kind: 'mem'; flat: string; dims?: ResolvedDimsInfo }
+  | { kind: 'local'; flat: string; lsb: number; typeInfo?: ResolvedTypeInfo }
+  | { kind: 'param'; entry: ParamEntry; flatHint: string }
+  | { kind: 'sig'; flat: string; lsb: number; dims?: ResolvedDimsInfo; typeInfo?: ResolvedTypeInfo }
+  | {
+      kind: 'mem';
+      flat: string;
+      left: number;
+      right: number;
+      dims?: ResolvedDimsInfo;
+      typeInfo?: ResolvedTypeInfo;
+    }
   | { kind: 'fn'; flat: string }
   | { kind: 'task'; flat: string }
   | {
@@ -1425,17 +1662,175 @@ type ResolvedRef =
       size0: number;
       base1: number;
       size1: number;
+      left0: number;
+      right0: number;
+      left1: number;
+      right1: number;
       dims?: ResolvedDimsInfo;
+      typeInfo?: ResolvedTypeInfo;
     };
+
+type ProjOp = { kind: 'member'; field: string } | { kind: 'sel'; sel: Select };
 
 interface RefLike {
   name: string;
   path?: HierSeg[];
+  steps?: HierStep[];
+  sel?: Select | null;
+  sels?: Select[] | null;
+}
+
+function toChainSteps(ref: RefLike): HierStep[] {
+  if (ref.steps && ref.steps.length > 0) return ref.steps;
+  const leafSels = ref.sels ? [...ref.sels] : ref.sel ? [ref.sel] : [];
+  if (ref.path && ref.path.length >= 2) {
+    return ref.path.map((seg, i) => ({
+      name: seg.name,
+      sels:
+        i === ref.path!.length - 1
+          ? leafSels
+          : seg.idx !== null
+            ? [{ type: 'bit' as const, idx: seg.idx }]
+            : [],
+    }));
+  }
+  if (ref.name.includes('.')) {
+    const parts = ref.name.split('.');
+    return parts.map((p, i) => ({
+      name: p,
+      sels: i === parts.length - 1 ? leafSels : [],
+    }));
+  }
+  return [{ name: ref.name, sels: leafSels }];
+}
+
+function stepsToOps(firstSels: Select[], restSteps: HierStep[]): ProjOp[] {
+  const ops: ProjOp[] = firstSels.map((sel) => ({ kind: 'sel', sel }));
+  for (const st of restSteps) {
+    ops.push({ kind: 'member', field: st.name });
+    for (const sel of st.sels) ops.push({ kind: 'sel', sel });
+  }
+  return ops;
+}
+
+function scopeEntryToRef(owner: LexScope, leaf: string): ResolvedRef | null {
+  const p = owner.params.get(leaf);
+  if (p) return { kind: 'param', entry: p, flatHint: flatName(owner.path, leaf) };
+  const ent = owner.names.get(leaf);
+  if (!ent) return null;
+  const dims = owner.dims.get(leaf);
+  const typeInfo = owner.types.get(leaf);
+  if (ent.kind === 'sig') return { ...ent, lsb: owner.lsb.get(leaf) ?? 0, dims, typeInfo };
+  if (ent.kind === 'mem' || ent.kind === 'mem2d') return { ...ent, dims, typeInfo };
+  return ent;
+}
+
+function stepToScopeKey(
+  evalScope: LexScope,
+  step: HierStep,
+  rawLabel: string,
+): { key: string; formatted: string } {
+  if (step.sels.length === 0) return { key: step.name, formatted: step.name };
+  if (step.sels.length === 1 && step.sels[0].type === 'bit') {
+    let idx: number;
+    try {
+      idx = constPosition(evalConstant(step.sels[0].idx, evalScope.paramEnv));
+    } catch {
+      throw new Error('non-constant hierarchical scope index in ' + rawLabel);
+    }
+    const seg = `${step.name}[${idx}]`;
+    return { key: seg, formatted: seg };
+  }
+  throw new Error('unknown hierarchical reference: ' + rawLabel);
+}
+
+function formatHierLabel(evalScope: LexScope, steps: HierStep[], rawLabel: string): string {
+  const parts: string[] = [];
+  for (let i = 0; i < steps.length; i++) {
+    const st = steps[i];
+    if (i < steps.length - 1 && st.sels.length === 1 && st.sels[0].type === 'bit') {
+      const { formatted } = stepToScopeKey(evalScope, st, rawLabel);
+      parts.push(formatted);
+    } else {
+      parts.push(st.name);
+    }
+  }
+  return parts.join('.');
+}
+
+function resolveHierarchicalChain(
+  curScope: LexScope,
+  rootScope: LexScope,
+  steps: HierStep[],
+  rawLabel: string,
+): { base: ResolvedRef; ops: ProjOp[] } {
+  const firstStep = steps[0];
+  const { key: key0 } = stepToScopeKey(curScope, firstStep, rawLabel);
+  let target: LexScope | undefined;
+
+  for (let s: LexScope | null = curScope; s !== null; s = s.lexicalParent) {
+    const found = s.children.get(key0);
+    if (found) {
+      target = found;
+      break;
+    }
+  }
+
+  if (!target && firstStep.sels.length === 0) {
+    const encMod = enclosingModuleScope(curScope);
+    if (encMod.modName === firstStep.name) target = encMod;
+    else if (rootScope.modName === firstStep.name) target = rootScope;
+  }
+
+  if (!target) {
+    throw new Error(
+      'unknown hierarchical reference: ' + formatHierLabel(curScope, steps, rawLabel),
+    );
+  }
+
+  let cur: LexScope = target;
+  for (let i = 1; i < steps.length; i++) {
+    const step = steps[i];
+    if (i < steps.length - 1) {
+      // Check if `step` names a child scope inside `cur` before checking member fields.
+      if (step.sels.length === 0) {
+        const nextChild = cur.children.get(step.name);
+        if (nextChild) {
+          cur = nextChild;
+          continue;
+        }
+      } else if (step.sels.length === 1 && step.sels[0].type === 'bit') {
+        if (!cur.params.has(step.name) && !cur.names.has(step.name)) {
+          const { key } = stepToScopeKey(curScope, step, rawLabel);
+          const nextChild = cur.children.get(key);
+          if (!nextChild) {
+            throw new Error(
+              'unknown hierarchical reference: ' + formatHierLabel(curScope, steps, rawLabel),
+            );
+          }
+          cur = nextChild;
+          continue;
+        }
+      }
+    }
+    const found = scopeEntryToRef(cur, step.name);
+    if (found) {
+      return {
+        base: found,
+        ops: stepsToOps(step.sels, steps.slice(i + 1)),
+      };
+    }
+    throw new Error(
+      'unknown hierarchical reference: ' + formatHierLabel(curScope, steps, rawLabel),
+    );
+  }
+
+  throw new Error('unknown hierarchical reference: ' + formatHierLabel(curScope, steps, rawLabel));
 }
 
 function splitHierRef(
   scope: LexScope,
-  ref: RefLike,
+  ref: { name: string; path?: HierSeg[] },
 ): { prefix: string[]; leaf: string; label: string } | null {
   if (ref.path && ref.path.length >= 2) {
     const prefix: string[] = [];
@@ -1500,15 +1895,8 @@ function resolveHierarchical(
     cur = next;
   }
 
-  const p = cur.params.get(leaf);
-  if (p) return { kind: 'param', entry: p };
-  const ent = cur.names.get(leaf);
-  if (ent) {
-    const dims = cur.dims.get(leaf);
-    if (ent.kind === 'sig') return { ...ent, lsb: cur.lsb.get(leaf) ?? 0, dims };
-    if (ent.kind === 'mem' || ent.kind === 'mem2d') return { ...ent, dims };
-    return ent;
-  }
+  const found = scopeEntryToRef(cur, leaf);
+  if (found) return found;
   throw new Error('unknown hierarchical reference: ' + label);
 }
 
@@ -1566,6 +1954,12 @@ function cloneRtExpr(e: RtExpr): RtExpr {
         count: cloneRtExpr(e.count) as Expr,
         parts: e.parts.map((p) => cloneRtExpr(p) as Expr),
       });
+    case 'pattern':
+      return scrub({
+        type: 'pattern',
+        ...(e.repeat ? { repeat: cloneRtExpr(e.repeat) as Expr } : {}),
+        items: e.items.map((it) => cloneRtExpr(it) as Expr),
+      });
     case 'call':
       return scrub({
         type: 'call',
@@ -1580,6 +1974,10 @@ function cloneRtExpr(e: RtExpr): RtExpr {
   }
 }
 
+function isPlain1DType(info: ResolvedTypeInfo | undefined): boolean {
+  return !info || (!info.aggregate && !info.elem);
+}
+
 function elaboratePass2(
   scope: LexScope,
   rootScope: LexScope,
@@ -1587,30 +1985,71 @@ function elaboratePass2(
   procBlockScopes: WeakMap<Block, LexScope>,
   defaultsOnly = false,
 ): void {
+  let synthSeq = 0;
+  const paramConstWireCache = new Map<string, string>();
+
   const implicitDeclare = (curScope: LexScope, name: string): string => {
     declareInScope(curScope, out, name, null, 'wire', false, SCALAR);
     return curScope.names.get(name)!.flat;
   };
 
-  const resolveIn = (curScope: LexScope, ref: RefLike, locals?: Locals): ResolvedRef => {
-    if (!ref.path && !ref.name.includes('.')) {
-      const local = locals?.get(ref.name);
-      if (local) return { kind: 'local', flat: local.slot ?? ref.name, lsb: local.lsb };
+  const tryResolveChain = (
+    curScope: LexScope,
+    ref: RefLike,
+    locals?: Locals,
+    allowImplicit = false,
+  ): { base: ResolvedRef; ops: ProjOp[] } | null => {
+    const steps = toChainSteps(ref);
+    const first = steps[0];
+    const local = locals?.get(first.name);
+    if (local) {
+      return {
+        base: {
+          kind: 'local',
+          flat: local.slot ?? first.name,
+          lsb: local.lsb,
+          typeInfo: local.typeInfo,
+        },
+        ops: stepsToOps(first.sels, steps.slice(1)),
+      };
+    }
+
+    if (steps.length === 1) {
       for (let s: LexScope | null = curScope; s !== null; s = s.lexicalParent) {
-        const p = s.params.get(ref.name);
-        if (p) return { kind: 'param', entry: p };
-        const ent = s.names.get(ref.name);
-        if (ent) {
-          const dims = s.dims.get(ref.name);
-          if (ent.kind === 'sig') return { ...ent, lsb: s.lsb.get(ref.name) ?? 0, dims };
-          if (ent.kind === 'mem' || ent.kind === 'mem2d') return { ...ent, dims };
-          return ent;
+        const found = scopeEntryToRef(s, first.name);
+        if (found) {
+          return { base: found, ops: stepsToOps(first.sels, []) };
         }
       }
-      return { kind: 'sig', flat: implicitDeclare(curScope, ref.name), lsb: 0 };
+      if (!allowImplicit) return null;
+      const flat = implicitDeclare(curScope, first.name);
+      return {
+        base: { kind: 'sig', flat, lsb: 0, typeInfo: SCALAR_TYPE },
+        ops: stepsToOps(first.sels, []),
+      };
     }
-    const hier = splitHierRef(curScope, ref)!;
-    return resolveHierarchical(curScope, rootScope, hier.prefix, hier.leaf, hier.label);
+
+    // Multi-step chain: check whether `first.name` resolves to a lexical variable/param
+    // (before any child scope of the same name) or to a hierarchical scope path.
+    for (let s: LexScope | null = curScope; s !== null; s = s.lexicalParent) {
+      if (first.sels.length === 0 && s.children.has(first.name)) {
+        return resolveHierarchicalChain(curScope, rootScope, steps, ref.name);
+      }
+      const found = scopeEntryToRef(s, first.name);
+      if (found) {
+        return { base: found, ops: stepsToOps(first.sels, steps.slice(1)) };
+      }
+    }
+
+    return resolveHierarchicalChain(curScope, rootScope, steps, ref.name);
+  };
+
+  const resolveChain = (
+    curScope: LexScope,
+    ref: RefLike,
+    locals?: Locals,
+  ): { base: ResolvedRef; ops: ProjOp[] } => {
+    return tryResolveChain(curScope, ref, locals, true)!;
   };
 
   const tryResolveExistingIn = (
@@ -1618,27 +2057,15 @@ function elaboratePass2(
     ref: RefLike,
     locals?: Locals,
   ): ResolvedRef | null => {
-    if (!ref.path && !ref.name.includes('.')) {
-      const local = locals?.get(ref.name);
-      if (local) return { kind: 'local', flat: local.slot ?? ref.name, lsb: local.lsb };
-      for (let s: LexScope | null = curScope; s !== null; s = s.lexicalParent) {
-        const p = s.params.get(ref.name);
-        if (p) return { kind: 'param', entry: p };
-        const ent = s.names.get(ref.name);
-        if (ent) {
-          const dims = s.dims.get(ref.name);
-          if (ent.kind === 'sig') return { ...ent, lsb: s.lsb.get(ref.name) ?? 0, dims };
-          if (ent.kind === 'mem' || ent.kind === 'mem2d') return { ...ent, dims };
-          return ent;
-        }
-      }
-      return null;
-    }
-    const hier = splitHierRef(curScope, ref)!;
-    return resolveHierarchical(curScope, rootScope, hier.prefix, hier.leaf, hier.label);
+    const res = tryResolveChain(curScope, ref, locals, false);
+    if (!res || res.ops.length > 0) return null;
+    return res.base;
   };
 
-  const resolveFn = (curScope: LexScope, ref: RefLike): { kind: 'fn'; flat: string } => {
+  const resolveFn = (
+    curScope: LexScope,
+    ref: { name: string; path?: HierSeg[] },
+  ): { kind: 'fn'; flat: string } => {
     const hier = splitHierRef(curScope, ref);
     if (hier) {
       const r = resolveHierarchical(curScope, rootScope, hier.prefix, hier.leaf, hier.label);
@@ -1658,7 +2085,7 @@ function elaboratePass2(
 
   const resolveRoutine = (
     curScope: LexScope,
-    ref: RefLike,
+    ref: { name: string; path?: HierSeg[] },
     voidCast?: boolean,
   ): { kind: 'fn' | 'task'; flat: string } => {
     const hier = splitHierRef(curScope, ref);
@@ -1679,8 +2106,10 @@ function elaboratePass2(
   };
 
   const exprToLValue = (e: Expr): LValue | null => {
-    if (e.type === 'id') return { name: e.name, path: e.path, sel: null };
-    if (e.type === 'sel') return { name: e.name, path: e.path, sel: e.sel, sels: e.sels };
+    if (e.type === 'id') return { name: e.name, path: e.path, steps: e.steps, sel: null };
+    if (e.type === 'sel') {
+      return { name: e.name, path: e.path, steps: e.steps, sel: e.sel, sels: e.sels };
+    }
     if (e.type === 'concat') {
       const parts: LValue[] = [];
       for (const p of e.parts) {
@@ -1742,7 +2171,7 @@ function elaboratePass2(
     return 'lsb' in r ? r.lsb : 0;
   }
 
-  function cloneSelIn(curScope: LexScope, sel: Select, lsb0: number, locals?: Locals): any {
+  function cloneSelIn(curScope: LexScope, sel: Select, lsb0: number, locals?: Locals): Select {
     if (sel.type === 'bit') return { type: 'bit', idx: indexAt(curScope, sel.idx, lsb0, locals) };
     if (sel.type === 'part') {
       const msb = indexAt(curScope, sel.msb, lsb0, locals);
@@ -1766,28 +2195,304 @@ function elaboratePass2(
     });
   }
 
-  function resolveDimsForTarget(curScope: LexScope, arg: Expr, locals?: Locals): ResolvedDimsInfo {
-    if (arg.type === 'id') {
-      const r = tryResolveExistingIn(curScope, arg, locals);
-      if (r) {
-        if (r.kind === 'local') {
-          const loc = locals!.get(arg.name)!;
-          return { dims: [{ left: loc.lsb + loc.width - 1, right: loc.lsb }], unpacked: 0 };
+  interface PackedProjection {
+    constOffset: number;
+    dynOffsets: Expr[];
+    resultType: ResolvedTypeInfo;
+  }
+
+  function projectPackedOps(
+    curScope: LexScope,
+    baseType: ResolvedTypeInfo,
+    ops: ProjOp[],
+    rawName: string,
+    locals?: Locals,
+  ): PackedProjection {
+    let curType = baseType;
+    let constOffset = 0;
+    let invalidConst = false;
+    const dynOffsets: Expr[] = [];
+
+    for (let k = 0; k < ops.length; k++) {
+      const op = ops[k];
+      if (op.kind === 'member') {
+        if (!curType.aggregate || !curType.fields) {
+          throw new Error(`member select '.${op.field}' on non-struct/union in '${rawName}'`);
         }
-        if (r.kind === 'param') {
-          const lsb = r.entry.lsb ?? 0;
-          return { dims: [{ left: lsb + r.entry.c.width - 1, right: lsb }], unpacked: 0 };
+        const f = curType.fields.find((x) => x.name === op.field);
+        if (!f) {
+          throw new Error(`unknown member '${op.field}' on '${rawName}'`);
         }
-        if ((r.kind === 'sig' || r.kind === 'mem' || r.kind === 'mem2d') && r.dims) {
-          return r.dims;
+        constOffset += f.lsbOffset;
+        curType = f.type;
+        continue;
+      }
+
+      const sel = op.sel;
+      if (curType.elem) {
+        const d = curType.dims[0];
+        const elem = curType.elem;
+        const elemW = elem.width;
+        const minB = Math.min(d.left, d.right);
+        const maxB = Math.max(d.left, d.right);
+        if (sel.type === 'bit') {
+          if (d.left >= d.right) {
+            const reb = indexAt(curScope, sel.idx, d.right, locals);
+            if (isConstNode(reb)) {
+              const eIdx = constPos(reb);
+              const rawIdx = eIdx + d.right;
+              if (rawIdx < minB || rawIdx > maxB) invalidConst = true;
+              else constOffset += eIdx * elemW;
+            } else {
+              dynOffsets.push(
+                elemW === 1 ? reb : { type: 'bin', op: '*', l: reb, r: numNode(elemW) },
+              );
+            }
+          } else {
+            const idxCloned = cloneExprIn(curScope, sel.idx, locals) as Expr;
+            if (isConstNode(idxCloned)) {
+              const rawIdx = constPos(idxCloned);
+              if (rawIdx < minB || rawIdx > maxB) invalidConst = true;
+              else constOffset += (d.right - rawIdx) * elemW;
+            } else {
+              const reb: Expr = { type: 'bin', op: '-', l: numNode(d.right), r: idxCloned };
+              dynOffsets.push(
+                elemW === 1 ? reb : { type: 'bin', op: '*', l: reb, r: numNode(elemW) },
+              );
+            }
+          }
+          curType = elem;
+          continue;
         }
-        if (r.kind === 'sig') {
-          const sig = out.signals.get(r.flat)!;
-          const lsb = sig.lsb ?? 0;
-          return { dims: [{ left: lsb + sig.width - 1, right: lsb }], unpacked: 0 };
+
+        if (k < ops.length - 1) throw new Error(`too many selects on ${rawName}`);
+        if (sel.type === 'part') {
+          const msb = constAt(curScope, sel.msb);
+          const lsb = constAt(curScope, sel.lsb);
+          let count: number;
+          let loElem: number;
+          if (d.left >= d.right) {
+            if (msb < lsb) throw new Error('part-select bounds are reversed');
+            count = msb - lsb + 1;
+            loElem = lsb - d.right;
+            if (lsb < minB || msb > maxB) invalidConst = true;
+          } else {
+            if (msb > lsb) throw new Error('part-select bounds are reversed');
+            count = lsb - msb + 1;
+            loElem = d.right - lsb;
+            if (msb < minB || lsb > maxB) invalidConst = true;
+          }
+          constOffset += loElem * elemW;
+          curType = {
+            width: count * elemW,
+            lsb: 0,
+            signed: false,
+            twoState: curType.twoState,
+            dims: [{ left: msb, right: lsb }, ...elem.dims],
+            elem,
+          };
+          continue;
+        }
+
+        const count = constAt(curScope, sel.width);
+        if (!Number.isInteger(count) || count < 1) {
+          throw new Error('invalid part-select width: ' + count);
+        }
+        let elemIdxExpr: Expr;
+        if (d.left >= d.right) {
+          const off = sel.type === 'plus' ? d.right : d.right + count - 1;
+          elemIdxExpr = indexAt(curScope, sel.base, off, locals);
+        } else {
+          const hiOff = sel.type === 'plus' ? d.right - count + 1 : d.right;
+          const baseCloned = cloneExprIn(curScope, sel.base, locals) as Expr;
+          elemIdxExpr = isConstNode(baseCloned)
+            ? numNode(hiOff - constPos(baseCloned))
+            : { type: 'bin', op: '-', l: numNode(hiOff), r: baseCloned };
+        }
+        if (isConstNode(elemIdxExpr)) {
+          const eIdx = constPos(elemIdxExpr);
+          if (eIdx < 0 || eIdx + count > maxB - minB + 1) invalidConst = true;
+          else constOffset += eIdx * elemW;
+        } else {
+          dynOffsets.push(
+            elemW === 1 ? elemIdxExpr : { type: 'bin', op: '*', l: elemIdxExpr, r: numNode(elemW) },
+          );
+        }
+        curType = {
+          width: count * elemW,
+          lsb: 0,
+          signed: false,
+          twoState: curType.twoState,
+          dims: [{ left: count - 1, right: 0 }, ...elem.dims],
+          elem,
+        };
+        continue;
+      }
+
+      // Leaf 1D vector or whole struct/union bit/part-select
+      if (k < ops.length - 1) throw new Error(`too many selects on ${rawName}`);
+      const cSel = cloneSelIn(curScope, sel, curType.lsb, locals);
+      let sliceW: number;
+      if (cSel.type === 'bit') {
+        sliceW = 1;
+        if (isConstNode(cSel.idx)) {
+          const bitOff = constPos(cSel.idx);
+          if (bitOff < 0 || bitOff >= curType.width) invalidConst = true;
+          else constOffset += bitOff;
+        } else {
+          dynOffsets.push(cSel.idx);
+        }
+      } else if (cSel.type === 'part') {
+        const msb = constPos(cSel.msb);
+        const lsb = constPos(cSel.lsb);
+        sliceW = msb - lsb + 1;
+        if (lsb < 0 || msb >= curType.width) invalidConst = true;
+        else constOffset += lsb;
+      } else {
+        sliceW = constPos(cSel.width);
+        if (isConstNode(cSel.base)) {
+          const lo = constPos(cSel.base);
+          if (lo < 0 || lo + sliceW > curType.width) invalidConst = true;
+          else constOffset += lo;
+        } else {
+          dynOffsets.push(cSel.base);
         }
       }
-      if (!arg.path && !arg.name.includes('.')) {
+      curType = {
+        width: sliceW,
+        lsb: 0,
+        signed: false,
+        twoState: curType.twoState,
+        dims: [{ left: sliceW - 1, right: 0 }],
+      };
+    }
+
+    if (invalidConst && dynOffsets.length === 0) {
+      return { constOffset: -65536, dynOffsets: [], resultType: curType };
+    }
+    return { constOffset, dynOffsets, resultType: curType };
+  }
+
+  function buildOffsetExpr(constOffset: number, dynOffsets: Expr[]): Expr {
+    if (dynOffsets.length === 0) return numNode(constOffset);
+    let acc = dynOffsets[0];
+    for (let i = 1; i < dynOffsets.length; i++) {
+      acc = { type: 'bin', op: '+', l: acc, r: dynOffsets[i] };
+    }
+    if (constOffset > 0) {
+      acc = { type: 'bin', op: '+', l: acc, r: numNode(constOffset) };
+    } else if (constOffset < 0) {
+      acc = { type: 'bin', op: '-', l: acc, r: numNode(-constOffset) };
+    }
+    return acc;
+  }
+
+  function projectionToSelect(proj: PackedProjection): Select {
+    const sliceW = proj.resultType.width;
+    if (proj.dynOffsets.length === 0) {
+      if (sliceW === 1) return { type: 'bit', idx: numNode(proj.constOffset) };
+      if (proj.constOffset >= 0) {
+        return {
+          type: 'part',
+          msb: numNode(proj.constOffset + sliceW - 1),
+          lsb: numNode(proj.constOffset),
+        };
+      }
+      return { type: 'plus', base: numNode(proj.constOffset), width: numNode(sliceW) };
+    }
+    const baseExpr = buildOffsetExpr(proj.constOffset, proj.dynOffsets);
+    if (sliceW === 1) return { type: 'bit', idx: baseExpr };
+    return { type: 'plus', base: baseExpr, width: numNode(sliceW) };
+  }
+
+  function materializeParamConstWire(entry: ParamEntry, hint: string): string {
+    const key = `${hint}:${entry.c.width}:${entry.c.bits.toString(16)}:${(entry.c.xbits ?? 0n).toString(16)}`;
+    let wireName = paramConstWireCache.get(key);
+    if (!wireName) {
+      do {
+        wireName = `__owf_pconst_${synthSeq++}`;
+      } while (out.signals.has(wireName));
+      declareSignal(out, wireName, null, 'wire', entry.c.width, entry.c.signed, false);
+      out.assigns.push({
+        lv: { name: wireName, sel: null },
+        expr: constToNum(entry.c),
+      });
+      paramConstWireCache.set(key, wireName);
+    }
+    return wireName;
+  }
+
+  function resolveDimsForTarget(curScope: LexScope, arg: Expr, locals?: Locals): ResolvedDimsInfo {
+    if (arg.type === 'id' || arg.type === 'sel') {
+      const resolved = tryResolveChain(curScope, arg, locals, false);
+      if (resolved) {
+        const { base, ops } = resolved;
+        if (ops.length === 0) {
+          if (base.kind === 'local') {
+            if (base.typeInfo) return { dims: base.typeInfo.dims, unpacked: 0 };
+            return { dims: [{ left: base.lsb + 31, right: base.lsb }], unpacked: 0 };
+          }
+          if (base.kind === 'param') {
+            if (base.entry.typeInfo) return { dims: base.entry.typeInfo.dims, unpacked: 0 };
+            const lsb = base.entry.lsb ?? 0;
+            return { dims: [{ left: lsb + base.entry.c.width - 1, right: lsb }], unpacked: 0 };
+          }
+          if ((base.kind === 'sig' || base.kind === 'mem' || base.kind === 'mem2d') && base.dims) {
+            return base.dims;
+          }
+          if (base.kind === 'sig') {
+            const sig = out.signals.get(base.flat)!;
+            const lsb = sig.lsb ?? 0;
+            return { dims: [{ left: lsb + sig.width - 1, right: lsb }], unpacked: 0 };
+          }
+        } else {
+          if (base.kind === 'mem' && ops[0].kind === 'sel' && ops[0].sel.type === 'bit') {
+            const elemInfo = base.typeInfo;
+            if (elemInfo) {
+              if (ops.length === 1) return { dims: elemInfo.dims, unpacked: 0 };
+              const proj = projectPackedOps(curScope, elemInfo, ops.slice(1), arg.name, locals);
+              return { dims: proj.resultType.dims, unpacked: 0 };
+            }
+          } else if (base.kind === 'mem2d') {
+            if (ops.length === 1 && ops[0].kind === 'sel' && ops[0].sel.type === 'bit') {
+              return {
+                dims: [{ left: base.left1, right: base.right1 }, ...(base.typeInfo?.dims ?? [])],
+                unpacked: 1,
+              };
+            }
+            if (
+              ops.length >= 2 &&
+              ops[0].kind === 'sel' &&
+              ops[0].sel.type === 'bit' &&
+              ops[1].kind === 'sel' &&
+              ops[1].sel.type === 'bit' &&
+              base.typeInfo
+            ) {
+              if (ops.length === 2) return { dims: base.typeInfo.dims, unpacked: 0 };
+              const proj = projectPackedOps(
+                curScope,
+                base.typeInfo,
+                ops.slice(2),
+                arg.name,
+                locals,
+              );
+              return { dims: proj.resultType.dims, unpacked: 0 };
+            }
+          } else {
+            const baseType =
+              base.kind === 'sig' || base.kind === 'local'
+                ? base.typeInfo
+                : base.kind === 'param'
+                  ? base.entry.typeInfo
+                  : undefined;
+            if (baseType) {
+              const proj = projectPackedOps(curScope, baseType, ops, arg.name, locals);
+              return { dims: proj.resultType.dims, unpacked: 0 };
+            }
+          }
+        }
+      }
+      if (arg.type === 'id' && !arg.path && !arg.steps && !arg.name.includes('.')) {
         const tInfo = curScope.paramEnv.resolveType?.(arg.name) ?? builtinTypeInfo(arg.name);
         if (tInfo) return { dims: tInfo.dims, unpacked: 0 };
       }
@@ -1823,13 +2528,337 @@ function elaboratePass2(
     return evalArrayQueryFromDims(e.name, info, dim);
   }
 
-  function cloneExprIn(curScope: LexScope, e: Expr, locals?: Locals): RtExpr {
+  function inferPackedExprType(
+    curScope: LexScope,
+    e: Expr,
+    locals?: Locals,
+  ): ResolvedTypeInfo | undefined {
+    if (e.type === 'id' || e.type === 'sel') {
+      const resolved = tryResolveChain(curScope, e, locals, false);
+      if (!resolved) return undefined;
+      const { base, ops } = resolved;
+      if (ops.length === 0) {
+        if (base.kind === 'sig' || base.kind === 'local') return base.typeInfo;
+        if (base.kind === 'param') return base.entry.typeInfo;
+        return undefined;
+      }
+      if (base.kind === 'mem' && ops[0].kind === 'sel' && ops[0].sel.type === 'bit') {
+        if (!base.typeInfo) return undefined;
+        if (ops.length === 1) return base.typeInfo;
+        return projectPackedOps(curScope, base.typeInfo, ops.slice(1), e.name, locals).resultType;
+      }
+      if (
+        base.kind === 'mem2d' &&
+        ops.length >= 2 &&
+        ops[0].kind === 'sel' &&
+        ops[0].sel.type === 'bit' &&
+        ops[1].kind === 'sel' &&
+        ops[1].sel.type === 'bit'
+      ) {
+        if (!base.typeInfo) return undefined;
+        if (ops.length === 2) return base.typeInfo;
+        return projectPackedOps(curScope, base.typeInfo, ops.slice(2), e.name, locals).resultType;
+      }
+      const bt =
+        base.kind === 'sig' || base.kind === 'local'
+          ? base.typeInfo
+          : base.kind === 'param'
+            ? base.entry.typeInfo
+            : undefined;
+      if (bt && !isPlain1DType(bt)) {
+        return projectPackedOps(curScope, bt, ops, e.name, locals).resultType;
+      }
+    }
+    if (e.type === 'call') {
+      try {
+        const fnEnt = resolveFn(curScope, e);
+        return out.functions.get(fnEnt.flat)?.retTypeInfo as ResolvedTypeInfo | undefined;
+      } catch {
+        return undefined;
+      }
+    }
+    if (e.type === 'cast') {
+      if (e.target.kind === 'type') return resolveTypeSpecInEnv(e.target.spec, curScope.paramEnv);
+      if (e.target.kind === 'id') {
+        return curScope.paramEnv.resolveType?.(e.target.name) ?? builtinTypeInfo(e.target.name);
+      }
+    }
+    return undefined;
+  }
+
+  function expandPatternItems(curScope: LexScope, pat: AssignPattern): Expr[] {
+    if (!pat.repeat) return pat.items;
+    const n = constAt(curScope, pat.repeat);
+    if (!Number.isInteger(n) || n < 1 || n > 1024) {
+      throw new Error(`invalid assignment pattern replication count: ${n}`);
+    }
+    const items: Expr[] = [];
+    for (let i = 0; i < n; i++) items.push(...pat.items);
+    return items;
+  }
+
+  function extractMemWordSubfield(wordExpr: RtExpr, wordW: number, proj: PackedProjection): RtExpr {
+    const sliceW = proj.resultType.width;
+    let base: Expr = { type: 'sys', name: 'unsigned', args: [wordExpr as Expr] };
+    if (proj.dynOffsets.length === 0) {
+      if (proj.constOffset < 0 || proj.constOffset >= wordW) {
+        return constToNum({
+          bits: 0n,
+          width: sliceW,
+          signed: proj.resultType.signed,
+          sized: true,
+        });
+      }
+      if (proj.constOffset > 0) {
+        base = { type: 'bin', op: '>>', l: base, r: numNode(proj.constOffset) };
+      }
+    } else {
+      const offExpr = buildOffsetExpr(proj.constOffset, proj.dynOffsets);
+      base = { type: 'bin', op: '>>', l: base, r: offExpr };
+    }
+    return scrub({
+      type: 'cast',
+      target: {
+        kind: 'resolved',
+        width: sliceW,
+        signed: proj.resultType.signed,
+        twoState: proj.resultType.twoState,
+      },
+      expr: base,
+    });
+  }
+
+  function buildMemSubfieldRmwExpr(
+    memFlat: string,
+    idxExpr: RtExpr,
+    wordW: number,
+    proj: PackedProjection,
+    rhsExpr: RtExpr,
+  ): RtExpr {
+    const sliceW = proj.resultType.width;
+    const offExpr = buildOffsetExpr(proj.constOffset, proj.dynOffsets);
+    const oldUnsigned: Expr = {
+      type: 'sys',
+      name: 'unsigned',
+      args: [{ type: 'memread', name: memFlat, idx: cloneRtExpr(idxExpr) } as unknown as Expr],
+    };
+    const maskOnes = constToNum({
+      bits: maskConst(sliceW),
+      width: wordW,
+      signed: false,
+      sized: true,
+    });
+    const shiftedMask: Expr =
+      isConstNode(offExpr) && constPos(offExpr) === 0
+        ? maskOnes
+        : { type: 'bin', op: '<<', l: maskOnes, r: offExpr };
+    const cleared: Expr = {
+      type: 'bin',
+      op: '&',
+      l: oldUnsigned,
+      r: { type: 'un', op: '~', e: shiftedMask },
+    };
+    const truncVal: Expr = {
+      type: 'cast',
+      target: {
+        kind: 'resolved',
+        width: sliceW,
+        signed: false,
+        twoState: proj.resultType.twoState,
+      },
+      expr: rhsExpr as Expr,
+    };
+    const widenedVal: Expr =
+      sliceW === wordW
+        ? truncVal
+        : {
+            type: 'cast',
+            target: {
+              kind: 'resolved',
+              width: wordW,
+              signed: false,
+              twoState: proj.resultType.twoState,
+            },
+            expr: truncVal,
+          };
+    const shiftedVal: Expr =
+      isConstNode(offExpr) && constPos(offExpr) === 0
+        ? widenedVal
+        : { type: 'bin', op: '<<', l: widenedVal, r: cloneRtExpr(offExpr) as Expr };
+    return scrub({
+      type: 'bin',
+      op: '|',
+      l: cleared,
+      r: shiftedVal,
+    });
+  }
+
+  function cloneRefReadIn(curScope: LexScope, ref: RefLike, locals?: Locals): RtExpr {
+    const { base, ops } = resolveChain(curScope, ref, locals);
+
+    if (base.kind === 'fn' || base.kind === 'task') {
+      throw new Error(`${base.kind} '${ref.name}' used without a call`);
+    }
+
+    if (base.kind === 'param') {
+      if (ops.length === 0) return constToNum(base.entry.c);
+      if (isPlain1DType(base.entry.typeInfo)) {
+        if (ops[0].kind === 'member') {
+          throw new Error(`member select '.${ops[0].field}' on non-struct/union in '${ref.name}'`);
+        }
+        if (ops.length > 1) throw new Error(`too many selects on ${ref.name}`);
+        if (base.entry.lsb === null) {
+          throw new Error(`select on a parameter with an ascending range: ${ref.name}`);
+        }
+        try {
+          const env = overlayEnv(curScope.paramEnv, '__hier_param__', base.entry);
+          return constToNum(
+            evalConstant({ type: 'sel', name: '__hier_param__', sel: ops[0].sel }, env),
+          );
+        } catch (err) {
+          if (err instanceof Error && err.message.startsWith('unknown constant identifier:')) {
+            const pWire = materializeParamConstWire(base.entry, base.flatHint);
+            return {
+              type: 'sel',
+              name: pWire,
+              sel: cloneSelIn(curScope, ops[0].sel, base.entry.lsb ?? 0, locals),
+            };
+          }
+          if (err instanceof Error && err.message.includes('__hier_param__')) {
+            throw new Error(err.message.replace('__hier_param__', ref.name));
+          }
+          throw err;
+        }
+      }
+      const proj = projectPackedOps(curScope, base.entry.typeInfo!, ops, ref.name, locals);
+      if (proj.dynOffsets.length === 0) {
+        const { v, x } = sliceParamPlanes(
+          base.entry.c,
+          BigInt(proj.constOffset),
+          proj.resultType.width,
+        );
+        return constToNum({
+          bits: v,
+          ...(x ? { xbits: x } : {}),
+          width: proj.resultType.width,
+          signed: proj.resultType.signed,
+          sized: true,
+        });
+      }
+      const pWire = materializeParamConstWire(base.entry, base.flatHint);
+      const selNode: RtExpr = { type: 'sel', name: pWire, sel: projectionToSelect(proj) };
+      return proj.resultType.signed
+        ? scrub({ type: 'sys', name: 'signed', args: [selNode as Expr] })
+        : selNode;
+    }
+
+    if (base.kind === 'mem2d') {
+      if (
+        ops.length < 2 ||
+        ops[0].kind !== 'sel' ||
+        ops[1].kind !== 'sel' ||
+        ops[0].sel.type !== 'bit' ||
+        ops[1].sel.type !== 'bit'
+      ) {
+        if (ops.length === 0) throw new Error('memory used without an index: ' + ref.name);
+        throw new Error('2D array access requires two scalar indices: ' + ref.name);
+      }
+      const idx2d = mem2dIndex(curScope, base, [ops[0].sel, ops[1].sel], locals, ref.name);
+      const wordRead: RtExpr = { type: 'memread', name: base.flat, idx: idx2d };
+      if (ops.length === 2) return wordRead;
+      if (isPlain1DType(base.typeInfo)) {
+        throw new Error(
+          `select of a memory word is not supported: ${ref.name} (read the word into a signal first)`,
+        );
+      }
+      const proj = projectPackedOps(curScope, base.typeInfo!, ops.slice(2), ref.name, locals);
+      const wordW = out.memories.get(base.flat)?.width ?? base.typeInfo!.width;
+      return extractMemWordSubfield(wordRead, wordW, proj);
+    }
+
+    if (base.kind === 'mem') {
+      if (ops.length === 0 || ops[0].kind !== 'sel') {
+        throw new Error('memory used without an index: ' + ref.name);
+      }
+      if (ops[0].sel.type !== 'bit') {
+        throw new Error('part-select on memory is not supported: ' + ref.name);
+      }
+      const wordRead: RtExpr = {
+        type: 'memread',
+        name: base.flat,
+        idx: cloneExprIn(curScope, ops[0].sel.idx, locals),
+      };
+      if (ops.length === 1) return wordRead;
+      if (isPlain1DType(base.typeInfo)) {
+        throw new Error(
+          `select of a memory word is not supported: ${ref.name} (read the word into a signal first)`,
+        );
+      }
+      const proj = projectPackedOps(curScope, base.typeInfo!, ops.slice(1), ref.name, locals);
+      const wordW = out.memories.get(base.flat)?.width ?? base.typeInfo!.width;
+      return extractMemWordSubfield(wordRead, wordW, proj);
+    }
+
+    // `sig` or `local`
+    if (ops.length === 0) return { type: 'id', name: base.flat };
+    if (isPlain1DType(base.typeInfo)) {
+      if (ops[0].kind === 'member') {
+        throw new Error(`member select '.${ops[0].field}' on non-struct/union in '${ref.name}'`);
+      }
+      if (ops.length > 1) throw new Error(`too many selects on ${ref.name}`);
+      return {
+        type: 'sel',
+        name: base.flat,
+        sel: cloneSelIn(curScope, ops[0].sel, lsbOf(base), locals),
+      };
+    }
+    const proj = projectPackedOps(curScope, base.typeInfo!, ops, ref.name, locals);
+    const selNode: RtExpr = { type: 'sel', name: base.flat, sel: projectionToSelect(proj) };
+    return proj.resultType.signed
+      ? scrub({ type: 'sys', name: 'signed', args: [selNode as Expr] })
+      : selNode;
+  }
+
+  function cloneExprIn(
+    curScope: LexScope,
+    e: Expr,
+    locals?: Locals,
+    expectedType?: ResolvedTypeInfo,
+  ): RtExpr {
     switch (e.type) {
       case 'str':
         return strToNum(e.value);
+      case 'pattern': {
+        if (!expectedType) {
+          throw new Error("assignment pattern '{...}' requires a target data type context");
+        }
+        const lowered = lowerPackedPatternAST(
+          e,
+          expectedType,
+          (cnt) => constAt(curScope, cnt),
+          (leaf, subTarget) => ({
+            type: 'cast',
+            target: {
+              kind: 'resolved',
+              width: subTarget.width,
+              signed: false,
+              twoState: subTarget.twoState,
+            },
+            expr: cloneExprIn(curScope, leaf, locals, subTarget) as Expr,
+          }),
+        );
+        return scrub(lowered);
+      }
       case 'cast': {
         const ct = resolveCastTargetInEnv(e.target, curScope.paramEnv);
         if (ct.width > 1024) throw new Error('signal widths > 1024 are not supported');
+        let castTypeInfo: ResolvedTypeInfo | undefined;
+        if (e.target.kind === 'type') {
+          castTypeInfo = resolveTypeSpecInEnv(e.target.spec, curScope.paramEnv);
+        } else if (e.target.kind === 'id') {
+          castTypeInfo =
+            curScope.paramEnv.resolveType?.(e.target.name) ?? builtinTypeInfo(e.target.name);
+        }
         return scrub({
           type: 'cast',
           target: {
@@ -1839,7 +2868,7 @@ function elaboratePass2(
             twoState: ct.twoState,
             ...(ct.widthCast ? { widthCast: true } : {}),
           },
-          expr: cloneExprIn(curScope, e.expr, locals) as Expr,
+          expr: cloneExprIn(curScope, e.expr, locals, castTypeInfo) as Expr,
         });
       }
       case 'num':
@@ -1860,66 +2889,38 @@ function elaboratePass2(
           ...(e.wideX ? { wideX: e.wideX } : {}),
           ...(e.wideZ ? { wideZ: e.wideZ } : {}),
         };
-      case 'id': {
-        const r = resolveIn(curScope, e, locals);
-        if (r.kind === 'param') return constToNum(r.entry.c);
-        if (r.kind === 'mem' || r.kind === 'mem2d')
-          throw new Error('memory used without an index: ' + e.name);
-        return { type: 'id', name: r.flat };
-      }
-      case 'sel': {
-        const r = resolveIn(curScope, e, locals);
-        if (r.kind === 'param') {
-          if (e.sels) throw new Error(`too many selects on ${e.name}`);
-          try {
-            const env = overlayEnv(curScope.paramEnv, '__hier_param__', r.entry);
-            return constToNum(
-              evalConstant({ type: 'sel', name: '__hier_param__', sel: e.sel }, env),
-            );
-          } catch (err) {
-            if (err instanceof Error && err.message.startsWith('unknown constant identifier:')) {
-              throw new Error('select on parameter: ' + e.name);
-            }
-            if (err instanceof Error && err.message.includes('__hier_param__')) {
-              throw new Error(err.message.replace('__hier_param__', e.name));
-            }
-            throw err;
-          }
-        }
-        if (r.kind === 'mem2d') {
-          return {
-            type: 'memread',
-            name: r.flat,
-            idx: mem2dIndex(curScope, r, e.sels, locals, e.name),
-          };
-        }
-        if (e.sels)
-          throw new Error(
-            r.kind === 'mem'
-              ? `select of a memory word is not supported: ${e.name} (read the word into a signal first)`
-              : `too many selects on ${e.name}`,
-          );
-        if (r.kind === 'mem') {
-          if (e.sel.type !== 'bit')
-            throw new Error('part-select on memory is not supported: ' + e.name);
-          return { type: 'memread', name: r.flat, idx: cloneExprIn(curScope, e.sel.idx, locals) };
-        }
-        return { type: 'sel', name: r.flat, sel: cloneSelIn(curScope, e.sel, lsbOf(r), locals) };
-      }
+      case 'id':
+      case 'sel':
+        return cloneRefReadIn(curScope, e, locals);
       case 'un':
         return scrub({ ...e, e: cloneExprIn(curScope, e.e, locals) as Expr });
-      case 'bin':
+      case 'bin': {
+        if (
+          ['==', '!=', '===', '!==', '==?', '!=?'].includes(e.op) &&
+          (e.l.type === 'pattern' || e.r.type === 'pattern')
+        ) {
+          const lType =
+            e.l.type !== 'pattern' ? inferPackedExprType(curScope, e.l, locals) : undefined;
+          const rType =
+            e.r.type !== 'pattern' ? inferPackedExprType(curScope, e.r, locals) : undefined;
+          return scrub({
+            ...e,
+            l: cloneExprIn(curScope, e.l, locals, rType) as Expr,
+            r: cloneExprIn(curScope, e.r, locals, lType) as Expr,
+          });
+        }
         return scrub({
           ...e,
           l: cloneExprIn(curScope, e.l, locals) as Expr,
           r: cloneExprIn(curScope, e.r, locals) as Expr,
         });
+      }
       case 'cond':
         return scrub({
           ...e,
           c: cloneExprIn(curScope, e.c, locals) as Expr,
-          t: cloneExprIn(curScope, e.t, locals) as Expr,
-          f: cloneExprIn(curScope, e.f, locals) as Expr,
+          t: cloneExprIn(curScope, e.t, locals, expectedType) as Expr,
+          f: cloneExprIn(curScope, e.f, locals, expectedType) as Expr,
         });
       case 'concat':
         return scrub({ ...e, parts: e.parts.map((p) => cloneExprIn(curScope, p, locals) as Expr) });
@@ -1956,7 +2957,14 @@ function elaboratePass2(
             }
             filledArgs.push(cloneRtExpr(inp.defaultExpr) as Expr);
           } else {
-            filledArgs.push(cloneExprIn(curScope, e.args[i], locals) as Expr);
+            filledArgs.push(
+              cloneExprIn(
+                curScope,
+                e.args[i],
+                locals,
+                inp.typeInfo as ResolvedTypeInfo | undefined,
+              ) as Expr,
+            );
           }
         }
         return scrub({
@@ -1993,43 +3001,390 @@ function elaboratePass2(
     throw new Error('cannot elaborate expression: ' + (e as { type?: string })?.type);
   }
 
-  function cloneLValueIn(curScope: LexScope, lv: LValue, locals?: Locals): RtLValue {
+  interface ElaboratedLValue {
+    lv: RtLValue;
+    targetType?: ResolvedTypeInfo;
+    memSubfield?: {
+      memFlat: string;
+      idxExpr: RtExpr;
+      wordW: number;
+      proj: PackedProjection;
+    };
+  }
+
+  function cloneLValueDetailed(
+    curScope: LexScope,
+    lv: LValue,
+    locals?: Locals,
+    allowMemSubfield = false,
+  ): ElaboratedLValue {
     if (lv.parts) {
       return {
-        name: '',
-        sel: null,
-        parts: lv.parts.map((p) => cloneLValueIn(curScope, p, locals)),
+        lv: {
+          name: '',
+          sel: null,
+          parts: lv.parts.map((p) => cloneLValueDetailed(curScope, p, locals, false).lv),
+        },
       };
     }
-    const r = resolveIn(curScope, lv, locals);
-    if (r.kind === 'param') throw new Error('assignment to parameter: ' + lv.name);
-    if (r.kind === 'fn' || r.kind === 'task') {
-      throw new Error(`assignment to ${r.kind}: ${lv.name}`);
+    const { base, ops } = resolveChain(curScope, lv, locals);
+    if (base.kind === 'param') throw new Error('assignment to parameter: ' + lv.name);
+    if (base.kind === 'fn' || base.kind === 'task') {
+      throw new Error(`assignment to ${base.kind}: ${lv.name}`);
     }
-    if (r.kind === 'mem2d') {
-      return {
-        name: r.flat,
-        sel: { type: 'bit', idx: mem2dIndex(curScope, r, lv.sels, locals, lv.name) },
+
+    if (base.kind === 'mem2d') {
+      if (
+        ops.length < 2 ||
+        ops[0].kind !== 'sel' ||
+        ops[1].kind !== 'sel' ||
+        ops[0].sel.type !== 'bit' ||
+        ops[1].sel.type !== 'bit'
+      ) {
+        throw new Error('2D array access requires two scalar indices: ' + lv.name);
+      }
+      const idx2d = mem2dIndex(curScope, base, [ops[0].sel, ops[1].sel], locals, lv.name);
+      const wordLv: RtLValue = {
+        name: base.flat,
+        sel: { type: 'bit', idx: idx2d },
         mem: true,
       };
+      if (ops.length === 2) {
+        return { lv: wordLv, targetType: base.typeInfo };
+      }
+      if (!allowMemSubfield || isPlain1DType(base.typeInfo)) {
+        throw new Error(`writing part of a memory word is not supported: ${lv.name}`);
+      }
+      const proj = projectPackedOps(curScope, base.typeInfo!, ops.slice(2), lv.name, locals);
+      const wordW = out.memories.get(base.flat)?.width ?? base.typeInfo!.width;
+      return {
+        lv: wordLv,
+        targetType: proj.resultType,
+        memSubfield: { memFlat: base.flat, idxExpr: idx2d, wordW, proj },
+      };
     }
-    if (lv.sels)
-      throw new Error(
-        r.kind === 'mem'
-          ? `writing part of a memory word is not supported: ${lv.name}`
-          : `too many selects on ${lv.name}`,
-      );
-    if (r.kind === 'mem') {
-      if (!lv.sel || lv.sel.type !== 'bit')
+
+    if (base.kind === 'mem') {
+      if (ops.length === 0 || ops[0].kind !== 'sel' || ops[0].sel.type !== 'bit') {
         throw new Error('memory writes need a word index: ' + lv.name);
-      return {
-        name: r.flat,
-        sel: { type: 'bit', idx: cloneExprIn(curScope, lv.sel.idx, locals) as Expr },
+      }
+      const idxExpr = cloneExprIn(curScope, ops[0].sel.idx, locals) as Expr;
+      const wordLv: RtLValue = {
+        name: base.flat,
+        sel: { type: 'bit', idx: idxExpr },
         mem: true,
       };
+      if (ops.length === 1) {
+        return { lv: wordLv, targetType: base.typeInfo };
+      }
+      if (!allowMemSubfield || isPlain1DType(base.typeInfo)) {
+        throw new Error(`writing part of a memory word is not supported: ${lv.name}`);
+      }
+      const proj = projectPackedOps(curScope, base.typeInfo!, ops.slice(1), lv.name, locals);
+      const wordW = out.memories.get(base.flat)?.width ?? base.typeInfo!.width;
+      return {
+        lv: wordLv,
+        targetType: proj.resultType,
+        memSubfield: { memFlat: base.flat, idxExpr, wordW, proj },
+      };
     }
-    if (!lv.sel) return { name: r.flat, sel: null };
-    return { name: r.flat, sel: cloneSelIn(curScope, lv.sel, lsbOf(r), locals) };
+
+    // `sig` or `local`
+    if (ops.length === 0) {
+      return { lv: { name: base.flat, sel: null }, targetType: base.typeInfo };
+    }
+    if (isPlain1DType(base.typeInfo)) {
+      if (ops[0].kind === 'member') {
+        throw new Error(`member select '.${ops[0].field}' on non-struct/union in '${lv.name}'`);
+      }
+      if (ops.length > 1) throw new Error(`too many selects on ${lv.name}`);
+      const cSel = cloneSelIn(curScope, ops[0].sel, lsbOf(base), locals);
+      const sliceW =
+        cSel.type === 'bit'
+          ? 1
+          : cSel.type === 'part'
+            ? constPos(cSel.msb) - constPos(cSel.lsb) + 1
+            : constPos(cSel.width);
+      return {
+        lv: { name: base.flat, sel: cSel },
+        targetType: {
+          width: sliceW,
+          lsb: 0,
+          signed: false,
+          twoState: base.typeInfo?.twoState ?? false,
+          dims: [{ left: sliceW - 1, right: 0 }],
+        },
+      };
+    }
+    const proj = projectPackedOps(curScope, base.typeInfo!, ops, lv.name, locals);
+    return {
+      lv: { name: base.flat, sel: projectionToSelect(proj) },
+      targetType: proj.resultType,
+    };
+  }
+
+  function cloneLValueIn(curScope: LexScope, lv: LValue, locals?: Locals): RtLValue {
+    return cloneLValueDetailed(curScope, lv, locals, false).lv;
+  }
+
+  function tryExpandUnpackedPatternAssign(
+    curScope: LexScope,
+    kind: 'ba' | 'nba',
+    lv: LValue,
+    rhs: Expr,
+    loc: Loc,
+    locals?: Locals,
+  ): RtStmt | null {
+    if (lv.parts || rhs.type !== 'pattern') return null;
+    const resolved = tryResolveChain(curScope, lv, locals, false);
+    if (!resolved) return null;
+    const { base, ops } = resolved;
+
+    if (base.kind === 'mem' && ops.length === 0) {
+      const items = expandPatternItems(curScope, rhs);
+      const count = Math.abs(base.left - base.right) + 1;
+      if (items.length !== count) {
+        throw errWithLoc(
+          `unpacked array '${lv.name}' assignment pattern expects ${count} elements, got ${items.length}`,
+          loc,
+        );
+      }
+      const step = base.left <= base.right ? 1 : -1;
+      const elemExprs = items.map((it) => cloneExprIn(curScope, it, locals, base.typeInfo) as Expr);
+      const needsTemp =
+        kind === 'ba' &&
+        !locals &&
+        elemExprs.some((ex) => collectReads(ex, out, new Set()).has(base.flat));
+      if (needsTemp) {
+        const w = out.memories.get(base.flat)!.width;
+        const signed = out.memories.get(base.flat)!.signed;
+        const temps: string[] = [];
+        const stmts: RtStmt[] = [];
+        for (let k = 0; k < count; k++) {
+          const tName = `__owf_apat_${synthSeq++}`;
+          declareSignal(out, tName, null, 'reg', w, signed, true);
+          temps.push(tName);
+          stmts.push({
+            type: 'ba',
+            lv: { name: tName, sel: null },
+            expr: elemExprs[k],
+            loc,
+          });
+        }
+        for (let k = 0; k < count; k++) {
+          stmts.push({
+            type: 'ba',
+            lv: {
+              name: base.flat,
+              sel: { type: 'bit', idx: numNode(base.left + k * step) },
+              mem: true,
+            } as never,
+            expr: { type: 'id', name: temps[k] },
+            loc,
+          });
+        }
+        return { type: 'block', stmts };
+      }
+      return {
+        type: 'block',
+        stmts: elemExprs.map((ex, k) => ({
+          type: kind,
+          lv: {
+            name: base.flat,
+            sel: { type: 'bit', idx: numNode(base.left + k * step) },
+            mem: true,
+          } as never,
+          expr: ex,
+          loc,
+        })),
+      };
+    }
+
+    if (base.kind === 'mem2d' && ops.length === 0) {
+      const rows = expandPatternItems(curScope, rhs);
+      const count0 = Math.abs(base.left0 - base.right0) + 1;
+      const count1 = Math.abs(base.left1 - base.right1) + 1;
+      if (rows.length !== count0) {
+        throw errWithLoc(
+          `2D unpacked array '${lv.name}' assignment pattern expects ${count0} rows, got ${rows.length}`,
+          loc,
+        );
+      }
+      const step0 = base.left0 <= base.right0 ? 1 : -1;
+      const step1 = base.left1 <= base.right1 ? 1 : -1;
+      const writes: { flatIdx: number; expr: Expr }[] = [];
+      for (let r = 0; r < count0; r++) {
+        const rowExpr = rows[r];
+        if (rowExpr.type !== 'pattern') {
+          throw errWithLoc(
+            `2D unpacked array '${lv.name}' row #${r + 1} must be an assignment pattern`,
+            loc,
+          );
+        }
+        const cols = expandPatternItems(curScope, rowExpr);
+        if (cols.length !== count1) {
+          throw errWithLoc(
+            `2D unpacked array '${lv.name}' row assignment pattern expects ${count1} elements, got ${cols.length}`,
+            loc,
+          );
+        }
+        const idx0 = base.left0 + r * step0;
+        for (let c = 0; c < count1; c++) {
+          const idx1 = base.left1 + c * step1;
+          const flatIdx = (idx0 - base.base0) * base.size1 + (idx1 - base.base1);
+          writes.push({
+            flatIdx,
+            expr: cloneExprIn(curScope, cols[c], locals, base.typeInfo) as Expr,
+          });
+        }
+      }
+      return {
+        type: 'block',
+        stmts: writes.map((w) => ({
+          type: kind,
+          lv: {
+            name: base.flat,
+            sel: { type: 'bit', idx: numNode(w.flatIdx) },
+            mem: true,
+          } as never,
+          expr: w.expr,
+          loc,
+        })),
+      };
+    }
+
+    if (
+      base.kind === 'mem2d' &&
+      ops.length === 1 &&
+      ops[0].kind === 'sel' &&
+      ops[0].sel.type === 'bit'
+    ) {
+      const cols = expandPatternItems(curScope, rhs);
+      const count1 = Math.abs(base.left1 - base.right1) + 1;
+      if (cols.length !== count1) {
+        throw errWithLoc(
+          `2D unpacked array '${lv.name}' row assignment pattern expects ${count1} elements, got ${cols.length}`,
+          loc,
+        );
+      }
+      const step1 = base.left1 <= base.right1 ? 1 : -1;
+      const off0 = indexAt(curScope, ops[0].sel.idx, base.base0, locals, true);
+      return {
+        type: 'block',
+        stmts: cols.map((col, c) => {
+          const idx1 = base.left1 + c * step1;
+          const off1 = idx1 - base.base1;
+          const rowBase: Expr = {
+            type: 'bin',
+            op: '*',
+            l: cloneRtExpr(off0) as Expr,
+            r: numNode(base.size1),
+          };
+          const flatIdxExpr: Expr =
+            off1 === 0 ? rowBase : { type: 'bin', op: '+', l: rowBase, r: numNode(off1) };
+          return {
+            type: kind,
+            lv: {
+              name: base.flat,
+              sel: { type: 'bit', idx: flatIdxExpr },
+              mem: true,
+            } as never,
+            expr: cloneExprIn(curScope, col, locals, base.typeInfo) as Expr,
+            loc,
+          };
+        }),
+      };
+    }
+
+    return null;
+  }
+
+  function elaborateDeclInitInScope(
+    curScope: LexScope,
+    act: Extract<Pass2Action, { kind: 'declInit' }>,
+  ): void {
+    const ent = curScope.names.get(act.name)!;
+    const typeInfo = curScope.types.get(act.name);
+
+    if (ent.kind === 'mem') {
+      if (act.expr.type !== 'pattern') {
+        throw new Error(
+          `unpacked array '${act.name}' initializer must be an assignment pattern '{...}'`,
+        );
+      }
+      const items = expandPatternItems(curScope, act.expr);
+      const count = Math.abs(ent.left - ent.right) + 1;
+      if (items.length !== count) {
+        throw new Error(
+          `unpacked array '${act.name}' initializer expects ${count} elements, got ${items.length}`,
+        );
+      }
+      const step = ent.left <= ent.right ? 1 : -1;
+      for (let k = 0; k < count; k++) {
+        const ca: ContAssign = {
+          lv: {
+            name: ent.flat,
+            sel: { type: 'bit', idx: numNode(ent.left + k * step) },
+            mem: true,
+          },
+          expr: cloneExprIn(curScope, items[k], undefined, typeInfo),
+        };
+        out.inits.push(ca);
+      }
+      return;
+    }
+
+    if (ent.kind === 'mem2d') {
+      if (act.expr.type !== 'pattern') {
+        throw new Error(
+          `2D unpacked array '${act.name}' initializer must be an assignment pattern '{...}'`,
+        );
+      }
+      const rows = expandPatternItems(curScope, act.expr);
+      const count0 = Math.abs(ent.left0 - ent.right0) + 1;
+      const count1 = Math.abs(ent.left1 - ent.right1) + 1;
+      if (rows.length !== count0) {
+        throw new Error(
+          `2D unpacked array '${act.name}' initializer expects ${count0} rows, got ${rows.length}`,
+        );
+      }
+      const step0 = ent.left0 <= ent.right0 ? 1 : -1;
+      const step1 = ent.left1 <= ent.right1 ? 1 : -1;
+      for (let r = 0; r < count0; r++) {
+        const rowExpr = rows[r];
+        if (rowExpr.type !== 'pattern') {
+          throw new Error(
+            `2D unpacked array '${act.name}' row #${r + 1} must be an assignment pattern`,
+          );
+        }
+        const cols = expandPatternItems(curScope, rowExpr);
+        if (cols.length !== count1) {
+          throw new Error(
+            `2D unpacked array '${act.name}' row initializer expects ${count1} elements, got ${cols.length}`,
+          );
+        }
+        const idx0 = ent.left0 + r * step0;
+        for (let c = 0; c < count1; c++) {
+          const idx1 = ent.left1 + c * step1;
+          const flatIdx = (idx0 - ent.base0) * ent.size1 + (idx1 - ent.base1);
+          out.inits.push({
+            lv: {
+              name: ent.flat,
+              sel: { type: 'bit', idx: numNode(flatIdx) },
+              mem: true,
+            },
+            expr: cloneExprIn(curScope, cols[c], undefined, typeInfo),
+          });
+        }
+      }
+      return;
+    }
+
+    const a: ContAssign = {
+      lv: { name: ent.flat, sel: null },
+      expr: cloneExprIn(curScope, act.expr, undefined, typeInfo),
+    };
+    (act.isWire ? out.assigns : out.inits).push(a);
   }
 
   function elaborateFnBlockDecls(
@@ -2045,17 +3400,19 @@ function elaboratePass2(
 
     const addLocalDecl = (d: Decl): void => {
       if (d.kind === 'enum' && d.enum) {
-        const enumDefs: ParamDef[] = [];
-        collectEnumDefs(d.enum, enumDefs);
-        for (const ed of enumDefs) evalParamDefInScope(fnBlkScope, ed);
+        evalEnumsFromTypeSpecInScope(fnBlkScope, d.enum);
+      } else if (d.dataType) {
+        evalEnumsFromTypeSpecInScope(fnBlkScope, d.dataType);
       }
       const info = resolveBaseInfoForDecl(
         fnBlkScope,
         {
           kind: d.kind,
           tname: d.tname,
+          dataType: d.dataType,
           signed: d.signed,
           range: d.range,
+          packedDims: d.packedDims,
           enumSpec: d.enum,
         },
         d.names,
@@ -2076,6 +3433,7 @@ function elaboratePass2(
           lsb: info.lsb,
           ...(info.signed ? { signed: true } : {}),
           ...(info.twoState ? { twoState: true } : {}),
+          typeInfo: info.typeInfo,
         });
         if (!fn.locals) fn.locals = [];
         fn.locals.push({
@@ -2085,11 +3443,12 @@ function elaboratePass2(
           ...(info.twoState ? { twoState: true } : {}),
           ...(!fn.automatic ? { static: true } : {}),
         });
+        fnBlkScope.types.set(n, info.typeInfo);
         fnBlkScope.dims.set(n, { dims: info.dims, unpacked: 0 });
       });
       for (const di of d.inits ?? []) {
         if (di.init) {
-          const initExpr = cloneExprIn(fnBlkScope, di.init, nextLocals) as Expr;
+          const initExpr = cloneExprIn(fnBlkScope, di.init, nextLocals, info.typeInfo) as Expr;
           const slot = nextLocals.get(di.name)?.slot ?? di.name;
           if (fn.automatic) {
             initStmts.push({
@@ -2113,14 +3472,19 @@ function elaboratePass2(
       switch (item.type) {
         case 'paramdecl':
           if (item.isType && item.typeParams) {
-            for (const tp of item.typeParams) fnBlkScope.typedefs.set(tp.name, tp.spec);
+            for (const tp of item.typeParams) {
+              fnBlkScope.typedefs.set(tp.name, tp.spec);
+              evalEnumsFromTypeSpecInScope(fnBlkScope, tp.spec);
+            }
           } else {
+            evalEnumsFromTypeSpecInScope(fnBlkScope, item.dataType);
             for (const p of item.params) {
               evalParamDefInScope(fnBlkScope, {
                 name: p.name,
                 value: p.value,
                 overridable: false,
                 range: item.range,
+                packedDims: item.packedDims,
                 signed: item.signed,
                 dataType: item.dataType,
               });
@@ -2129,11 +3493,7 @@ function elaboratePass2(
           break;
         case 'typedef':
           fnBlkScope.typedefs.set(item.name, item.base);
-          if (item.base.t === 'enum') {
-            const enumDefs: ParamDef[] = [];
-            collectEnumDefs(item.base, enumDefs);
-            for (const ed of enumDefs) evalParamDefInScope(fnBlkScope, ed);
-          }
+          evalEnumsFromTypeSpecInScope(fnBlkScope, item.base);
           break;
         case 'typeddecl':
           addLocalDecl({
@@ -2141,7 +3501,8 @@ function elaboratePass2(
             dir: null,
             kind: null,
             tname: item.tname,
-            range: null,
+            range: item.range ?? null,
+            packedDims: item.packedDims,
             names: item.names,
             inits: item.inits,
             dims: item.dims,
@@ -2164,7 +3525,7 @@ function elaboratePass2(
     sig: string;
     bit?: number;
   } {
-    const r = resolveIn(curScope, { name: s.sig, path: s.path });
+    const { base: r, ops } = resolveChain(curScope, { name: s.sig, path: s.path });
     if (
       r.kind === 'param' ||
       r.kind === 'mem' ||
@@ -2173,6 +3534,19 @@ function elaboratePass2(
       r.kind === 'task'
     )
       throw new Error('invalid sensitivity target: ' + s.sig);
+    if (ops.length > 0 && r.typeInfo && !isPlain1DType(r.typeInfo)) {
+      const allOps: ProjOp[] =
+        s.bit !== undefined ? [...ops, { kind: 'sel', sel: { type: 'bit', idx: s.bit } }] : ops;
+      const proj = projectPackedOps(curScope, r.typeInfo, allOps, s.sig);
+      if (proj.dynOffsets.length > 0 || proj.resultType.width !== 1) {
+        throw new Error('part or multi select in sensitivity list is not supported');
+      }
+      const sig = out.signals.get(r.flat);
+      if (proj.constOffset < 0 || (sig && proj.constOffset >= sig.width)) {
+        throw new Error(`sensitivity bit-select ${s.sig} out of range`);
+      }
+      return { edge: s.edge, sig: r.flat, bit: proj.constOffset };
+    }
     if (s.bit !== undefined) {
       const rawIdx = constAt(curScope, s.bit);
       const bit = rawIdx - lsbOf(r);
@@ -2183,6 +3557,24 @@ function elaboratePass2(
       return { edge: s.edge, sig: r.flat, bit };
     }
     return { edge: s.edge, sig: r.flat };
+  }
+
+  function lowerAssignPair(
+    curScope: LexScope,
+    lv: LValue,
+    expr: Expr,
+    locals?: Locals,
+  ): { lv: RtLValue; expr: Expr } {
+    const elv = cloneLValueDetailed(curScope, lv, locals, true);
+    const clonedRhs = cloneExprIn(curScope, expr, locals, elv.targetType) as Expr;
+    if (elv.memSubfield) {
+      const m = elv.memSubfield;
+      return {
+        lv: elv.lv,
+        expr: buildMemSubfieldRmwExpr(m.memFlat, m.idxExpr, m.wordW, m.proj, clonedRhs) as Expr,
+      };
+    }
+    return { lv: elv.lv, expr: clonedRhs };
   }
 
   type RoutineKind = 'none' | 'fn' | 'voidFn' | 'task';
@@ -2226,29 +3618,36 @@ function elaboratePass2(
             ? cloneStmtIn(curScope, s.else, locals, activeFn, loopDepth, routineKind)
             : null,
         };
-      case 'case':
+      case 'case': {
+        const subjType = inferPackedExprType(curScope, s.subject, locals);
         return {
           ...s,
           subject: cloneExprIn(curScope, s.subject, locals) as Expr,
           items: s.items.map((it) => ({
-            exprs: it.exprs ? it.exprs.map((e) => cloneExprIn(curScope, e, locals) as Expr) : null,
+            exprs: it.exprs
+              ? it.exprs.map((e) => cloneExprIn(curScope, e, locals, subjType) as Expr)
+              : null,
             body: cloneStmtIn(curScope, it.body, locals, activeFn, loopDepth, routineKind),
           })),
         };
-      case 'for':
+      }
+      case 'for': {
+        const initPair = lowerAssignPair(curScope, s.init.lv, s.init.expr, locals);
+        const stepPair = lowerAssignPair(curScope, s.step.lv, s.step.expr, locals);
         return {
           ...s,
           init: {
-            lv: cloneLValueIn(curScope, s.init.lv, locals) as never,
-            expr: cloneExprIn(curScope, s.init.expr, locals) as Expr,
+            lv: initPair.lv as never,
+            expr: initPair.expr,
           },
           cond: cloneExprIn(curScope, s.cond, locals) as Expr,
           step: {
-            lv: cloneLValueIn(curScope, s.step.lv, locals) as never,
-            expr: cloneExprIn(curScope, s.step.expr, locals) as Expr,
+            lv: stepPair.lv as never,
+            expr: stepPair.expr,
           },
           body: cloneStmtIn(curScope, s.body, locals, activeFn, loopDepth + 1, routineKind),
         };
+      }
       case 'while':
         return {
           ...s,
@@ -2289,7 +3688,15 @@ function elaboratePass2(
               s.loc,
             );
           }
-          return { ...s, expr: cloneExprIn(curScope, s.expr, locals) as Expr };
+          return {
+            ...s,
+            expr: cloneExprIn(
+              curScope,
+              s.expr,
+              locals,
+              activeFn?.retTypeInfo as ResolvedTypeInfo | undefined,
+            ) as Expr,
+          };
         }
         if (s.expr !== null) {
           throw errWithLoc(
@@ -2352,7 +3759,14 @@ function elaboratePass2(
               }
               filledArgs.push(cloneRtExpr(inp.defaultExpr) as Expr);
             } else {
-              filledArgs.push(cloneExprIn(curScope, s.args[i], locals) as Expr);
+              filledArgs.push(
+                cloneExprIn(
+                  curScope,
+                  s.args[i],
+                  locals,
+                  inp.typeInfo as ResolvedTypeInfo | undefined,
+                ) as Expr,
+              );
             }
           }
           return {
@@ -2394,7 +3808,9 @@ function elaboratePass2(
           }
           const a = s.args[i];
           if (p.dir === 'input') {
-            args.push(cloneExprIn(curScope, a, locals) as Expr);
+            args.push(
+              cloneExprIn(curScope, a, locals, p.typeInfo as ResolvedTypeInfo | undefined) as Expr,
+            );
             outLvs.push(null);
           } else {
             const lv = exprToLValue(a);
@@ -2431,19 +3847,32 @@ function elaboratePass2(
               return a;
             }
             if ((s.name === 'readmemh' || s.name === 'readmemb') && (a as Expr).type === 'id') {
-              const r = resolveIn(curScope, a as Extract<Expr, { type: 'id' }>, locals);
-              if (r.kind === 'mem' || r.kind === 'mem2d') return { type: 'id', name: r.flat };
+              const res = resolveChain(curScope, a as Extract<Expr, { type: 'id' }>, locals);
+              if (res.ops.length === 0 && (res.base.kind === 'mem' || res.base.kind === 'mem2d')) {
+                return { type: 'id', name: res.base.flat };
+              }
             }
             return cloneExprIn(curScope, a as Expr, locals) as Expr;
           }),
         };
       case 'nba':
-      case 'ba':
+      case 'ba': {
+        const unpackedStmt = tryExpandUnpackedPatternAssign(
+          curScope,
+          s.type,
+          s.lv,
+          s.expr,
+          s.loc,
+          locals,
+        );
+        if (unpackedStmt) return unpackedStmt;
+        const pair = lowerAssignPair(curScope, s.lv, s.expr, locals);
         return {
           ...s,
-          lv: cloneLValueIn(curScope, s.lv, locals) as never,
-          expr: cloneExprIn(curScope, s.expr, locals) as Expr,
+          lv: pair.lv as never,
+          expr: pair.expr,
         };
+      }
     }
     throw new Error('cannot elaborate statement: ' + (s as { type?: string })?.type);
   }
@@ -2477,6 +3906,13 @@ function elaboratePass2(
       default:
         return false;
     }
+  }
+
+  function unwrapSignedSysRead(e: RtExpr): RtExpr {
+    if (e.type === 'sys' && e.name === 'signed' && e.args?.length === 1) {
+      return e.args[0];
+    }
+    return e;
   }
 
   function connect(conns: Conn[], ports: PortInfo[], instName: string): void {
@@ -2531,7 +3967,7 @@ function elaboratePass2(
     for (const { port, expr } of pairs) {
       if (!expr) continue;
       if (port.dir === 'inout') {
-        const cloned = cloneExprIn(scope, expr);
+        const cloned = cloneExprIn(scope, expr, undefined, port.typeInfo);
         if (cloned.type !== 'id')
           throw new Error(`inout port .${port.name} must connect to a plain signal`);
         const parent = out.signals.get(cloned.name)!;
@@ -2543,18 +3979,19 @@ function elaboratePass2(
         out.aliases.set(port.flat, parent.name);
         continue;
       }
-      const cloned = cloneExprIn(scope, expr);
+      const cloned = cloneExprIn(scope, expr, undefined, port.typeInfo);
       if (port.dir === 'input') {
         out.assigns.push({ lv: { name: port.flat, sel: null }, expr: cloned });
       } else {
-        if (cloned.type === 'id') {
+        const target = unwrapSignedSysRead(cloned);
+        if (target.type === 'id') {
           out.assigns.push({
-            lv: { name: cloned.name, sel: null },
+            lv: { name: target.name, sel: null },
             expr: { type: 'id', name: port.flat },
           });
-        } else if (cloned.type === 'sel') {
+        } else if (target.type === 'sel') {
           out.assigns.push({
-            lv: { name: cloned.name, sel: cloned.sel },
+            lv: { name: target.name, sel: target.sel },
             expr: { type: 'id', name: port.flat },
           });
         } else {
@@ -2568,11 +4005,25 @@ function elaboratePass2(
     for (const act of scope.actions) {
       if (act.kind === 'fnBody') {
         for (const inp of act.fn.inputs) {
-          if (inp.rawDefault) inp.defaultExpr = cloneExprIn(scope, inp.rawDefault);
+          if (inp.rawDefault) {
+            inp.defaultExpr = cloneExprIn(
+              scope,
+              inp.rawDefault,
+              undefined,
+              inp.typeInfo as ResolvedTypeInfo | undefined,
+            );
+          }
         }
       } else if (act.kind === 'taskDefaults') {
         for (const p of act.task.ports) {
-          if (p.rawDefault) p.defaultExpr = cloneExprIn(scope, p.rawDefault);
+          if (p.rawDefault) {
+            p.defaultExpr = cloneExprIn(
+              scope,
+              p.rawDefault,
+              undefined,
+              p.typeInfo as ResolvedTypeInfo | undefined,
+            );
+          }
         }
       } else if (act.kind === 'child') {
         elaboratePass2(act.scope, rootScope, out, procBlockScopes, true);
@@ -2630,15 +4081,17 @@ function elaboratePass2(
         }
         break;
       }
-      case 'declInit': {
-        const ent = scope.names.get(act.name)!;
-        const a = { lv: { name: ent.flat, sel: null }, expr: cloneExprIn(scope, act.expr) };
-        (act.isWire ? out.assigns : out.inits).push(a);
+      case 'declInit':
+        elaborateDeclInitInScope(scope, act);
+        break;
+      case 'assign': {
+        const elv = cloneLValueDetailed(scope, act.lv, undefined, false);
+        out.assigns.push({
+          lv: elv.lv,
+          expr: cloneExprIn(scope, act.expr, undefined, elv.targetType),
+        });
         break;
       }
-      case 'assign':
-        out.assigns.push({ lv: cloneLValueIn(scope, act.lv), expr: cloneExprIn(scope, act.expr) });
-        break;
       case 'always': {
         const item = act.item;
         const body = cloneStmtIn(scope, item.body);

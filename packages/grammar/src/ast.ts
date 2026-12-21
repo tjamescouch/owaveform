@@ -27,6 +27,7 @@ export interface HeaderParam {
   signed?: boolean;
   /** a ranged parameter is unsigned and masked to its range (F13) */
   range: Range | null;
+  packedDims?: Range[];
   /** explicit SV data type (`parameter int W = 8`, `parameter byte unsigned B = 250`, `parameter state_t S = IDLE`) */
   dataType?: TypeSpec;
   /** `parameter type T = shortint` */
@@ -42,8 +43,11 @@ export interface AnsiPort {
   kind: NetKind | IntKind | null;
   /** user-defined typedef or type parameter name (`input byte_t x`, `output T y`) */
   tname?: string;
+  /** inline struct/union/enum TypeSpec on an ANSI port */
+  dataType?: TypeSpec;
   signed?: boolean;
   range: Range | null;
+  packedDims?: Range[];
   name: string;
   /** output reg q = 0 */
   init?: Expr;
@@ -80,32 +84,53 @@ export interface Typedef {
   base: TypeSpec;
 }
 
-export type TypeSpec = NetTypeSpec | EnumTypeSpec | RefTypeSpec;
+export type TypeSpec = NetTypeSpec | EnumTypeSpec | StructUnionTypeSpec | RefTypeSpec;
 
 export interface NetTypeSpec {
   t: 'net';
   kind: NetKind | IntKind;
   signed: boolean;
   range: Range | null;
+  packedDims?: Range[];
 }
 
 export interface EnumTypeSpec {
   t: 'enum';
   /** null = SV default base, int (32-bit signed 2-state). */
-  base: { kind: NetKind | IntKind; signed: boolean; range: Range | null } | null;
+  base: {
+    kind: NetKind | IntKind;
+    signed: boolean;
+    range: Range | null;
+    packedDims?: Range[];
+  } | null;
   members: { name: string; value: Expr | null }[];
+}
+
+export interface StructMember {
+  spec: TypeSpec;
+  names: string[];
+}
+
+export interface StructUnionTypeSpec {
+  t: 'struct' | 'union';
+  signed: boolean;
+  members: StructMember[];
+  packedDims?: Range[];
 }
 
 export interface RefTypeSpec {
   t: 'ref';
   name: string;
   range?: Range | null;
+  packedDims?: Range[];
 }
 
-/** A declaration whose type is a typedef name: `state_t s, t;` or `word_t mem [0:7];`. */
+/** A declaration whose type is a typedef name: `state_t s, t;` or `word_t [1:0] pair;`. */
 export interface TypedDecl {
   type: 'typeddecl';
   tname: string;
+  range?: Range | null;
+  packedDims?: Range[];
   names: string[];
   inits?: Decl['inits'];
   dims?: (Range | null)[];
@@ -150,6 +175,7 @@ export interface ParamDecl {
   type: 'paramdecl';
   kind: 'parameter' | 'localparam';
   range: Range | null;
+  packedDims?: Range[];
   params: { name: string; value: Expr }[];
   /** parameter signed [7:0] P = ... */
   signed?: boolean;
@@ -165,8 +191,10 @@ export interface Decl {
   dir: Direction | null;
   kind: NetKind | IntKind | 'enum' | null;
   tname?: string;
+  dataType?: TypeSpec;
   signed?: boolean;
   range: Range | null;
+  packedDims?: Range[];
   names: string[];
   /** Inline enum variable declaration: the spec whose members become constants. */
   enum?: EnumTypeSpec;
@@ -218,10 +246,12 @@ export interface FunctionDecl {
   isVoid?: boolean;
   signed?: boolean;
   range: Range | null;
+  packedDims?: Range[];
   retType?: TypeSpec;
   inputs: {
     name: string;
     range: Range | null;
+    packedDims?: Range[];
     signed?: boolean;
     dataType?: TypeSpec;
     defaultExpr?: Expr;
@@ -235,6 +265,7 @@ export interface TaskPort {
   dir: Direction;
   name: string;
   range: Range | null;
+  packedDims?: Range[];
   signed?: boolean;
   dataType?: TypeSpec;
   defaultExpr?: Expr;
@@ -446,9 +477,16 @@ export interface HierSeg {
   idx: Expr | null;
 }
 
+/** One step in a dotted access chain (`u0.pkt.arr[i][3:0]`). */
+export interface HierStep {
+  name: string;
+  sels: Select[];
+}
+
 export interface LValue {
   name: string;
   path?: HierSeg[];
+  steps?: HierStep[];
   sel: Select | null;
   sels?: Select[] | null;
   /** Present for left-hand concatenation targets `{a, b[3:0], c}` (G1.4). */
@@ -506,7 +544,15 @@ export interface Cast {
   expr: Expr;
 }
 
-export type Expr = Num | Id | Sel | Unary | Binary | Cond | Concat | Repl | Call | Sys | Cast | Str;
+export type Expr =
+  Num | Id | Sel | Unary | Binary | Cond | Concat | Repl | AssignPattern | Call | Sys | Cast | Str;
+
+/** SystemVerilog positional or replicated assignment pattern `'{e0, e1}` / `'{N{e}}`. */
+export interface AssignPattern {
+  type: 'pattern';
+  repeat?: Expr;
+  items: Expr[];
+}
 
 /** replication {count{parts}} — count must be elaboration-constant */
 export interface Repl {
@@ -548,12 +594,14 @@ export interface Id {
   type: 'id';
   name: string;
   path?: HierSeg[];
+  steps?: HierStep[];
 }
 
 export interface Sel {
   type: 'sel';
   name: string;
   path?: HierSeg[];
+  steps?: HierStep[];
   sel: Select;
   sels?: Select[];
 }

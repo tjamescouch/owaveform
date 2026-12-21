@@ -228,7 +228,37 @@ class Builder {
           this.cells.push({ kind: 'slice', name: e.name, msb, lsb, out });
           return this.ext(out, W, sx);
         }
-        throw new SynthError(`indexed part-select on '${e.name}' (stage 3)`);
+        const cw = evalConst(e.sel.width, NO_PARAMS);
+        const sig = this.design.signals.get(e.name);
+        if (!sig) throw new SynthError(`unknown signal '${e.name}'`);
+        if (collectReads(e.sel.base, this.design, new Set()).size === 0) {
+          let lo: number | null = null;
+          try {
+            const bw = selfWidth(e.sel.base, ctx);
+            const bs = selfSigned(e.sel.base, ctx);
+            const raw = evalInContext(e.sel.base as Expr, bw, bs, new Map());
+            lo = Number(bs || bw >= 32 ? BigInt.asIntN(bw, raw) : raw);
+          } catch {
+            lo = null;
+          }
+          if (lo !== null && lo >= 0 && lo + cw <= sig.width) {
+            const out = this.net(cw, false);
+            this.cells.push({ kind: 'slice', name: e.name, msb: lo + cw - 1, lsb: lo, out });
+            return this.ext(out, W, sx);
+          }
+        }
+        const baseVec = this.ext(this.sig(e.name), sig.width, false);
+        const shifted = this.net(sig.width, false);
+        this.cells.push({
+          kind: 'bin',
+          op: '>>',
+          a: baseVec,
+          b: this.expr(e.sel.base),
+          out: shifted,
+        });
+        const out = this.net(cw, false);
+        this.cells.push({ kind: 'cast', a: shifted, out });
+        return this.ext(out, W, sx);
       }
       case 'memread': {
         const m = this.design.memories.get(e.name);
@@ -847,6 +877,26 @@ export function synthesize(design: Design): Netlist {
   const written = new Set<string>();
   for (const p of design.processes) collectWrites(p.body, written, design);
   const constants = design.inits.filter((a) => {
+    if (a.lv.mem) {
+      if (!a.lv.sel || a.lv.sel.type !== 'bit') {
+        throw new SynthError(`memory initializer on '${a.lv.name}' requires a word index`);
+      }
+      if (hasXZ(a.expr)) throw new SynthError(`x/z digits in initial write to '${a.lv.name}'`);
+      let idx: number, value: number;
+      try {
+        idx = evalConst(a.lv.sel.idx, NO_PARAMS);
+        const [vw, vs] = assignCtx(a.lv, a.expr, { design });
+        value = evalConst(a.expr, NO_PARAMS, undefined, vw, vs);
+      } catch {
+        throw new SynthError(`non-constant initial write to '${a.lv.name}'`);
+      }
+      const m = design.memories.get(a.lv.name);
+      if (!m) throw new SynthError(`initial write to unknown memory '${a.lv.name}'`);
+      let list = roms.get(a.lv.name);
+      if (!list) roms.set(a.lv.name, (list = []));
+      list.push({ idx, value: (value & maskOf(m.width)) >>> 0 });
+      return false;
+    }
     if (written.has(a.lv.name))
       throw new SynthError(
         `register '${a.lv.name}' has a declaration initializer — give it a reset value instead`,
