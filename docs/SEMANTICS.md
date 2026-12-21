@@ -30,9 +30,15 @@ documented here. The seed differential corpus lives in
   (`wide.ts`), and synthesis constant folding (`synth/src/passes.ts`), and held
   in exhaustive 1–4 bit and boundary/random 31–33 bit parity with `eval.ts` and
   `compile.ts` (`packages/kernel/test/ops.test.ts`).
-- **Deliberate 2-state islands**, each folding x pessimistically (D13 stage C
-  shrinks this list): function bodies (an x argument returns all-x without
-  executing the body), memories (uninitialized words read 0; an x-valued write stores the value plane).
+- **Deliberate 2-state islands** (D13 stage C / `F273`): memories remain
+  2-state (uninitialized words read 0; an x-valued write stores the value
+  plane). Pure self-contained function calls with all-definite arguments take
+  a 2-state fast path; `void` functions, functions that read or write
+  module/package variables or memories, functions declaring 4-state locals or
+  x/z literals, and any function call passed an unknown (`x`/`z`) argument
+  execute in 4-state (`make4StateFn`), so unknown arguments run the body
+  normally (folding `x` to `0` only on 2-state inputs/locals) and writes to
+  4-state module/package variables preserve their `x` plane.
 - **`$display`/`$monitor` are x-aware** (Icarus-matched): fully-unknown decimal
   prints `x`, partially-unknown `X`; hex digits are `x`/`X` per nibble; binary
   is per-bit. `$monitor` retriggers on x-plane changes (x→0 prints even though
@@ -81,10 +87,12 @@ documented here. The seed differential corpus lives in
 - **Division/modulo by zero** yield `0` instead of x, at every width.
 - **Selects outside the vector** read x and write nothing, as the LRM and
   Icarus have it; a signed index keeps its sign (`a[i]` with `i = -1` is
-  outside), and a write through an unknown index does nothing. Function
-  bodies are 2-state: there a bit outside the vector reads 0 where Icarus
-  reads x, and a write to it is dropped. Out-of-range _memory_ reads return
-  0; out-of-range memory writes are ignored.
+  outside), and a write through an unknown index does nothing. On the 2-state
+  fast path for pure self-contained functions with definite inputs, an
+  out-of-range bit-select on a local vector reads 0 where Icarus reads x on
+  4-state locals (and writes to it are dropped); functions running on the
+  4-state path (`F273`) read x on 4-state vectors and 0 on 2-state vectors.
+  Out-of-range _memory_ reads return 0; out-of-range memory writes are ignored.
 - **A vector may start at any index** (F154): `[8:1]`, `[63:32]` and
   `[5:-2]` name bits by the declared range in every select, on signals,
   ports, function arguments and results, and ranged parameters. The index is
@@ -157,9 +165,9 @@ settle…`) and moves on instead of hanging.
   `-0007`). Arguments the format string does not use print after it,
   each as a bare `%d` (F112). `%d`/`%0d` of a signed operand prints signed decimal
   (Icarus-matched). **`%t` stays minimal** (raw ticks, no `$timeformat`
-  padding — deviation). String literals as `$display` arguments are still
-  rejected by the grammar (`display-format.test.ts` holds all of this to
-  Icarus byte-for-byte). `$write` currently emits a full line, like
+  padding — deviation). String literals and `$sformatf(...)` are supported as
+  `$display`/`$write`/`$monitor` arguments (`display-format.test.ts` holds all
+  of this to Icarus byte-for-byte). `$write` currently emits a full line, like
   `$display`.
 - `$monitor` prints at the end of any time step in which a monitored argument value
   changed; `$time` in the argument list formats but does not trigger (LRM §17.1.4).
@@ -190,10 +198,12 @@ tests and a frozen diffuzz corpus (sv-seeds 3001-3100):
   their context (LRM 5.7.1) — so `s == '1` compares against `s`'s own
   width, not 32 ones, and `w = '1` paints a 40-bit target end to end.
   `'x`/`'z` follow the value system above: full-width x/z in 4-state
-  contexts, 0 in the 2-state paths (`bit`/`int`, function bodies, memories;
-  synthesis refuses x/z literals).
-- Everything else SystemVerilog (struct, interfaces, packages,
-  `case inside`, `++`, ...) still rejects; see the boundary below.
+  contexts, 0 in 2-state targets (`bit`/`byte`/`shortint`/`int`/`longint` and
+  memories; synthesis refuses x/z literals except as don't-care patterns on
+  the RHS of `==?`/`!=?`).
+- Later stages below add typedefs, enums, packages, packed structs/unions,
+  multi-dimensional packed arrays, casts, loops, and `++`/`--`; see
+  "Language subset boundary" below for what still rejects at HEAD.
 
 ## SystemVerilog (stage 2, 2026-12-18)
 
@@ -247,8 +257,8 @@ Held to Icarus Verilog 13.0 (`-g2012`) in both compiled and interpreted modes �
 
 - **2-state integer types & signing**: `byte` (8b), `shortint` (16b), `int` (32b), and `longint` (64b) default to `signed` and accept `unsigned`; `bit`/`logic`/`reg`/`wire`/`integer` accept `signed` or `unsigned`.
 - **Typed parameters, `parameter type`, and casts**: `parameter int W = 8`, `localparam state_t S = IDLE`, and `parameter type T = shortint` (overridable via `#(.T(pkt_t))`); static casts (`T'(e)`, `int'(e)`), width casts (`W'(e)`, `(W+1)'(e)` preserving operand signedness), and sign casts (`signed'(e)`, `unsigned'(e)`).
-- **Preprocessor & system functions**: function-like macros with nested calls, `` `" `` stringification, ` ` `token pasting,` `elsif ``, `$clog2` (constant and runtime/synthesizable), `$bits(type_or_expr)`, array query functions (`$left`, `$right`, `$low`, `$high`, `$increment`, `$size`, `$dimensions`, `$unpacked_dimensions`), `$sformatf`, string literal packing, and `$info`/`$warning`/`$error`/`$fatal`.
-- **Operators, procedural control flow & connections**: wildcard equality (`==?`, `!=?` with asymmetric RHS `x`/`z`/`?` don't-cares; synthesizable for constant or 2-state RHS), compound assignments (`+=`..`>>>=`), `++`/`--` statements and `for` steps, inline typed `for (int i = 0; ...)` loops, `do..while`, `forever`, `break`, `continue`, early `return`, `function void` + `void'(fn())`, `automatic` vs. static function locals, default/omitted subroutine arguments, named procedural blocks (`begin : lbl ... end : lbl`) with block-local declarations, end-labels, inline `@(event)` and `wait(cond)` controls, and `.port` / `.*` port connection shorthands.
+- **Preprocessor & system functions**: function-like macros with default arguments, comments in formal/actual arguments, multi-line calls, nested calls, `` `" `` stringification, and ` ` `token pasting, plus` `elsif ``, `$clog2` (constant and runtime/synthesizable), `$bits(type_or_expr)`, array query functions (`$left`, `$right`, `$low`, `$high`, `$increment`, `$size`, `$dimensions`, `$unpacked_dimensions`), `$sformatf`, string literal packing, and `$info`/`$warning`/`$error`/`$fatal`.
+- **Operators, procedural control flow & connections**: wildcard equality (`==?`, `!=?` with asymmetric RHS `x`/`z`/`?` don't-cares; synthesizable for constant or 2-state RHS), compound assignments (`+=`..`>>>=`, evaluating dynamic LHS indices once), `++`/`--` statements and `for` steps, inline typed `for (int i = 0; ...)` loops, `do..while`, `forever`, `break`, `continue`, early `return`, `function void` + `void'(fn())`, `automatic` vs. static function locals, default/omitted subroutine arguments, named procedural blocks (`begin : lbl ... end : lbl`) with block-local declarations isolated per module instance and generate scope, end-labels, inline `@(event)` and `wait(cond)` controls, and `.port` / `.*` port connection shorthands.
 - **Packed aggregates, multi-dimensional packed arrays & assignment patterns (`D27`)**: `struct packed (signed|unsigned)?` (MSB-first member packing; `twoState` iff every member is `twoState`), `union packed (signed|unsigned)?` (equal-width overlaid members; width mismatches refused by name), multi-dimensional packed arrays (`logic [3:0][7:0]`, ascending `[0:2][7:0]`, and `word_t [1:0]`), chained `.member` and `[idx]`/`[msb:lsb]`/`[base +: w]` projections on RHS and LHS, and positional/replicated assignment patterns (`'{e0, e1, ...}`, `'{N{...}}`) across packed structs/arrays/vectors and 1D/2D unpacked arrays (`int rom [4] = '{10, 20, 30, 40};`). Unpacked `struct`/`union` declarations are refused by name.
 - **Packages, imports & `::` scope resolution (`D28`)**: `package name; ... endpackage (: name)?` containing `parameter`/`localparam`, `typedef`, `enum`, packed `struct`/`union`/arrays, `function`, `task`, package variables, and package-to-package `import`s; explicit `pkg::sym` resolution across constants, types, static casts (`pkg::type_t'(e)`), `$bits(pkg::type_t)`, functions, tasks, and package variables; and `import pkg::sym;` / `import pkg::*;` in `$unit`, package, module header (`module m import pkg::*; #(...) (...);`), module body, and procedural block scopes (with lexical shadowing, explicit-over-wildcard disambiguation, and IEEE 1800-2012 §26.3 lazy ambiguity diagnosis on colliding wildcard imports). Contextual SV keywords (`byte`, `shortint`, `longint`, `unsigned`, `type`, `void`, `do`, `return`, `break`, `continue`, `struct`, `union`, `packed`, `package`, `endpackage`, `import`) remain legal identifiers in Verilog-2001 code (`F121`/`F128`).
 - **SystemVerilog synthesis lowering (`D29`)**: `@owaveform/synth` lowers procedural `always_comb` / `always @(*)` blocks (`if`/`else`, `case` with `unique`/`unique0`/`priority` or exhaustive constant arms, static `for` unrolling up to `1,024` iterations with runtime-conditional `break`/`continue`, block-local temporaries, default-then-override dynamic bit/slice/member writes, compound ops, LHS concatenations, and split multi-block struct/vector combinational drivers), refuses inferred latches per bit by signal name and refuses `always_latch`, inlines pure combinational module and package functions (including nested calls, early `return`, and statement-level `void` helper calls while refusing recursion and stateful static locals), and lowers static `for` loops, LHS concatenations, and constant/dynamic slice/struct-field NBAs inside `always_ff` / `@(edge clk)` (plus LHS concatenations on continuous `assign`).
@@ -347,11 +357,14 @@ What still rejects at HEAD:
 - Since D13 the datapath (assignment RHS, conditions, case subjects/items) always
   evaluates through the interpreted dual-plane evaluator (`eval4` / `evalBig`) in
   both modes.
-- Default mode still compiles ≤32-bit function bodies and index/monitor/display
+- Default mode still compiles pure ≤32-bit function bodies and index/monitor/display
   expressions to JS closures (`new Function`); `interpret: true` interprets those
-  too, and >32-bit functions automatically run via the BigInt interpreter. The
-  evaluators must agree — enforced by exhaustive/random parity tests (`ops.test.ts`)
-  and by running the differential corpora in both modes.
+  too, >32-bit functions run via the BigInt interpreter, and `void` /
+  side-effecting / 4-state functions or calls with unknown (`x`/`z`) arguments
+  dispatch through the 4-state function interpreter (`make4StateFn`, `F273`)
+  in both modes. The evaluators must agree — enforced by exhaustive/random
+  parity tests (`ops.test.ts`) and by running the differential corpora in both
+  modes.
 - Statement-level process compilation is future work (D8, plan §7.5).
 
 ## VCD import (Phase 2)
@@ -372,7 +385,7 @@ What still rejects at HEAD:
 
 ## CPU-milestone additions (2026-07-08)
 
-- **Preprocessor**: object-like and function-like `` `define `` macros (with nested invocations, `` `" `` stringification, and ` ` `token pasting);` `include `` resolves via callback (`@owaveform/project` resolves project headers; the single-buffer editor skips unresolved includes with a warning); `` `ifdef/ifndef/elsif/else/endif `;
+- **Preprocessor**: object-like and function-like `` `define `` macros (with default arguments, `\` line continuations, comments in formal and actual argument lists, multi-line macro invocations preserving source line numbers, nested invocations, `` `" `` stringification, and ` ` `token pasting);` `include `` resolves via callback (`@owaveform/project` resolves project headers; the single-buffer editor skips unresolved includes with a warning); `` `ifdef/ifndef/elsif/else/endif `;
 ` `timescale `` stripped (time stays raw units). `parse()` itself also skips
 `` `timescale `, ` `default_nettype ``, `` `celldefine `and` `resetall `` lines, so a
   source that bypasses the preprocessor still parses.
