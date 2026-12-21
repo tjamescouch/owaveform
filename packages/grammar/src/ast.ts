@@ -366,11 +366,20 @@ export type Stmt =
   | Nba
   | Ba;
 
+export interface ForAssign {
+  lv: LValue;
+  expr: Expr;
+  compoundOp?: string;
+  compoundRhs?: Expr;
+}
+
 export interface For {
   type: 'for';
-  init: { lv: LValue; expr: Expr };
+  init: ForAssign;
   cond: Expr;
-  step: { lv: LValue; expr: Expr };
+  step: ForAssign;
+  /** Optional hoisted index-evaluation assignments run immediately before `step` (F278). */
+  stepPre?: Stmt[];
   body: Stmt;
   loc: Loc;
 }
@@ -498,6 +507,8 @@ export interface Ba {
   type: 'ba';
   lv: LValue;
   expr: Expr;
+  compoundOp?: string;
+  compoundRhs?: Expr;
   loc: Loc;
 }
 

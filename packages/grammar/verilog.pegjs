@@ -663,11 +663,14 @@ CompoundOp
 
 ForAssign
   = op:("++" { return "+"; } / "--" { return "-"; }) _ lv:LValue
-    { return { lv, expr: { type: "bin", op, l: lvalueToExpr(lv), r: oneNum() } }; }
+    { const r = oneNum();
+      return { lv, expr: { type: "bin", op, l: lvalueToExpr(lv), r }, compoundOp: op, compoundRhs: r }; }
   / lv:LValue _ op:("++" { return "+"; } / "--" { return "-"; })
-    { return { lv, expr: { type: "bin", op, l: lvalueToExpr(lv), r: oneNum() } }; }
+    { const r = oneNum();
+      return { lv, expr: { type: "bin", op, l: lvalueToExpr(lv), r }, compoundOp: op, compoundRhs: r }; }
   / lv:LValue _ op:CompoundOp _ e:Expr
-    { return { lv, expr: { type: "bin", op: op.slice(0, -1), l: lvalueToExpr(lv), r: e } }; }
+    { const bop = op.slice(0, -1);
+      return { lv, expr: { type: "bin", op: bop, l: lvalueToExpr(lv), r: e }, compoundOp: bop, compoundRhs: e }; }
   / lv:LValue _ "=" !"=" _ e:Expr
     { return { lv, expr: e }; }
 
@@ -1071,12 +1074,15 @@ Stmt
 
 AssignOrIncStmt
   = op:("++" { return "+"; } / "--" { return "-"; }) _ lv:LValue _ ";"
-    { return { type: "ba", lv, expr: { type: "bin", op, l: lvalueToExpr(lv), r: oneNum() }, loc: location() }; }
+    { const r = oneNum();
+      return { type: "ba", lv, expr: { type: "bin", op, l: lvalueToExpr(lv), r }, compoundOp: op, compoundRhs: r, loc: location() }; }
   / lv:LValue _ tail:(
         op:("++" { return "+"; } / "--" { return "-"; }) _ ";"
-          { return { type: "ba", lv, expr: { type: "bin", op, l: lvalueToExpr(lv), r: oneNum() }, loc: location() }; }
+          { const r = oneNum();
+            return { type: "ba", lv, expr: { type: "bin", op, l: lvalueToExpr(lv), r }, compoundOp: op, compoundRhs: r, loc: location() }; }
       / op:CompoundOp _ e:Expr _ ";"
-          { return { type: "ba", lv, expr: { type: "bin", op: op.slice(0, -1), l: lvalueToExpr(lv), r: e }, loc: location() }; }
+          { const bop = op.slice(0, -1);
+            return { type: "ba", lv, expr: { type: "bin", op: bop, l: lvalueToExpr(lv), r: e }, compoundOp: bop, compoundRhs: e, loc: location() }; }
       / "<=" _ e:Expr _ ";"
           { return { type: "nba", lv, expr: e, loc: location() }; }
       / "=" !"=" _ e:Expr _ ";"

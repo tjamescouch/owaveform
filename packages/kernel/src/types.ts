@@ -160,6 +160,10 @@ export interface KernelApi {
   fn: Record<string, (...args: number[]) => number>;
   /** functions with an argument or result wider than 32 bits */
   fnBig?: Record<string, (...args: bigint[]) => bigint>;
+  /** 4-state function evaluator for void, side-effecting, or x-carrying calls (F273) */
+  fn4?: Record<string, (...args: { v: bigint; x: bigint }[]) => { v: bigint; x: bigint }>;
+  /** functions that must run in 4-state even when all arguments are 2-state (F273) */
+  fnNeeds4?: Record<string, boolean>;
   /** selects of 32-bit values in compiled code, with positions outside the
    * vector handled as in the interpreter */
   rd?: (v: number, lo: number, w: number) => number;
@@ -167,8 +171,8 @@ export interface KernelApi {
   /** runtime $sformatf helper returning packed ASCII bytes and bit width */
   sformatf?: (args: (RtExpr | Str)[]) => { v: bigint; w: number };
   /** module-level variable/memory writes performed inside void/side-effecting functions */
-  writeSig?: (name: string, val: bigint) => void;
-  writeSigSlice?: (name: string, lo: bigint, w: number, val: bigint) => void;
+  writeSig?: (name: string, val: bigint, x?: bigint) => void;
+  writeSigSlice?: (name: string, lo: bigint, w: number, val: bigint, x?: bigint) => void;
   writeMem?: (name: string, idx: number, val: bigint) => void;
 }
 
