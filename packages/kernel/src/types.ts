@@ -134,6 +134,8 @@ export interface ProcDef {
   kind: ProcKind;
   /** edge processes: sensitivity items; comb: inferred level read set */
   sens: { edge: 'posedge' | 'negedge' | null; sig: string; bit?: number }[];
+  /** SystemVerilog flavour when written as always_ff / always_comb / always_latch */
+  sv?: 'ff' | 'comb' | 'latch';
   body: RtStmt;
 }
 

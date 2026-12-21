@@ -1,6 +1,7 @@
 export * from './types.js';
 export { elaborate, collectReads, collectWrites } from './elaborate.js';
 export {
+  type WidthCtx,
   evalExpr,
   evalConst,
   exprWidth,

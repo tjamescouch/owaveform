@@ -4384,18 +4384,28 @@ function elaboratePass2(
             throw new Error('free-running always must contain a nonzero # delay');
           out.processes.push({ kind: 'freerun', sens: [], body });
         } else if (item.sens === '*') {
-          if ((item as { sv?: string }).sv === 'ff')
+          if (item.sv === 'ff')
             throw new Error('always_ff needs an edge (posedge/negedge) in its sensitivity list');
-          out.processes.push({ kind: 'comb', sens: [], body });
+          out.processes.push({
+            kind: 'comb',
+            sens: [],
+            ...(item.sv ? { sv: item.sv } : {}),
+            body,
+          });
         } else {
           const hasEdge = item.sens.some((s: SensItem) => s.edge !== null);
           const allEdge = item.sens.every((s: SensItem) => s.edge !== null);
           if (hasEdge && !allEdge)
             throw new Error('mixed edge and level sensitivity is not supported');
-          if ((item as { sv?: string }).sv === 'ff' && !hasEdge)
+          if (item.sv === 'ff' && !hasEdge)
             throw new Error('always_ff needs an edge (posedge/negedge) in its sensitivity list');
           const sens = item.sens.map((s: SensItem) => resolveSensIn(scope, s));
-          out.processes.push({ kind: hasEdge ? 'edge' : 'comb', sens, body });
+          out.processes.push({
+            kind: hasEdge ? 'edge' : 'comb',
+            sens,
+            ...(item.sv ? { sv: item.sv } : {}),
+            body,
+          });
         }
         break;
       }

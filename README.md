@@ -9,13 +9,15 @@ Verilog, press run, read waveforms.
 
 The honest pitch: **the fastest path from RTL idea to waveform on a screen** — for
 education, interview prep, quick experiments, and embedding in docs and blog posts.
-Not SystemVerilog-complete (a focused SV subset — `logic`, `always_ff`/`always_comb`/`always_latch`,
-`bit`/`byte`/`shortint`/`int`/`longint`, `enum`/`typedef`, `unique`/`priority case`,
-`'0`/`'1`/`'x`/`'z` fill literals — is in, Icarus-checked), not a Verilator
+Not full IEEE 1800 OOP/SVA (an Icarus-13.0 `-g2012`-verified SystemVerilog RTL &
+testbench subset — `package`/`import`/`::`, `logic` & 2-state integers,
+`enum`/`typedef`, packed `struct`/`union` & multi-dim arrays, `'{} ` patterns,
+casts, `==?`/`!=?`, `$clog2`/`$bits`, `always_ff`/`always_comb`/`always_latch`,
+and `.port`/`.*` — is in), not a Verilator
 replacement. And it no longer stops at
-simulation: **the same engine synthesizes** (the sel2rtl-shaped subset:
-registered and hierarchical datapaths; combinational processes with control flow
-are not yet lowered) — the elaborated design lowers through
+simulation: **the same engine synthesizes** (`assign` datapaths, procedural
+`always_comb` control flow & loops with per-bit latch checking, inlined
+functions, and `always_ff` registers & hierarchies) — the elaborated design lowers through
 a word-level netlist to 4-input LUTs, flops, DSPs, and block RAM, emitted both as structural Verilog
 and as the Yosys-format JSON that nextpnr places on a real FPGA, with every stage
 held to the simulator bit-for-bit ([the synthesis story](#synthesis-the-netlist-you-can-check)).
@@ -32,15 +34,17 @@ pasted straight into the editor — output matches Icarus Verilog exactly._
   machines scale down) with X propagation and full-width (`>32`-bit) vectors —
   uninitialized regs read x, render red in the viewer, and answer "why is my
   output x?" honestly — plus parameters, hierarchy, memories, functions, tasks,
-  `while`/`repeat`, `initial`/`#n` testbenches, tristate `inout` buses, `signed`
-  arithmetic, `` `define``/`` `include`` preprocessing, and the SystemVerilog core —
-  `logic`, `always_ff`/`always_comb`/`always_latch`,
-  `bit`/`byte`/`shortint`/`int`/`longint`, `enum`/`typedef`,
-  `unique`/`priority case`, and `'0`/`'1`/`'x`/`'z` fill literals (`s == '1` at
-  `s`'s own width) — every deviation from IEEE 1364 documented in
+  `for`/`while`/`do..while`/`repeat`/`forever`, `initial`/`#n` testbenches,
+  tristate `inout` buses, `signed` arithmetic, function-like `` `define``/`` `include``
+  preprocessing, and SystemVerilog RTL & testbench constructs —
+  `package`/`import`/`::`, `logic`, `always_ff`/`always_comb`/`always_latch`,
+  `bit`/`byte`/`shortint`/`int`/`longint`, `enum`/`typedef`, packed
+  `struct`/`union` & multi-dim packed arrays, `'{} ` assignment patterns, type/width/sign casts,
+  `==?`/`!=?`, `$clog2`/`$bits`, `unique`/`priority case`, `.port`/`.*`, and `'0`/`'1`/`'x`/`'z`
+  fill literals (`s == '1` at `s`'s own width) — every deviation from IEEE 1364/1800 documented in
   [SEMANTICS.md](docs/SEMANTICS.md)
-- **Icarus Verilog 13.0 as the oracle**: a 708-seed differential fuzz corpus
-  (plain, x, signed, wide, and SystemVerilog stages 1 & 2), parameter/mixed fuzzers,
+- **Icarus Verilog 13.0 as the oracle**: a 758-seed differential fuzz corpus
+  (plain, x, signed, wide, and SystemVerilog stages 1, 2 & `-g2012` `sv3`), parameter/mixed fuzzers,
   and per-feature diff tests run in CI; date-seeded random suites fuzz nightly
 - **Multi-file projects**: open local folders, `.zip` archives, or multi-file
   bundles via `IMPORT ▾` (or drag and drop), switch top/testbench roots, and

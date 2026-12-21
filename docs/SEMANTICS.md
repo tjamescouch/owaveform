@@ -241,16 +241,17 @@ FSMs and case qualifiers):
   still catches genuine comb loops between blocks, and when it trips,
   the drained blocks stay wakeable (both halves of F117's freeze).
 
-## SystemVerilog RTL & testbench expansion (Tiers 1–4, 2026-12-21)
+## SystemVerilog RTL & testbench expansion (Tiers 1–5, 2026-12-21)
 
-Held to Icarus Verilog 13.0 (`-g2012`) in both compiled and interpreted modes:
+Held to Icarus Verilog 13.0 (`-g2012`) in both compiled and interpreted modes — including a 50-seed synthesizable SystemVerilog-2012 corpus (`sv3-seeds` 5001–5050) verified across RTL, word-level netlist, optimization passes, and ECP5 `LUT4`/`TRELLIS_FF` technology mapping:
 
 - **2-state integer types & signing**: `byte` (8b), `shortint` (16b), `int` (32b), and `longint` (64b) default to `signed` and accept `unsigned`; `bit`/`logic`/`reg`/`wire`/`integer` accept `signed` or `unsigned`.
 - **Typed parameters, `parameter type`, and casts**: `parameter int W = 8`, `localparam state_t S = IDLE`, and `parameter type T = shortint` (overridable via `#(.T(pkt_t))`); static casts (`T'(e)`, `int'(e)`), width casts (`W'(e)`, `(W+1)'(e)` preserving operand signedness), and sign casts (`signed'(e)`, `unsigned'(e)`).
-- **Preprocessor & system functions**: function-like macros with nested calls, `` ` `` stringification, ` ` `token pasting,` `elsif ``, `$clog2` (constant and runtime/synthesizable), `$bits(type_or_expr)`, array query functions (`$left`, `$right`, `$low`, `$high`, `$increment`, `$size`, `$dimensions`, `$unpacked_dimensions`), `$sformatf`, string literal packing, and `$info`/`$warning`/`$error`/`$fatal`.
+- **Preprocessor & system functions**: function-like macros with nested calls, `` `" `` stringification, ` ` `token pasting,` `elsif ``, `$clog2` (constant and runtime/synthesizable), `$bits(type_or_expr)`, array query functions (`$left`, `$right`, `$low`, `$high`, `$increment`, `$size`, `$dimensions`, `$unpacked_dimensions`), `$sformatf`, string literal packing, and `$info`/`$warning`/`$error`/`$fatal`.
 - **Operators, procedural control flow & connections**: wildcard equality (`==?`, `!=?` with asymmetric RHS `x`/`z`/`?` don't-cares; synthesizable for constant or 2-state RHS), compound assignments (`+=`..`>>>=`), `++`/`--` statements and `for` steps, inline typed `for (int i = 0; ...)` loops, `do..while`, `forever`, `break`, `continue`, early `return`, `function void` + `void'(fn())`, `automatic` vs. static function locals, default/omitted subroutine arguments, named procedural blocks (`begin : lbl ... end : lbl`) with block-local declarations, end-labels, inline `@(event)` and `wait(cond)` controls, and `.port` / `.*` port connection shorthands.
 - **Packed aggregates, multi-dimensional packed arrays & assignment patterns (`D27`)**: `struct packed (signed|unsigned)?` (MSB-first member packing; `twoState` iff every member is `twoState`), `union packed (signed|unsigned)?` (equal-width overlaid members; width mismatches refused by name), multi-dimensional packed arrays (`logic [3:0][7:0]`, ascending `[0:2][7:0]`, and `word_t [1:0]`), chained `.member` and `[idx]`/`[msb:lsb]`/`[base +: w]` projections on RHS and LHS, and positional/replicated assignment patterns (`'{e0, e1, ...}`, `'{N{...}}`) across packed structs/arrays/vectors and 1D/2D unpacked arrays (`int rom [4] = '{10, 20, 30, 40};`). Unpacked `struct`/`union` declarations are refused by name.
 - **Packages, imports & `::` scope resolution (`D28`)**: `package name; ... endpackage (: name)?` containing `parameter`/`localparam`, `typedef`, `enum`, packed `struct`/`union`/arrays, `function`, `task`, package variables, and package-to-package `import`s; explicit `pkg::sym` resolution across constants, types, static casts (`pkg::type_t'(e)`), `$bits(pkg::type_t)`, functions, tasks, and package variables; and `import pkg::sym;` / `import pkg::*;` in `$unit`, package, module header (`module m import pkg::*; #(...) (...);`), module body, and procedural block scopes (with lexical shadowing, explicit-over-wildcard disambiguation, and IEEE 1800-2012 §26.3 lazy ambiguity diagnosis on colliding wildcard imports). Contextual SV keywords (`byte`, `shortint`, `longint`, `unsigned`, `type`, `void`, `do`, `return`, `break`, `continue`, `struct`, `union`, `packed`, `package`, `endpackage`, `import`) remain legal identifiers in Verilog-2001 code (`F121`/`F128`).
+- **SystemVerilog synthesis lowering (`D29`)**: `@owaveform/synth` lowers procedural `always_comb` / `always @(*)` blocks (`if`/`else`, `case` with `unique`/`unique0`/`priority` or exhaustive constant arms, static `for` unrolling up to `1,024` iterations with runtime-conditional `break`/`continue`, block-local temporaries, default-then-override dynamic bit/slice/member writes, compound ops, LHS concatenations, and split multi-block struct/vector combinational drivers), refuses inferred latches per bit by signal name and refuses `always_latch`, inlines pure combinational module and package functions (including nested calls, early `return`, and statement-level `void` helper calls while refusing recursion and stateful static locals), and lowers static `for` loops, LHS concatenations, and constant/dynamic slice/struct-field NBAs inside `always_ff` / `@(edge clk)` (plus LHS concatenations on continuous `assign`).
 
 ## Language subset boundary (rejected today; deferred)
 
@@ -371,11 +372,9 @@ What still rejects at HEAD:
 
 ## CPU-milestone additions (2026-07-08)
 
-- **Preprocessor**: object-like `` `define `` only (no function-like macros);
-  `` `include `` resolves via callback (the app skips it with a warning — paste all
-  files into one buffer, defines apply globally); `` `ifdef/ifndef/else/endif ``;
-  `` `timescale `` stripped (time stays raw units). `parse()` itself also skips
-  `` `timescale ``, `` `default_nettype ``, `` `celldefine `` and `` `resetall `` lines, so a
+- **Preprocessor**: object-like and function-like `` `define `` macros (with nested invocations, `` `" `` stringification, and ` ` `token pasting);` `include `` resolves via callback (`@owaveform/project` resolves project headers; the single-buffer editor skips unresolved includes with a warning); `` `ifdef/ifndef/elsif/else/endif `;
+` `timescale `` stripped (time stays raw units). `parse()` itself also skips
+`` `timescale `, ` `default_nettype ``, `` `celldefine `and` `resetall `` lines, so a
   source that bypasses the preprocessor still parses.
 - **Initializers**: `reg x = 0;`, `integer i = 0;` and `output reg q = 0` run once,
   in order, before any process exists, so they are not edges. On a net
@@ -447,5 +446,4 @@ What still rejects at HEAD:
   one net and must connect to plain identifiers.
 - **First-write edges** (D11) are subsumed by D13 x-init: `initial reset_n = 0`
   async-resets because the real x→0 transition is a negedge, exactly like Icarus.
-- **for/integer**: loops execute with a 1M-iteration guard; only
-  `for (i = a; cond; i = expr)` form.
+- **for/integer**: runtime loops execute with a 1M-iteration guard (supporting inline typed headers `for (int i = 0; ...)` and `++`/`--`/compound steps; synthesis statically unrolls constant-bounded `for` loops up to `1,024` iterations).

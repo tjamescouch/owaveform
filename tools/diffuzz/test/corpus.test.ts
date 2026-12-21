@@ -6,10 +6,10 @@ import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { generate } from '../src/gen.js';
-import { hasIcarus, runCase, runWideCase } from '../src/run.js';
+import { hasIcarus, runCase, runSv3Case, runWideCase } from '../src/run.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const { seeds, xseeds, sseeds, svseeds, sv2seeds, wseeds } = JSON.parse(
+const { seeds, xseeds, sseeds, svseeds, sv2seeds, sv3seeds, wseeds } = JSON.parse(
   readFileSync(join(here, '..', 'corpus.json'), 'utf8'),
 ) as {
   seeds: number[];
@@ -17,6 +17,7 @@ const { seeds, xseeds, sseeds, svseeds, sv2seeds, wseeds } = JSON.parse(
   sseeds: number[];
   svseeds: number[];
   sv2seeds: number[];
+  sv3seeds: number[];
   wseeds: number[];
 };
 
@@ -90,6 +91,20 @@ describe.skipIf(!hasIcarus())('diffuzz SystemVerilog-mode corpus vs Icarus (SV s
     });
   }
 });
+
+describe.skipIf(!hasIcarus())(
+  'diffuzz SystemVerilog-2012 corpus vs Icarus (SV Tiers 1-5, -g2012)',
+  () => {
+    for (let i = 0; i < sv3seeds.length; i += CHUNK) {
+      const chunk = sv3seeds.slice(i, i + CHUNK);
+      it(`sv3-seeds ${chunk[0]}\u2013${chunk[chunk.length - 1]}`, () => {
+        for (const seed of chunk) {
+          expect(runSv3Case(seed), `sv3-seed ${seed}`).toBeNull();
+        }
+      });
+    }
+  },
+);
 
 describe.skipIf(!hasIcarus())('diffuzz signed-mode corpus vs Icarus (ROADMAP stage 2)', () => {
   for (let i = 0; i < sseeds.length; i += CHUNK) {
