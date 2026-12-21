@@ -1289,10 +1289,36 @@ class ContAssignProc implements Wakeable {
   }
 }
 
-/** does this expression contain an x/z literal (or, with zOnly, a z) anywhere? */
+/** does this expression contain an x/z literal (or, with zOnly, can it drive z)? */
 function hasZLiteral(e: RtExpr, zOnly = false): boolean {
   if (!e || typeof e !== 'object') return false;
-  if (e.type === 'num') return !!(e.zmask || e.wideZ) || (!zOnly && !!(e.xmask || e.wideX));
+  if (e.type === 'num') {
+    return (
+      !!(e.zmask || e.wideZ || e.fill === 'z') ||
+      (!zOnly && !!(e.xmask || e.wideX || e.fill === 'x'))
+    );
+  }
+  if (zOnly) {
+    // Only z-transparent value paths can drive z onto a wide net; comparison
+    // operands (`==? 4'b1??1`, `=== 4'bzzzz`), conditions, indices, and
+    // arithmetic/bitwise operators never produce z (F275).
+    switch (e.type) {
+      case 'cond':
+        return hasZLiteral(e.t, true) || hasZLiteral(e.f, true);
+      case 'concat':
+      case 'repl':
+        return e.parts.some((p) => hasZLiteral(p, true));
+      case 'cast':
+        return !(e.target.kind === 'resolved' && e.target.twoState) && hasZLiteral(e.expr, true);
+      case 'sys':
+        return (
+          (e.name === 'signed' || e.name === 'unsigned') &&
+          !!e.args?.some((a) => hasZLiteral(a, true))
+        );
+      default:
+        return false;
+    }
+  }
   for (const k of ['l', 'r', 'e', 'c', 't', 'f', 'idx', 'expr'] as const) {
     const sub = (e as unknown as Record<string, RtExpr>)[k];
     if (sub && hasZLiteral(sub, zOnly)) return true;

@@ -289,7 +289,7 @@ export function evalBig(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): VXB {
       }
       if (e.name === 'clog2' && e.args?.length === 1) {
         const r = evalBig(e.args[0], ctx);
-        if (r.x !== 0n) return allX;
+        if (r.x !== 0n) return extB({ v: 0n, x: 0xffffffffn }, 32, W, sx);
         return extB({ v: BigInt(clog2BigInt(r.v)), x: 0n }, 32, W, sx);
       }
       if (e.name === 'sformatf' && ctx.K.sformatf) {

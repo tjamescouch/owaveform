@@ -993,7 +993,9 @@ class Builder {
         }
         if (e.name === 'clog2' && e.args?.length === 1) {
           const aw = selfWidth(e.args[0], ctx);
-          const xNet = this.expr(e.args[0], aw, false);
+          const as_ = selfSigned(e.args[0], ctx);
+          const rawNet = this.expr(e.args[0], aw, as_);
+          const xNet = this.coerceToVar(rawNet, aw, false);
           let acc = this.constN(0, 32, true);
           for (let k = 1; k <= aw; k++) {
             const thresh = this.constBig(1n << BigInt(k - 1), aw, false);
