@@ -550,3 +550,29 @@ Both evaluators, waveform/VCD traces, and `@owaveform/synth` (`slice` cells for
 constant offsets, logical right-shift + width `cast` for dynamic packed-array
 indexing, and `roms` initialization for constant unpacked array initializers)
 work uniformly without duplicating datapath evaluation.
+
+## D28 — Lexical package scopes, $unit import snapshots, and multi-file package auto-ordering (2026-12-21)
+
+SystemVerilog `package` declarations, `import pkg::sym` / `import pkg::*`, and
+`pkg::sym` scope resolution (`IEEE 1800-2017 §26`) extend `LexScope` directly
+rather than textually inlining packages:
+
+- **Kernel elaboration (`elaborate.ts`)**: Pass 1 walks `ast.topItems` in
+  compilation-unit order, elaborating each `PackageDecl` into its own `'package'`
+  `LexScope` (inheriting a snapshot of `$unit` imports seen prior to that
+  package, with package typedefs evaluated in the package's own `paramEnv` so
+  internal `localparam` widths cannot be shadowed by consumer modules) and
+  capturing per-module `$unit` import snapshots. Module header `import`s run
+  before parameter and port elaboration; module-body and procedural-block
+  `import`s attach to their respective lexical scopes. Local declarations take
+  precedence over imports, explicit imports disambiguate wildcard imports, and
+  colliding wildcard imports fault only when the ambiguous symbol is referenced.
+- **Multi-file projects (`@owaveform/project` & `@owaveform/app`)**: explicit
+  `owaveform.json` manifests preserve `manifest.files` macro order, reject
+  cross-file duplicate package definitions (`DUPLICATE_PACKAGE`) with both
+  `<file>:<line>`s, and include transitively referenced package files in
+  `reachableFiles` (pruning unused packages from `#proj=` bundles). Plain-folder
+  and ZIP auto-discovery (`hasManifest === false`) topologically orders
+  package-declaring `.sv` files ahead of consumers (`orderFilesByPackages`) so
+  out-of-alphabetical-order folders (`alu.sv`, `z_pkg.sv`) compile out of the
+  box.

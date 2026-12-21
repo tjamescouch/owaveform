@@ -31,6 +31,7 @@ import type {
   GenItem,
   HierSeg,
   HierStep,
+  ImportDecl,
   Initial,
   IntKind,
   Loc,
@@ -43,6 +44,7 @@ import type {
   Stmt,
   Str,
   TaskCall,
+  TopItem,
   TypeSpec,
 } from '@owaveform/grammar';
 import type {
@@ -142,11 +144,17 @@ type Pass2Action =
   | { kind: 'child'; scope: LexScope };
 
 interface LexScope {
-  kind: 'module' | 'gen';
+  kind: 'module' | 'gen' | 'package' | 'unit';
   modName?: string;
   path: string;
-  /** Enclosing lexical scope within the same module (`null` across module boundaries). */
+  /** Enclosing lexical scope (`unit` scope at module/package root). */
   lexicalParent: LexScope | null;
+  /** Shared map of elaborated package scopes in the design. */
+  packages: Map<string, LexScope>;
+  /** Explicit `import pkg::sym;` bindings (`sym -> pkg`). */
+  explicitImports: Map<string, string>;
+  /** Wildcard `import pkg::*;` package names in declaration order. */
+  wildcardImports: string[];
   /** Child module instances, generate blocks, tasks, and named procedural blocks. */
   children: Map<string, LexScope>;
   params: Map<string, ParamEntry>;
@@ -182,14 +190,82 @@ const ARRAY_QUERY_FNS = new Set([
  * Dynamic `ConstEnv` view walking `scope -> scope.lexicalParent -> ...`
  * without copying maps on every generate loop iteration.
  */
+function splitQualName(name: string): { pkg: string; sym: string } | null {
+  const idx = name.indexOf('::');
+  if (idx === -1) return null;
+  return { pkg: name.slice(0, idx), sym: name.slice(idx + 2) };
+}
+
+function getPackageScope(scope: LexScope, pkgName: string, loc?: Loc): LexScope {
+  const pkg = scope.packages.get(pkgName);
+  if (!pkg) throw errWithLoc(`unknown package '${pkgName}'`, loc);
+  return pkg;
+}
+
+function pkgHasSymbol(pkg: LexScope, sym: string): boolean {
+  return pkg.params.has(sym) || pkg.typedefs.has(sym) || pkg.names.has(sym);
+}
+
+function applyImportDecl(scope: LexScope, imp: ImportDecl): void {
+  for (const it of imp.items) {
+    const pkg = getPackageScope(scope, it.pkg, imp.loc);
+    if (it.name === '*') {
+      if (!scope.wildcardImports.includes(it.pkg)) {
+        scope.wildcardImports.push(it.pkg);
+      }
+    } else {
+      if (!pkgHasSymbol(pkg, it.name)) {
+        throw errWithLoc(`symbol '${it.name}' not found in package '${it.pkg}'`, imp.loc);
+      }
+      const prev = scope.explicitImports.get(it.name);
+      if (prev !== undefined && prev !== it.pkg) {
+        throw errWithLoc(
+          `conflicting explicit import of '${it.name}' from packages '${prev}' and '${it.pkg}'`,
+          imp.loc,
+        );
+      }
+      scope.explicitImports.set(it.name, it.pkg);
+    }
+  }
+}
+
+function findImportedPackageInScope(s: LexScope, sym: string): LexScope | undefined {
+  const expPkgName = s.explicitImports.get(sym);
+  if (expPkgName !== undefined) {
+    return getPackageScope(s, expPkgName);
+  }
+  let hit: LexScope | undefined;
+  let hitName: string | undefined;
+  for (const wPkgName of s.wildcardImports) {
+    const wPkg = getPackageScope(s, wPkgName);
+    if (pkgHasSymbol(wPkg, sym)) {
+      if (hit && hitName !== wPkgName) {
+        throw new Error(
+          `ambiguous wildcard import of '${sym}' from packages '${hitName}' and '${wPkgName}'`,
+        );
+      }
+      hit = wPkg;
+      hitName = wPkgName;
+    }
+  }
+  return hit;
+}
+
 class LexicalParamEnv {
   constructor(private readonly scope: LexScope) {}
 
   get(key: string): ParamEntry | undefined {
+    const q = splitQualName(key);
+    if (q) {
+      const pkg = getPackageScope(this.scope, q.pkg);
+      return pkg.params.get(q.sym);
+    }
     for (let s: LexScope | null = this.scope; s !== null; s = s.lexicalParent) {
       const p = s.params.get(key);
       if (p !== undefined) return p;
-      if (s.names.has(key)) return undefined;
+      if (s.names.has(key) || s.typedefs.has(key)) return undefined;
+      const impPkg = findImportedPackageInScope(s, key);
+      if (impPkg) return impPkg.params.get(key);
     }
     return undefined;
   }
@@ -199,27 +275,46 @@ class LexicalParamEnv {
   }
 
   resolveType = (name: string): ResolvedTypeInfo | undefined => {
+    const q = splitQualName(name);
+    if (q) {
+      const pkg = getPackageScope(this.scope, q.pkg);
+      const ts = pkg.typedefs.get(q.sym);
+      return ts !== undefined ? resolveTypeSpecInEnv(ts, pkg.paramEnv) : undefined;
+    }
     for (let s: LexScope | null = this.scope; s !== null; s = s.lexicalParent) {
       const ts = s.typedefs.get(name);
       if (ts !== undefined) {
         return resolveTypeSpecInEnv(ts, s.paramEnv);
+      }
+      if (s.params.has(name) || s.names.has(name)) return undefined;
+      const impPkg = findImportedPackageInScope(s, name);
+      if (impPkg) {
+        const pts = impPkg.typedefs.get(name);
+        return pts !== undefined ? resolveTypeSpecInEnv(pts, impPkg.paramEnv) : undefined;
       }
     }
     return undefined;
   };
 
   resolveDims = (name: string): ResolvedDimsInfo | undefined => {
+    const q = splitQualName(name);
+    if (q) {
+      const pkg = getPackageScope(this.scope, q.pkg);
+      return pkg.dims.get(q.sym);
+    }
     for (let s: LexScope | null = this.scope; s !== null; s = s.lexicalParent) {
       const d = s.dims.get(name);
       if (d !== undefined) return d;
+      const impPkg = findImportedPackageInScope(s, name);
+      if (impPkg) return impPkg.dims.get(name);
     }
     return undefined;
   };
 
   get size(): number {
-    let total = 0;
+    let total = this.scope.packages.size;
     for (let s: LexScope | null = this.scope; s !== null; s = s.lexicalParent) {
-      total += s.params.size + s.typedefs.size;
+      total += s.params.size + s.typedefs.size + s.explicitImports.size + s.wildcardImports.length;
     }
     return total;
   }
@@ -238,16 +333,20 @@ function overlayEnv(base: ConstEnv, key: string, entry: ParamEntry): ConstEnv {
 }
 
 function createScope(
-  kind: 'module' | 'gen',
+  kind: 'module' | 'gen' | 'package' | 'unit',
   path: string,
   lexicalParent: LexScope | null,
   modName?: string,
+  packages?: Map<string, LexScope>,
 ): LexScope {
   const scope: LexScope = {
     kind,
     ...(modName ? { modName } : {}),
     path,
     lexicalParent,
+    packages: packages ?? lexicalParent?.packages ?? new Map(),
+    explicitImports: new Map(),
+    wildcardImports: [],
     children: new Map(),
     params: new Map(),
     paramEnv: new Map(),
@@ -266,9 +365,19 @@ function createScope(
   return scope;
 }
 
+function snapshotUnitScope(unit: LexScope): LexScope | null {
+  if (unit.explicitImports.size === 0 && unit.wildcardImports.length === 0) return null;
+  const snap = createScope('unit', '', null, undefined, unit.packages);
+  for (const [k, v] of unit.explicitImports) snap.explicitImports.set(k, v);
+  snap.wildcardImports.push(...unit.wildcardImports);
+  return snap;
+}
+
 function enclosingModuleScope(scope: LexScope): LexScope {
   let cur = scope;
-  while (cur.lexicalParent !== null) cur = cur.lexicalParent;
+  while (cur.lexicalParent !== null && cur.kind !== 'module' && cur.kind !== 'package') {
+    cur = cur.lexicalParent;
+  }
   return cur;
 }
 
@@ -283,9 +392,21 @@ function findTypedef(
   scope: LexScope,
   name: string,
 ): { spec: TypeSpec; owner: LexScope } | undefined {
+  const q = splitQualName(name);
+  if (q) {
+    const pkg = getPackageScope(scope, q.pkg);
+    const t = pkg.typedefs.get(q.sym);
+    return t !== undefined ? { spec: t, owner: pkg } : undefined;
+  }
   for (let s: LexScope | null = scope; s !== null; s = s.lexicalParent) {
     const t = s.typedefs.get(name);
     if (t !== undefined) return { spec: t, owner: s };
+    if (s.params.has(name) || s.names.has(name)) return undefined;
+    const impPkg = findImportedPackageInScope(s, name);
+    if (impPkg) {
+      const pt = impPkg.typedefs.get(name);
+      return pt !== undefined ? { spec: pt, owner: impPkg } : undefined;
+    }
   }
   return undefined;
 }
@@ -350,6 +471,41 @@ export function elaborate(ast: AstDesign, topName?: string): Design {
   };
 
   const procBlockScopes = new WeakMap<Block, LexScope>();
+  const packages = new Map<string, LexScope>();
+  const modUnitScopes = new Map<Module, LexScope | null>();
+  const runningUnit = createScope('unit', '', null, undefined, packages);
+  const topItems: TopItem[] = ast.topItems ?? ast.modules;
+
+  for (const ti of topItems) {
+    if (ti.type === 'import') {
+      applyImportDecl(runningUnit, ti);
+    } else if (ti.type === 'package') {
+      if (packages.has(ti.name)) {
+        throw errWithLoc('duplicate package: ' + ti.name, ti.loc);
+      }
+      const pkgScope = createScope(
+        'package',
+        ti.name,
+        snapshotUnitScope(runningUnit),
+        ti.name,
+        packages,
+      );
+      packages.set(ti.name, pkgScope);
+      elaborateItemsPass1(
+        ti.items,
+        pkgScope,
+        modules,
+        out,
+        new Set(),
+        procBlockScopes,
+        false,
+        packages,
+        modUnitScopes,
+      );
+    } else {
+      modUnitScopes.set(ti, snapshotUnitScope(runningUnit));
+    }
+  }
 
   // Pass 1: build the full module/generate/block scope hierarchy and all declarations.
   const { scope: rootScope } = instantiatePass1(
@@ -361,10 +517,18 @@ export function elaborate(ast: AstDesign, topName?: string): Design {
     out,
     new Set(),
     procBlockScopes,
+    packages,
+    modUnitScopes,
   );
   // Pass 2a: elaborate default subroutine argument expressions in their declaring scopes.
+  for (const pkgScope of packages.values()) {
+    elaboratePass2(pkgScope, rootScope, out, procBlockScopes, true);
+  }
   elaboratePass2(rootScope, rootScope, out, procBlockScopes, true);
   // Pass 2b: elaborate function bodies, initializers, assigns, processes, and connections.
+  for (const pkgScope of packages.values()) {
+    elaboratePass2(pkgScope, rootScope, out, procBlockScopes, false);
+  }
   elaboratePass2(rootScope, rootScope, out, procBlockScopes, false);
   return out;
 }
@@ -882,13 +1046,19 @@ function instantiatePass1(
   out: Design,
   stack: Set<string>,
   procBlockScopes: WeakMap<Block, LexScope>,
+  packages: Map<string, LexScope>,
+  modUnitScopes: Map<Module, LexScope | null>,
   instLoc?: Loc,
 ): { scope: LexScope; ports: PortInfo[] } {
   if (stack.has(mod.name)) {
     throw errWithLoc('recursive instantiation of module ' + mod.name, instLoc);
   }
   const nextStack = new Set(stack).add(mod.name);
-  const modScope = createScope('module', path, null, mod.name);
+  const modScope = createScope('module', path, modUnitScopes.get(mod) ?? null, mod.name, packages);
+
+  for (const imp of mod.imports ?? []) {
+    applyImportDecl(modScope, imp);
+  }
 
   // Evaluate header parameters, top-level module parameters/localparams, type
   // parameters, and top-level enum constants in exact declaration order.
@@ -916,7 +1086,9 @@ function instantiatePass1(
   }
 
   for (const item of mod.items) {
-    if (item.type === 'paramdecl') {
+    if (item.type === 'import') {
+      applyImportDecl(modScope, item);
+    } else if (item.type === 'paramdecl') {
       if (item.isType && item.typeParams) {
         for (const tp of item.typeParams) {
           const spec =
@@ -1000,7 +1172,17 @@ function instantiatePass1(
   }
 
   // Walk module items (top-level paramdecls/typedefs/enums were already evaluated above).
-  elaborateItemsPass1(mod.items, modScope, modules, out, nextStack, procBlockScopes, true);
+  elaborateItemsPass1(
+    mod.items,
+    modScope,
+    modules,
+    out,
+    nextStack,
+    procBlockScopes,
+    true,
+    packages,
+    modUnitScopes,
+  );
 
   const ports: PortInfo[] = mod.ports.map((p) => {
     const name = p.name;
@@ -1137,6 +1319,9 @@ function elaborateDeclPass1(item: Decl, scope: LexScope, out: Design): void {
 
 function elaborateBlockLocalItemPass1(item: BlockDeclItem, scope: LexScope, out: Design): void {
   switch (item.type) {
+    case 'import':
+      applyImportDecl(scope, item);
+      break;
     case 'paramdecl':
       if (item.isType && item.typeParams) {
         for (const tp of item.typeParams) {
@@ -1291,11 +1476,23 @@ function elaborateItemsPass1(
   stack: Set<string>,
   procBlockScopes: WeakMap<Block, LexScope>,
   skipModuleTopParams: boolean,
+  packages: Map<string, LexScope>,
+  modUnitScopes: Map<Module, LexScope | null>,
 ): void {
   const enterGenBlock = (body: GenBody, seg: string): void => {
     const childScope = createScope('gen', flatName(scope.path, seg), scope);
     registerChildScope(scope, seg, childScope);
-    elaborateItemsPass1(body.items, childScope, modules, out, stack, procBlockScopes, false);
+    elaborateItemsPass1(
+      body.items,
+      childScope,
+      modules,
+      out,
+      stack,
+      procBlockScopes,
+      false,
+      packages,
+      modUnitScopes,
+    );
   };
 
   const elaborateGenIf = (gif: GenIf, idx: number): void => {
@@ -1318,12 +1515,26 @@ function elaborateItemsPass1(
 
   for (const item of items) {
     switch (item.type) {
+      case 'import':
+        if (!skipModuleTopParams) applyImportDecl(scope, item);
+        break;
+
       case 'genvar':
         for (const n of item.names) scope.genvars.add(n);
         break;
 
       case 'generate':
-        elaborateItemsPass1(item.items, scope, modules, out, stack, procBlockScopes, false);
+        elaborateItemsPass1(
+          item.items,
+          scope,
+          modules,
+          out,
+          stack,
+          procBlockScopes,
+          false,
+          packages,
+          modUnitScopes,
+        );
         break;
 
       case 'genif': {
@@ -1360,6 +1571,8 @@ function elaborateItemsPass1(
             stack,
             procBlockScopes,
             false,
+            packages,
+            modUnitScopes,
           );
           v = constPosition(evalConstant(item.step.expr, iterEnv)) | 0;
         }
@@ -1627,6 +1840,8 @@ function elaborateItemsPass1(
           out,
           stack,
           procBlockScopes,
+          packages,
+          modUnitScopes,
           item.loc,
         );
         if (scope.children.has(item.inst)) {
@@ -2001,6 +2216,18 @@ function elaboratePass2(
   ): { base: ResolvedRef; ops: ProjOp[] } | null => {
     const steps = toChainSteps(ref);
     const first = steps[0];
+
+    const q = splitQualName(first.name);
+    if (q) {
+      const pkg = getPackageScope(curScope, q.pkg);
+      const found = scopeEntryToRef(pkg, q.sym);
+      if (found) {
+        return { base: found, ops: stepsToOps(first.sels, steps.slice(1)) };
+      }
+      if (!allowImplicit && pkg.typedefs.has(q.sym)) return null;
+      throw new Error(`symbol '${q.sym}' not found in package '${q.pkg}'`);
+    }
+
     const local = locals?.get(first.name);
     if (local) {
       return {
@@ -2020,6 +2247,21 @@ function elaboratePass2(
         if (found) {
           return { base: found, ops: stepsToOps(first.sels, []) };
         }
+        if (s.typedefs.has(first.name)) {
+          if (!allowImplicit) return null;
+          throw new Error(`type '${first.name}' cannot be used as a value`);
+        }
+        const impPkg = findImportedPackageInScope(s, first.name);
+        if (impPkg) {
+          const impFound = scopeEntryToRef(impPkg, first.name);
+          if (impFound) {
+            return { base: impFound, ops: stepsToOps(first.sels, []) };
+          }
+          if (impPkg.typedefs.has(first.name)) {
+            if (!allowImplicit) return null;
+            throw new Error(`type '${first.name}' cannot be used as a value`);
+          }
+        }
       }
       if (!allowImplicit) return null;
       const flat = implicitDeclare(curScope, first.name);
@@ -2038,6 +2280,13 @@ function elaboratePass2(
       const found = scopeEntryToRef(s, first.name);
       if (found) {
         return { base: found, ops: stepsToOps(first.sels, steps.slice(1)) };
+      }
+      const impPkg = findImportedPackageInScope(s, first.name);
+      if (impPkg) {
+        const impFound = scopeEntryToRef(impPkg, first.name);
+        if (impFound) {
+          return { base: impFound, ops: stepsToOps(first.sels, steps.slice(1)) };
+        }
       }
     }
 
@@ -2066,6 +2315,15 @@ function elaboratePass2(
     curScope: LexScope,
     ref: { name: string; path?: HierSeg[] },
   ): { kind: 'fn'; flat: string } => {
+    const q = splitQualName(ref.name);
+    if (q) {
+      const pkg = getPackageScope(curScope, q.pkg);
+      const ent = pkg.names.get(q.sym);
+      if (!ent || ent.kind !== 'fn') {
+        throw new Error(`unknown function '${q.sym}' in package '${q.pkg}'`);
+      }
+      return ent;
+    }
     const hier = splitHierRef(curScope, ref);
     if (hier) {
       const r = resolveHierarchical(curScope, rootScope, hier.prefix, hier.leaf, hier.label);
@@ -2078,7 +2336,13 @@ function elaboratePass2(
         if (ent.kind !== 'fn') break;
         return ent;
       }
-      if (s.params.has(ref.name)) break;
+      if (s.params.has(ref.name) || s.typedefs.has(ref.name)) break;
+      const impPkg = findImportedPackageInScope(s, ref.name);
+      if (impPkg) {
+        const impEnt = impPkg.names.get(ref.name);
+        if (impEnt && impEnt.kind === 'fn') return impEnt;
+        break;
+      }
     }
     throw new Error('unknown function: ' + ref.name);
   };
@@ -2088,6 +2352,17 @@ function elaboratePass2(
     ref: { name: string; path?: HierSeg[] },
     voidCast?: boolean,
   ): { kind: 'fn' | 'task'; flat: string } => {
+    const q = splitQualName(ref.name);
+    if (q) {
+      const pkg = getPackageScope(curScope, q.pkg);
+      const ent = pkg.names.get(q.sym);
+      if (!ent || (ent.kind !== 'fn' && ent.kind !== 'task')) {
+        throw new Error(
+          `unknown ${voidCast ? 'function' : 'task'} '${q.sym}' in package '${q.pkg}'`,
+        );
+      }
+      return ent;
+    }
     const hier = splitHierRef(curScope, ref);
     if (hier) {
       const r = resolveHierarchical(curScope, rootScope, hier.prefix, hier.leaf, hier.label);
@@ -2100,7 +2375,13 @@ function elaboratePass2(
         if (ent.kind === 'fn' || ent.kind === 'task') return ent;
         break;
       }
-      if (s.params.has(ref.name)) break;
+      if (s.params.has(ref.name) || s.typedefs.has(ref.name)) break;
+      const impPkg = findImportedPackageInScope(s, ref.name);
+      if (impPkg) {
+        const impEnt = impPkg.names.get(ref.name);
+        if (impEnt && (impEnt.kind === 'fn' || impEnt.kind === 'task')) return impEnt;
+        break;
+      }
     }
     throw new Error(`unknown ${voidCast ? 'function' : 'task'}: ${ref.name}`);
   };
@@ -3470,6 +3751,9 @@ function elaboratePass2(
 
     for (const item of decls) {
       switch (item.type) {
+        case 'import':
+          applyImportDecl(fnBlkScope, item);
+          break;
         case 'paramdecl':
           if (item.isType && item.typeParams) {
             for (const tp of item.typeParams) {

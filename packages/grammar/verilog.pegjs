@@ -148,18 +148,70 @@
 }
 
 Start
-  = _ modules:(Module _)+
-    { return { type: "design", modules: modules.map(m => m[0]) }; }
+  = _ items:(TopItem _)+
+    { const topItems = items.map(i => i[0]);
+      const modules = topItems.filter(i => i.type === "module");
+      const packages = topItems.filter(i => i.type === "package");
+      const imports = topItems.filter(i => i.type === "import");
+      return {
+        type: "design",
+        modules,
+        ...(packages.length ? { packages } : {}),
+        ...(imports.length ? { imports } : {}),
+        topItems
+      }; }
+
+TopItem
+  = Module
+  / PackageDecl
+  / ImportDecl
 
 EndLabel
   = _ ":" _ name:Ident { return name; }
 
+PackageDecl
+  = "package" !IdChar __ name:Ident _ ";" _ items:(PackageItem _)* "endpackage" !IdChar endLbl:EndLabel?
+    { if (endLbl && endLbl !== name) error(`endpackage label '${endLbl}' does not match package '${name}'`);
+      return {
+        type: "package",
+        name,
+        items: items.map(i => i[0]),
+        ...(endLbl ? { endLabel: endLbl } : {}),
+        loc: location()
+      }; }
+
+PackageItem
+  = ImportDecl
+  / ParamItem
+  / TypedefDecl
+  / BlockVarDecl
+  / FunctionDecl
+  / TaskDecl
+  / TypedDecl
+
+ImportDecl
+  = "import" !IdChar __ &(Ident _ "::") head:ImportItem tail:(_ "," _ ImportItem)* _ ";"
+    { return { type: "import", items: [head, ...tail.map(t => t[3])], loc: location() }; }
+
+ImportItem
+  = pkg:Ident _ "::" _ "*" { return { pkg, name: "*" }; }
+  / pkg:Ident _ "::" _ name:Ident { return { pkg, name }; }
+
+QualIdent
+  = pkg:Ident _ "::" _ sym:Ident { return pkg + "::" + sym; }
+
+TypeIdent
+  = QualIdent
+  / Ident
+
 Module
-  = MODULE __ name:Ident _ params:ParamHeader? _ ports:PortList? _ ";" _ items:(Item _)* ENDMODULE endLbl:EndLabel?
+  = MODULE __ name:Ident _ imports:(ImportDecl _)* params:ParamHeader? _ ports:PortList? _ ";" _ items:(Item _)* ENDMODULE endLbl:EndLabel?
     { if (endLbl && endLbl !== name) error(`endmodule label '${endLbl}' does not match module '${name}'`);
+      const imps = imports.map(i => i[0]);
       return {
         type: "module",
         name,
+        ...(imps.length ? { imports: imps } : {}),
         params: params || [],
         ports: ports || [],
         items: items.map(i => i[0]),
@@ -212,7 +264,7 @@ ParamDataType
     { return { t: "net", kind, signed: resolveSigned(sgn && sgn[0], false), ...packRangeProps(ranges) }; }
   / kind:IntKind _ sgn:(Signing __)?
     { return { t: "net", kind, signed: resolveSigned(sgn && sgn[0], true), range: null }; }
-  / tname:Ident _ ranges:PackedRanges? &(_ Ident _ ("=" / ",")) 
+  / tname:TypeIdent _ ranges:PackedRanges? &(_ Ident _ ("=" / ",")) 
     { return { t: "ref", name: tname, ...(ranges ? packRangeProps(ranges) : {}) }; }
 
 PortList
@@ -241,7 +293,7 @@ PortItem
     { if (init && dir !== "output") error("only an output port can have an initial value");
       return { type: "ansi", dir, kind: null, signed: sgn === "signed", ...packRangeProps(ranges), name,
                ...(init ? { init: init[3] } : {}) }; }
-  / dir:Direction __ tname:Ident _ ranges:PackedRanges? _ name:Ident init:(_ "=" _ Expr)?
+  / dir:Direction __ tname:TypeIdent _ ranges:PackedRanges? _ name:Ident init:(_ "=" _ Expr)?
     { if (init && dir !== "output") error("only an output port can have an initial value");
       return { type: "ansi", dir, kind: null, tname, signed: false, ...packRangeProps(ranges), name,
                ...(init ? { init: init[3] } : {}) }; }
@@ -281,7 +333,7 @@ IntKind
   / BYTE { return "byte"; }
   / INT { return "int"; }
 
-Item = ParamItem / TypedefDecl / Decl / AssignStmt / AlwaysBlock / InitialBlock / FunctionDecl / TaskDecl / GenvarDecl / GenerateBlock / GateInst / Instantiation / TypedDecl
+Item = ImportDecl / ParamItem / TypedefDecl / Decl / AssignStmt / AlwaysBlock / InitialBlock / FunctionDecl / TaskDecl / GenvarDecl / GenerateBlock / GateInst / Instantiation / TypedDecl
 
 GenvarDecl
   = GENVAR __ names:IdentList _ ";"
@@ -345,7 +397,7 @@ Decl
   / dir:Direction __ sgn:Signing _ ranges:PackedRanges? _ vars:VarInitList _ ";"
     { if (dir !== "output" && vars.inits) error("only an output port can have an initial value");
       return { type: "decl", dir, kind: null, signed: sgn === "signed", ...packRangeProps(ranges), ...vars }; }
-  / dir:Direction __ tname:Ident _ ranges:PackedRanges? _ vars:VarInitList _ ";"
+  / dir:Direction __ tname:TypeIdent _ ranges:PackedRanges? _ vars:VarInitList _ ";"
     { if (dir !== "output" && vars.inits) error("only an output port can have an initial value");
       return { type: "decl", dir, kind: null, tname, signed: false, ...packRangeProps(ranges), ...vars }; }
   / dir:Direction _ ranges:PackedRanges? _ vars:VarInitList _ ";"
@@ -422,7 +474,7 @@ TypeSpec
     { return { t: "net", kind, signed: resolveSigned(sgn && sgn[0], false), ...packRangeProps(ranges) }; }
   / kind:IntKind _ sgn:(Signing)?
     { return { t: "net", kind, signed: resolveSigned(sgn, true), range: null }; }
-  / name:Ident _ ranges:PackedRanges?
+  / name:TypeIdent _ ranges:PackedRanges?
     { return { t: "ref", name, ...(ranges ? packRangeProps(ranges) : {}) }; }
 
 // TypeSpecs that cannot be confused with a plain expression/identifier
@@ -469,9 +521,9 @@ StructMember
         spec: { t: "net", kind, signed: resolveSigned(sgn && sgn[0], true), range: null },
         names
       }; }
-  / !NonTypeDeclHead tname:Ident _ ranges:PackedRanges _ names:IdentList _ ";"
+  / !NonTypeDeclHead tname:TypeIdent _ ranges:PackedRanges _ names:IdentList _ ";"
     { return { spec: { t: "ref", name: tname, ...packRangeProps(ranges) }, names }; }
-  / !NonTypeDeclHead tname:Ident __ names:IdentList _ ";"
+  / !NonTypeDeclHead tname:TypeIdent __ names:IdentList _ ";"
     { return { spec: { t: "ref", name: tname }, names }; }
 
 EnumType
@@ -488,10 +540,10 @@ EnumMember
   = name:Ident v:(_ "=" _ Expr)? { return { name, value: v ? v[3] : null }; }
 
 NonTypeDeclHead
-  = ("return" / "break" / "continue" / "forever" / "wait" / "do" / "void") !IdChar
+  = ("return" / "break" / "continue" / "forever" / "wait" / "do" / "void" / "endpackage") !IdChar
 
 TypedDecl
-  = !NonTypeDeclHead tname:Ident _ ranges:PackedRanges _ names:DeclAssignList _ ";"
+  = !NonTypeDeclHead tname:TypeIdent _ ranges:PackedRanges _ names:DeclAssignList _ ";"
     { const hasDims = names.some(n => n.dim || n.dims);
       const hasInits = names.some(n => n.init);
       return {
@@ -505,7 +557,7 @@ TypedDecl
           mdims: names.map(n => n.dims || null)
         } : {})
       }; }
-  / !NonTypeDeclHead tname:Ident __ names:DeclAssignList _ ";"
+  / !NonTypeDeclHead tname:TypeIdent __ names:DeclAssignList _ ";"
     { const hasDims = names.some(n => n.dim || n.dims);
       const hasInits = names.some(n => n.init);
       return {
@@ -595,12 +647,12 @@ ForVarInit
         decl: { type: "decl", dir: null, kind, signed: resolveSigned(sgn && sgn[0], false), ...packRangeProps(ranges), names: [name] },
         init: { lv: { name, sel: null }, expr: e }
       }; }
-  / !NonTypeDeclHead tname:Ident _ ranges:PackedRanges _ name:Ident _ "=" _ e:Expr
+  / !NonTypeDeclHead tname:TypeIdent _ ranges:PackedRanges _ name:Ident _ "=" _ e:Expr
     { return {
         decl: { type: "typeddecl", tname, ...packRangeProps(ranges), names: [name] },
         init: { lv: { name, sel: null }, expr: e }
       }; }
-  / !NonTypeDeclHead tname:Ident __ name:Ident _ "=" _ e:Expr
+  / !NonTypeDeclHead tname:TypeIdent __ name:Ident _ "=" _ e:Expr
     { return {
         decl: { type: "typeddecl", tname, names: [name] },
         init: { lv: { name, sel: null }, expr: e }
@@ -690,10 +742,10 @@ FuncRet
   / kind:NetKind _ sgn:(Signing __)? ranges:PackedRanges? __
     { const pr = packRangeProps(ranges);
       return { signed: resolveSigned(sgn && sgn[0], false), ...pr, retType: { t: "net", kind, signed: resolveSigned(sgn && sgn[0], false), ...pr } }; }
-  / tname:Ident _ ranges:PackedRanges _ &Ident
+  / tname:TypeIdent _ ranges:PackedRanges _ &Ident
     { const pr = packRangeProps(ranges);
       return { signed: false, ...pr, retType: { t: "ref", name: tname, ...pr } }; }
-  / tname:Ident __ &Ident
+  / tname:TypeIdent __ &Ident
     { return { signed: false, range: null, retType: { t: "ref", name: tname } }; }
   / sgn:(Signing __)? ranges:PackedRanges?
     { const pr = packRangeProps(ranges);
@@ -737,7 +789,7 @@ FuncPortItem
     { const s = sgn === "signed";
       const pr = packRangeProps(ranges);
       return { hasInput: true, name, signed: s, ...pr, ...(pr.packedDims ? { dataType: { t: "net", kind: "logic", signed: s, ...pr } } : {}), ...(dflt ? { defaultExpr: dflt[3] } : {}) }; }
-  / INPUT __ tname:Ident _ ranges:PackedRanges? _ name:Ident dflt:(_ "=" _ Expr)?
+  / INPUT __ tname:TypeIdent _ ranges:PackedRanges? _ name:Ident dflt:(_ "=" _ Expr)?
     { const pr = packRangeProps(ranges);
       return { hasInput: true, name, signed: false, ...pr, dataType: { t: "ref", name: tname, ...(ranges ? pr : {}) }, ...(dflt ? { defaultExpr: dflt[3] } : {}) }; }
   / INPUT _ ranges:PackedRanges? _ name:Ident dflt:(_ "=" _ Expr)?
@@ -752,10 +804,10 @@ FuncPortItem
     { const s = resolveSigned(sgn && sgn[0], false);
       const pr = packRangeProps(ranges);
       return { hasInput: true, name, signed: s, ...pr, dataType: { t: "net", kind, signed: s, ...pr }, ...(dflt ? { defaultExpr: dflt[3] } : {}) }; }
-  / tname:Ident _ ranges:PackedRanges _ name:Ident dflt:(_ "=" _ Expr)?
+  / tname:TypeIdent _ ranges:PackedRanges _ name:Ident dflt:(_ "=" _ Expr)?
     { const pr = packRangeProps(ranges);
       return { hasInput: true, name, signed: false, ...pr, dataType: { t: "ref", name: tname, ...pr }, ...(dflt ? { defaultExpr: dflt[3] } : {}) }; }
-  / tname:Ident __ name:Ident dflt:(_ "=" _ Expr)?
+  / tname:TypeIdent __ name:Ident dflt:(_ "=" _ Expr)?
     { return { hasInput: true, name, signed: false, range: null, dataType: { t: "ref", name: tname }, ...(dflt ? { defaultExpr: dflt[3] } : {}) }; }
   / name:Ident dflt:(_ "=" _ Expr)?
     { return { hasInput: false, name, signed: false, range: null, ...(dflt ? { defaultExpr: dflt[3] } : {}) }; }
@@ -776,7 +828,7 @@ FuncInput
     { const s = sgn === "signed";
       const pr = packRangeProps(ranges);
       return names.map(n => ({ name: n, ...pr, ...(s ? { signed: true } : {}), ...(pr.packedDims ? { dataType: { t: "net", kind: "logic", signed: s, ...pr } } : {}) })); }
-  / INPUT __ tname:Ident _ ranges:PackedRanges? _ names:IdentList _ ";"
+  / INPUT __ tname:TypeIdent _ ranges:PackedRanges? _ names:IdentList _ ";"
     { const pr = packRangeProps(ranges);
       const dt = { t: "ref", name: tname, ...(ranges ? pr : {}) };
       return names.map(n => ({ name: n, ...pr, dataType: dt })); }
@@ -849,7 +901,7 @@ TaskPortItem
     { const s = sgn === "signed";
       const pr = packRangeProps(ranges);
       return { hasDir: true, dir, name, signed: s, ...pr, ...(pr.packedDims ? { dataType: { t: "net", kind: "logic", signed: s, ...pr } } : {}), ...(dflt ? { defaultExpr: dflt[3] } : {}) }; }
-  / dir:Direction __ tname:Ident _ ranges:PackedRanges? _ name:Ident dflt:(_ "=" _ Expr)?
+  / dir:Direction __ tname:TypeIdent _ ranges:PackedRanges? _ name:Ident dflt:(_ "=" _ Expr)?
     { const pr = packRangeProps(ranges);
       return { hasDir: true, dir, name, signed: false, ...pr, dataType: { t: "ref", name: tname, ...(ranges ? pr : {}) }, ...(dflt ? { defaultExpr: dflt[3] } : {}) }; }
   / dir:Direction _ ranges:PackedRanges? _ name:Ident dflt:(_ "=" _ Expr)?
@@ -864,10 +916,10 @@ TaskPortItem
     { const s = resolveSigned(sgn && sgn[0], false);
       const pr = packRangeProps(ranges);
       return { hasDir: true, dir: "input", name, signed: s, ...pr, dataType: { t: "net", kind, signed: s, ...pr }, ...(dflt ? { defaultExpr: dflt[3] } : {}) }; }
-  / tname:Ident _ ranges:PackedRanges _ name:Ident dflt:(_ "=" _ Expr)?
+  / tname:TypeIdent _ ranges:PackedRanges _ name:Ident dflt:(_ "=" _ Expr)?
     { const pr = packRangeProps(ranges);
       return { hasDir: true, dir: "input", name, signed: false, ...pr, dataType: { t: "ref", name: tname, ...pr }, ...(dflt ? { defaultExpr: dflt[3] } : {}) }; }
-  / tname:Ident __ name:Ident dflt:(_ "=" _ Expr)?
+  / tname:TypeIdent __ name:Ident dflt:(_ "=" _ Expr)?
     { return { hasDir: true, dir: "input", name, signed: false, range: null, dataType: { t: "ref", name: tname }, ...(dflt ? { defaultExpr: dflt[3] } : {}) }; }
   / name:Ident dflt:(_ "=" _ Expr)?
     { return { hasDir: false, dir: "input", name, signed: false, range: null, ...(dflt ? { defaultExpr: dflt[3] } : {}) }; }
@@ -888,7 +940,7 @@ TaskBodyDecl
     { const s = sgn === "signed";
       const pr = packRangeProps(ranges);
       return { _port: true, ports: names.map(n => ({ dir, name: n, ...pr, ...(s ? { signed: true } : {}), ...(pr.packedDims ? { dataType: { t: "net", kind: "logic", signed: s, ...pr } } : {}) })) }; }
-  / dir:Direction __ tname:Ident _ ranges:PackedRanges? _ names:IdentList _ ";"
+  / dir:Direction __ tname:TypeIdent _ ranges:PackedRanges? _ names:IdentList _ ";"
     { const pr = packRangeProps(ranges);
       const dt = { t: "ref", name: tname, ...(ranges ? pr : {}) };
       return { _port: true, ports: names.map(n => ({ dir, name: n, ...pr, dataType: dt })) }; }
@@ -898,7 +950,8 @@ TaskBodyDecl
   / BlockLocalItem
 
 BlockLocalItem
-  = ParamItem
+  = ImportDecl
+  / ParamItem
   / TypedefDecl
   / BlockVarDecl
   / TypedDecl
@@ -1210,7 +1263,7 @@ Primary
     { return { type: "sys", name: "bits", typeArg: spec, args: [] }; }
   / "$" name:$([a-zA-Z_][a-zA-Z0-9_$]*) _ "(" _ args:ExprList? _ ")" { return { type: "sys", name, args: args || [] }; }
   / "$" name:$([a-zA-Z_][a-zA-Z0-9_$]*) { return { type: "sys", name }; }
-  / tname:Ident _ "'" _ "(" _ e:Expr _ ")"
+  / tname:TypeIdent _ "'" _ "(" _ e:Expr _ ")"
     { return { type: "cast", target: { kind: "id", name: tname }, expr: e }; }
   / h:HierChain call:(_ "(" _ CallArgList? _ ")")?
     { const p = {
@@ -1239,8 +1292,12 @@ AssignPattern
     { return { type: "pattern", items: [head, ...tail.map(t => t[3])] }; }
 
 HierChain
-  = head:HierStep tail:(_ "." _ HierStep)*
+  = head:FirstHierStep tail:(_ "." _ HierStep)*
     { return hierRef(head, tail); }
+
+FirstHierStep
+  = name:TypeIdent sels:(_ Select)*
+    { return { name, sels: sels.map(s => s[1]) }; }
 
 HierStep
   = name:Ident sels:(_ Select)*

@@ -5,6 +5,8 @@
 import { simulate, type SimOptions, type SimResult } from '@owaveform/kernel';
 import {
   compileProject,
+  orderFilesByPackages,
+  scanPackageInfo,
   type CompiledProject,
   type CompileOptions,
   type ModuleLocation,
@@ -21,7 +23,7 @@ export {
   resolveIncludePath,
 } from './manifest.js';
 export type { ProjectErrorCode, ProjectErrorInfo, ProjectManifest } from './manifest.js';
-export { compileProject };
+export { compileProject, orderFilesByPackages, scanPackageInfo };
 export type { CompiledProject, CompileOptions, ModuleLocation, ProjectInput };
 export {
   computeBundleHash,
