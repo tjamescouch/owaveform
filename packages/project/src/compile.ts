@@ -13,9 +13,11 @@ import {
   SyntaxError as GrammarSyntaxError,
   type Design as AstDesign,
   type GenItem,
+  type ImportDecl,
   type Inst,
   type Loc,
   type Module,
+  type PackageDecl,
   type SourceLine,
 } from '@owaveform/grammar';
 import { elaborate, type Design } from '@owaveform/kernel';
@@ -56,6 +58,8 @@ export interface CompiledProject {
   ast: AstDesign;
   /** All modules declared across the project with their source file and line. */
   modules: Map<string, ModuleLocation>;
+  /** All SystemVerilog packages declared across the project with their source file and line. */
+  packages: Map<string, ModuleLocation>;
   /** All project-relative paths read during compilation (listed files + resolved includes). */
   loadedFiles: string[];
   /** Project-relative paths needed to compile and simulate `rootModule`. */
@@ -109,6 +113,102 @@ function overridableParamsOf(mod: Module): string[] {
     }
   }
   return names;
+}
+
+function stripCommentsAndStrings(src: string): string {
+  return src.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:\\.|[^"\\])*"/g, ' ');
+}
+
+/**
+ * Lightweight lexical scan of SystemVerilog `package` declarations and
+ * `pkg::` / `import pkg::` references in a source file (used to order
+ * auto-discovered project files before full preprocessing and parsing).
+ */
+export function scanPackageInfo(src: string): { declared: string[]; referenced: string[] } {
+  const clean = stripCommentsAndStrings(src);
+  const declared: string[] = [];
+  const declSet = new Set<string>();
+  const pkgRe = /\bpackage\s+([a-zA-Z_][a-zA-Z0-9_$]*)\s*;/g;
+  let m: RegExpExecArray | null;
+  while ((m = pkgRe.exec(clean)) !== null) {
+    if (!declSet.has(m[1])) {
+      declSet.add(m[1]);
+      declared.push(m[1]);
+    }
+  }
+  const referenced: string[] = [];
+  const refSet = new Set<string>();
+  const refRe = /\b([a-zA-Z_][a-zA-Z0-9_$]*)\s*::/g;
+  while ((m = refRe.exec(clean)) !== null) {
+    const pkg = m[1];
+    if (!declSet.has(pkg) && !refSet.has(pkg)) {
+      refSet.add(pkg);
+      referenced.push(pkg);
+    }
+  }
+  return { declared, referenced };
+}
+
+/**
+ * Topologically order `paths` so files declaring SystemVerilog packages appear
+ * ahead of files that import or reference those packages, while preserving the
+ * original relative order of independent files.
+ */
+export function orderFilesByPackages(
+  paths: readonly string[],
+  files: ReadonlyMap<string, string>,
+): string[] {
+  const declFileByPkg = new Map<string, string>();
+  const refsByFile = new Map<string, string[]>();
+  for (const p of paths) {
+    const info = scanPackageInfo(files.get(p) ?? '');
+    for (const pkg of info.declared) {
+      if (!declFileByPkg.has(pkg)) declFileByPkg.set(pkg, p);
+    }
+    refsByFile.set(p, info.referenced);
+  }
+  if (declFileByPkg.size === 0) return [...paths];
+
+  const pathSet = new Set(paths);
+  const state = new Map<string, 1 | 2>();
+  const ordered: string[] = [];
+  const visit = (file: string): void => {
+    const st = state.get(file);
+    if (st === 2 || st === 1) return;
+    state.set(file, 1);
+    for (const pkg of refsByFile.get(file) ?? []) {
+      const dep = declFileByPkg.get(pkg);
+      if (dep && dep !== file && pathSet.has(dep)) visit(dep);
+    }
+    state.set(file, 2);
+    ordered.push(file);
+  };
+  for (const p of paths) visit(p);
+  return ordered;
+}
+
+function collectAstPkgRefs(node: unknown, into: Set<string>): void {
+  if (!node || typeof node !== 'object') return;
+  if (Array.isArray(node)) {
+    for (const el of node) collectAstPkgRefs(el, into);
+    return;
+  }
+  const rec = node as Record<string, unknown>;
+  if (rec.type === 'str') return;
+  if (rec.type === 'import' && Array.isArray((rec as unknown as ImportDecl).items)) {
+    for (const it of (rec as unknown as ImportDecl).items) into.add(it.pkg);
+  }
+  for (const key of ['name', 'tname', 'sig'] as const) {
+    const val = rec[key];
+    if (typeof val === 'string') {
+      const idx = val.indexOf('::');
+      if (idx > 0) into.add(val.slice(0, idx));
+    }
+  }
+  for (const [k, v] of Object.entries(rec)) {
+    if (k === 'loc') continue;
+    if (v && typeof v === 'object') collectAstPkgRefs(v, into);
+  }
 }
 
 function mapLine(lineMap: SourceLine[], line: number): SourceLine {
@@ -248,7 +348,26 @@ export function compileProject(input: ProjectInput, opts: CompileOptions = {}): 
     throw new ProjectError(msg, { code: 'PARSE_ERROR' });
   }
 
-  // Build cross-file module index and reject duplicates naming both files and lines.
+  // Build cross-file package and module indices and reject duplicates naming both files and lines.
+  const packages = new Map<string, ModuleLocation>();
+  const astPackages = new Map<string, PackageDecl>();
+  for (const pkg of ast.packages ?? []) {
+    const orig = pkg.loc ? mapLine(lineMap, pkg.loc.start.line) : { file: '<project>', line: 1 };
+    const existing = packages.get(pkg.name);
+    if (existing) {
+      throw new ProjectError(
+        `duplicate package "${pkg.name}": defined in ${existing.file}:${existing.line} and ${orig.file}:${orig.line}`,
+        {
+          code: 'DUPLICATE_PACKAGE',
+          file: orig.file,
+          line: orig.line,
+        },
+      );
+    }
+    packages.set(pkg.name, { name: pkg.name, file: orig.file, line: orig.line });
+    astPackages.set(pkg.name, pkg);
+  }
+
   const modules = new Map<string, ModuleLocation>();
   const astModules = new Map<string, Module>();
   for (const mod of ast.modules) {
@@ -377,13 +496,48 @@ export function compileProject(input: ProjectInput, opts: CompileOptions = {}): 
     }
   };
 
-  for (const modName of reachableModules) {
-    const loc = modules.get(modName);
-    if (!loc) continue;
-    addWithIncludes(loc.file);
-    const owners = includedByRoot.get(loc.file);
+  const addFileAndOwners = (file: string): void => {
+    addWithIncludes(file);
+    const owners = includedByRoot.get(file);
     if (owners) {
       for (const owner of owners) addWithIncludes(owner);
+    }
+  };
+
+  for (const modName of reachableModules) {
+    const loc = modules.get(modName);
+    if (loc) addFileAndOwners(loc.file);
+  }
+
+  if (astPackages.size > 0) {
+    const seedPkgRefs = new Set<string>();
+    for (const modName of reachableModules) {
+      const mod = astModules.get(modName);
+      if (mod) collectAstPkgRefs(mod, seedPkgRefs);
+    }
+    for (const uImp of ast.imports ?? []) {
+      const orig = uImp.loc ? mapLine(lineMap, uImp.loc.start.line) : undefined;
+      if (!orig || reachableSet.has(orig.file)) {
+        for (const it of uImp.items) seedPkgRefs.add(it.pkg);
+      }
+    }
+    const reachablePackages = new Set<string>();
+    const pkgQueue = [...seedPkgRefs];
+    while (pkgQueue.length > 0) {
+      const curPkg = pkgQueue.shift()!;
+      if (reachablePackages.has(curPkg)) continue;
+      const pkgAst = astPackages.get(curPkg);
+      if (!pkgAst) continue;
+      reachablePackages.add(curPkg);
+      const nestedRefs = new Set<string>();
+      collectAstPkgRefs(pkgAst, nestedRefs);
+      for (const r of nestedRefs) {
+        if (!reachablePackages.has(r)) pkgQueue.push(r);
+      }
+    }
+    for (const pkgName of reachablePackages) {
+      const loc = packages.get(pkgName);
+      if (loc) addFileAndOwners(loc.file);
     }
   }
 
@@ -406,6 +560,7 @@ export function compileProject(input: ProjectInput, opts: CompileOptions = {}): 
     design,
     ast,
     modules,
+    packages,
     loadedFiles,
     reachableFiles,
     warnings,

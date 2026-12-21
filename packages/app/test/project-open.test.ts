@@ -337,4 +337,33 @@ describe('G1.2 project opening in the app', () => {
     (document.getElementById('closeProject') as HTMLButtonElement).click();
     expect(document.getElementById('projectBar')!.hidden).toBe(true);
   });
+
+  it('auto-orders SystemVerilog package files ahead of modules with header imports in plain folders', () => {
+    const hooks = window as any;
+    const svPlainFolder: Record<string, string> = {
+      'alu.sv': `module alu import z_pkg::*; (input word_t a, input word_t b, output word_t y);
+  assign y = a + b + BIAS;
+endmodule
+`,
+      'alu_tb.sv': `module alu_tb;
+  import z_pkg::*;
+  word_t a, b, y;
+  alu dut (.*);
+  initial begin
+    a = 8'd10; b = 8'd15; #5;
+    $display("sv_y=%0d", y);
+    $finish;
+  end
+endmodule
+`,
+      'z_pkg.sv': `package z_pkg;
+  typedef logic [7:0] word_t;
+  localparam word_t BIAS = 8'd4;
+endpackage : z_pkg
+`,
+    };
+    hooks.__owaveformOpenProjectFiles(svPlainFolder, 'sv-plain');
+    expect(document.getElementById('status')!.className).toBe('ok');
+    expect(hooks.__owaveformGetLastSim().output).toEqual(['sv_y=29']);
+  });
 });

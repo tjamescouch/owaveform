@@ -9,6 +9,7 @@
 import {
   dirnamePosix,
   normalizeProjectPath,
+  orderFilesByPackages,
   OWAVEFORM_VERSION,
   parseManifest,
   parseProjectBundle,
@@ -56,7 +57,8 @@ function stripComments(src: string): string {
 export function scanModuleNames(src: string): { name: string; zeroPorts: boolean }[] {
   const clean = stripComments(src);
   const out: { name: string; zeroPorts: boolean }[] = [];
-  const re = /\bmodule\s+([a-zA-Z_][a-zA-Z0-9_$]*)\s*(?:#\s*\([^)]*\)\s*)?(\([^;]*\))?\s*;/g;
+  const re =
+    /\bmodule\s+([a-zA-Z_][a-zA-Z0-9_$]*)\s*(?:import\s+[^;]+;\s*)*(?:#\s*\([^)]*\)\s*)?(\([^;]*\))?\s*;/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(clean)) !== null) {
     const portList = m[2]?.replace(/\s+/g, '') ?? '';
@@ -151,13 +153,14 @@ export function buildLoadedProject(
     for (const p of verilogPaths) {
       if (INCLUDE_EXT.test(p)) incDirs.add(dirnamePosix(p));
     }
+    const orderedSourceFiles = orderFilesByPackages(sourceFiles, files);
     const tbs = allModules.filter((m) => detectedTbs.has(m));
     const nonTbs = allModules.filter((m) => !detectedTbs.has(m));
     const top = nonTbs[0] ?? tbs[0] ?? 'top';
     manifest = {
       version: 1,
       owaveform: OWAVEFORM_VERSION,
-      files: sourceFiles,
+      files: orderedSourceFiles,
       ...(incDirs.size ? { includeDirs: [...incDirs].sort() } : {}),
       top,
       ...(tbs.length ? { testbenches: tbs } : {}),

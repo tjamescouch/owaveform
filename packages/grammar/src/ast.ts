@@ -6,14 +6,43 @@ export interface Loc {
   end: { offset: number; line: number; column: number };
 }
 
+export type TopItem = Module | PackageDecl | ImportDecl;
+
 export interface Design {
   type: 'design';
   modules: Module[];
+  packages?: PackageDecl[];
+  imports?: ImportDecl[];
+  topItems?: TopItem[];
+}
+
+export interface ImportItem {
+  pkg: string;
+  /** Symbol name, or '*' for `import pkg::*;`. */
+  name: string;
+}
+
+export interface ImportDecl {
+  type: 'import';
+  items: ImportItem[];
+  loc?: Loc;
+}
+
+export type PackageItem =
+  ImportDecl | ParamDecl | Typedef | Decl | TypedDecl | FunctionDecl | TaskDecl;
+
+export interface PackageDecl {
+  type: 'package';
+  name: string;
+  items: PackageItem[];
+  endLabel?: string | null;
+  loc?: Loc;
 }
 
 export interface Module {
   type: 'module';
   name: string;
+  imports?: ImportDecl[];
   params: HeaderParam[];
   ports: PortItem[];
   items: Item[];
@@ -63,6 +92,7 @@ export type NetKind = 'wire' | 'reg' | 'logic' | 'bit';
 export type IntKind = 'integer' | 'byte' | 'shortint' | 'int' | 'longint';
 
 export type Item =
+  | ImportDecl
   | ParamDecl
   | Decl
   | Assign
@@ -271,7 +301,7 @@ export interface TaskPort {
   defaultExpr?: Expr;
 }
 
-export type BlockDeclItem = ParamDecl | Typedef | Decl | TypedDecl;
+export type BlockDeclItem = ImportDecl | ParamDecl | Typedef | Decl | TypedDecl;
 
 export interface TaskDecl {
   type: 'task';

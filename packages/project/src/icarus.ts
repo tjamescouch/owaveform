@@ -85,6 +85,12 @@ export interface IcarusDiffOptions {
   /** Maximum simulation time for owaveform kernel (default: 1_000_000). */
   maxTime?: number;
   /**
+   * Optional Icarus language generation flag. Defaults to `'-g2012'` when any
+   * project file uses `.sv`/`.svh` or SystemVerilog-2012 constructs, and
+   * `'-g2005-sv'` otherwise.
+   */
+  generation?: '-g2005-sv' | '-g2012';
+  /**
    * Optional list of flat signal names (without root prefix) to compare against
    * dump.vcd when produced. If omitted, compares every signal (up to 4096 bits)
    * present in both owaveform and dump.vcd.
@@ -130,15 +136,22 @@ export function diffProjectWithIcarus(
 
   const workDir = mkdtempSync(join(tmpdir(), 'owaveform-project-'));
   try {
-    const entries =
-      input.files instanceof Map ? input.files.entries() : Object.entries(input.files);
+    const entries = [
+      ...(input.files instanceof Map ? input.files.entries() : Object.entries(input.files)),
+    ];
     for (const [relPath, content] of entries) {
       const dst = join(workDir, relPath);
       mkdirSync(dirname(dst), { recursive: true });
       writeFileSync(dst, content, 'utf8');
     }
 
-    const args: string[] = ['-g2005-sv', '-grelative-include', '-s', rootModule];
+    const sv2012Re =
+      /\bpackage\s+[a-zA-Z_]|\bimport\s+[a-zA-Z_][a-zA-Z0-9_$]*\s*::|\b(?:struct|union)\s+packed\b|\balways_(?:comb|ff|latch)\b|\btypedef\b|'\{/;
+    const needsSv2012 = entries.some(
+      ([relPath, content]) => /\.(sv|svh)$/i.test(relPath) || sv2012Re.test(content),
+    );
+    const genFlag = opts.generation ?? (needsSv2012 ? '-g2012' : '-g2005-sv');
+    const args: string[] = [genFlag, '-grelative-include', '-s', rootModule];
     for (const dir of input.manifest.includeDirs ?? []) {
       args.push('-I', dir ? join(workDir, dir) : workDir);
     }
