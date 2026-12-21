@@ -4,8 +4,9 @@
 import { writeFileSync } from 'node:fs';
 import { generate } from './gen.js';
 import { generateMixed } from './gen-mixed.js';
+import { generateSv3 } from './gen-sv3.js';
 import { generateWide } from './gen-wide.js';
-import { hasIcarus, runCase, runMixedCase, runWideCase } from './run.js';
+import { hasIcarus, runCase, runMixedCase, runSv3Case, runWideCase } from './run.js';
 
 const args = process.argv.slice(2);
 const opt = (name: string, dflt: number): number => {
@@ -21,12 +22,12 @@ if (!hasIcarus()) {
 }
 
 console.log(
-  `diffuzz: ${n} cases from base seed ${base} (cycling plain/x/signed/sv/wide/mixed modes)`,
+  `diffuzz: ${n} cases from base seed ${base} (cycling plain/x/signed/sv/wide/mixed/sv3 modes)`,
 );
 let failures = 0;
 for (let i = 0; i < n; i++) {
   const seed = (base + i * 2654435761) >>> 0;
-  const mode = i % 6; // 0 plain, 1 x, 2 signed, 3 sv, 4 wide, 5 mixed
+  const mode = i % 7; // 0 plain, 1 x, 2 signed, 3 sv, 4 wide, 5 mixed, 6 sv3
   if (mode === 4) {
     const diff = runWideCase(seed);
     if (diff) {
@@ -44,6 +45,16 @@ for (let i = 0; i < n; i++) {
       const file = `diffuzz-fail-${seed}-m.v`;
       writeFileSync(file, generateMixed(seed));
       console.error(`FAIL seed=${seed}-m ${diff} -> ${file}`);
+    }
+    continue;
+  }
+  if (mode === 6) {
+    const diff = runSv3Case(seed);
+    if (diff) {
+      failures++;
+      const file = `diffuzz-fail-${seed}-sv3.sv`;
+      writeFileSync(file, generateSv3(seed).source);
+      console.error(`FAIL seed=${seed}-sv3 ${diff} -> ${file}`);
     }
     continue;
   }

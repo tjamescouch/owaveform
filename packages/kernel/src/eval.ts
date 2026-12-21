@@ -638,6 +638,7 @@ export function exprWidth(e: RtExpr, ctx: WidthCtx): number {
 
 /** cached self-determined width (constant per node: trees are per-design) */
 export function selfWidth(e: RtExpr, ctx: WidthCtx): number {
+  if (ctx.LW) return exprWidth(e, ctx);
   let w = (e as Cached)._sw;
   if (w === undefined) stash(e, '_sw', (w = exprWidth(e, ctx)));
   return w;
@@ -645,6 +646,7 @@ export function selfWidth(e: RtExpr, ctx: WidthCtx): number {
 
 /** cached self-determined signedness */
 export function selfSigned(e: RtExpr, ctx: WidthCtx): boolean {
+  if (ctx.LW) return exprSigned(e, ctx);
   let s = (e as Cached)._ss;
   if (s === undefined) stash(e, '_ss', (s = exprSigned(e, ctx)));
   return s;
@@ -652,6 +654,7 @@ export function selfSigned(e: RtExpr, ctx: WidthCtx): boolean {
 
 /** comparison operands form their own context: common width, common signedness */
 export function cmpCtx(e: { l: RtExpr; r: RtExpr }, ctx: WidthCtx): [number, boolean] {
+  if (ctx.LW) return sizeOperandGroup([e.r, e.l], ctx);
   let c = (e as Cached)._cc;
   if (!c) {
     c = sizeOperandGroup([e.r, e.l], ctx);
@@ -665,6 +668,13 @@ export function caseCtx(
   s: { subject: RtExpr; items: { exprs: RtExpr[] | null }[] },
   ctx: WidthCtx,
 ): [number, boolean] {
+  if (ctx.LW) {
+    const group: RtExpr[] = [s.subject];
+    for (const item of s.items) {
+      if (item.exprs) group.push(...item.exprs);
+    }
+    return sizeOperandGroup(group, ctx);
+  }
   let c = (s as Cached)._cc;
   if (!c) {
     const group: RtExpr[] = [s.subject];
@@ -706,6 +716,9 @@ export function assignCtx(
   expr: RtExpr,
   ctx: WidthCtx,
 ): [number, boolean] {
+  if (ctx.LW) {
+    return [Math.max(selfWidth(expr, ctx), lvalueWidth(lv, ctx)), selfSigned(expr, ctx)];
+  }
   let c = (expr as { _ac?: [number, boolean] })._ac;
   if (c === undefined) {
     c = [Math.max(selfWidth(expr, ctx), lvalueWidth(lv, ctx)), selfSigned(expr, ctx)];

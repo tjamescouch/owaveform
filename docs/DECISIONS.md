@@ -576,3 +576,43 @@ rather than textually inlining packages:
   package-declaring `.sv` files ahead of consumers (`orderFilesByPackages`) so
   out-of-alphabetical-order folders (`alu.sv`, `z_pkg.sv`) compile out of the
   box.
+
+## D29 — Procedural SystemVerilog synthesis: path-branch symbolic execution, bitmask latch detection, and function inlining (2026-12-21)
+
+Synthesis previously stopped at `assign` datapaths, single-blocking-assignment
+`always @(*)`, and simple `always @(posedge clk)` blocks without loops, slices,
+or function calls. Tier 5 extends `packages/synth/src/build.ts` to cover the
+synthesizable SystemVerilog-2012 subset without changing downstream `Netlist`
+passes or ECP5 techmap contracts:
+
+- **Path-branch symbolic execution (`execSymStmt`)**: shared across
+  `always_comb` / `always @(*)` (`execComb`) and inlined functions
+  (`inlineFunctionCall`). Each variable tracks `{ net, defined, touched }`
+  bitmasks (`bigint` up to `1,024` bits) across `live`, `ret`, `brk`, and `cnt`
+  `PathBranch`es. `if`/`else` and `case` (including `unique`/`unique0`/`priority`
+  and exhaustive constant-arm cases without `default:`) merge branch environments
+  through `mux` cells (`defined = a & c`, `touched = a | c`), while static `for`
+  loops unroll up to `1,024` iterations with compile-time iterator substitution
+  and runtime-conditional `break`/`continue`/`return` guards.
+- **Per-bit latch refusal & split combinational drivers**: reading or completing
+  a combinational block with `defined !== touched` on any bit throws a
+  `SynthError` naming the latched signal (`always_latch` is refused outright).
+  Contiguous bit ranges driven on every path (`st.defined` sub-masks) emit into
+  `partialWires`, so split struct-field or slice `always_comb` blocks and
+  continuous `assign {co, sum} = ...` LHS concatenations assemble cleanly while
+  diagnosing overlapping or undriven bits.
+- **Pure combinational function inlining & `always_ff` loops/slices**: module
+  and package functions inline with caller-evaluated arguments, local `LW`/`LS`
+  width frames (guarded in `eval.ts` so `WeakMap`/node width caches are bypassed
+  when `ctx.LW` is active), and optional `outerCombEnv` forwarding for
+  statement-level `void` helper calls in `always_comb`; recursive calls and
+  initialized static local mutations are refused by name. `execEdge` unrolls
+  static `for` loops in both async-reset and clocked branches without creating
+  iterator flip-flops, lowers LHS concatenations and constant/dynamic bit, part,
+  `+:`, and struct-field NBAs, and refuses partial async resets.
+- **Evidence**: `tools/diffuzz` adds `gen-sv3.ts` (`50` frozen `sv3seeds`
+  `5001..5050` exercising packages, packed structs/unions/2D arrays, assignment
+  patterns, casts, `==?`/`!=?`, `$bits`/`$clog2`, functions, `always_comb`, and
+  `always_ff`), verified against Icarus 13.0 (`-g2012`) in both simulator modes
+  and end-to-end through `synthesize` -> `optimize` -> `techmap` (`LUT4` +
+  `TRELLIS_FF`).

@@ -14,6 +14,7 @@ import { elaborate, simulate } from '@owaveform/kernel';
 import { parseVcd } from '@owaveform/vcd';
 import { generate, type GenCase } from './gen.js';
 import { generateMixed } from './gen-mixed.js';
+import { generateSv3 } from './gen-sv3.js';
 import { generateWide } from './gen-wide.js';
 
 export interface Mismatch {
@@ -209,6 +210,63 @@ export function runMixedCase(seed: number): string | null {
     for (let i = 0; i < want.length; i++) {
       if (sim.output[i] === want[i]) continue;
       return `${mode} line ${i}:\n  ours  : ${sim.output[i]}\n  Icarus: ${want[i]}`;
+    }
+  }
+  return null;
+}
+
+/** Run one SystemVerilog-2012 program (gen-sv3.ts) under Icarus (-g2012) and
+ * both evaluator modes, comparing both $display output and VCD port traces. */
+export function runSv3Case(seed: number): string | null {
+  const c = generateSv3(seed);
+  const dir = mkdtempSync(join(tmpdir(), 'owaveform-diffuzz-'));
+  let wantLines: string[];
+  let doc: ReturnType<typeof parseVcd>;
+  try {
+    writeFileSync(join(dir, 'tb.sv'), c.source);
+    execFileSync('iverilog', ['-g2012', '-o', join(dir, 'tb.vvp'), join(dir, 'tb.sv')], {
+      stdio: 'pipe',
+    });
+    wantLines = execFileSync('vvp', [join(dir, 'tb.vvp')], { stdio: 'pipe', cwd: dir })
+      .toString()
+      .split('\n')
+      .filter((l) => l && !l.includes('$finish called') && !l.startsWith('VCD info:'));
+    doc = parseVcd(readFileSync(join(dir, 'dump.vcd'), 'utf8'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  if (wantLines.length !== 20) return `Icarus printed ${wantLines.length} lines, expected 20`;
+
+  for (const interpret of [false, true]) {
+    const mode = interpret ? 'interpreted' : 'compiled';
+    const sim = simulate(elaborate(parse(c.source), 'tb'), {
+      maxTime: 1_000_000,
+      interpret,
+    });
+    if (!sim.finished) return `${mode}: simulation did not $finish`;
+    if (sim.output.length !== wantLines.length) {
+      return `${mode}: ${sim.output.length} lines, expected ${wantLines.length}`;
+    }
+    for (let i = 0; i < wantLines.length; i++) {
+      if (sim.output[i] !== wantLines[i]) {
+        return `${mode} line ${i}: ours '${sim.output[i]}', Icarus '${wantLines[i]}'`;
+      }
+    }
+    const endTime = Math.min(sim.endTime, doc.endTime);
+    for (const sig of c.ports) {
+      const ours = sim.changes.get(sig) ?? [];
+      const icarus = doc.changes.get('tb.' + sig) ?? [];
+      const times = new Set<number>();
+      for (const [t] of ours) if (t >= 1 && t <= endTime) times.add(t);
+      for (const [t] of icarus) if (t >= 1 && t <= endTime) times.add(t);
+      times.add(endTime);
+      for (const t of [...times].sort((a, b) => a - b)) {
+        const [av, ax] = pairAt(ours, t);
+        const [bv, bx] = pairAt(icarus, t);
+        if (av !== bv || ax !== bx) {
+          return `${mode} VCD ${sig} @t=${t}: ours=${av}/x${ax}, Icarus=${bv}/x${bx}`;
+        }
+      }
     }
   }
   return null;
