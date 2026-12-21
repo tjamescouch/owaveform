@@ -122,6 +122,19 @@ export class Kernel {
       }
     }
     this.K.sformatf = (args) => this.strToPlanes(this.formatArgs(args));
+    this.K.writeSig = (name, val) => {
+      const sig = this.sigOrThrow(name);
+      if (sig.wide) this.writePlanes(sig, { v: val, x: 0n });
+      else this.writeSignal(sig, low32(val), 0);
+    };
+    this.K.writeSigSlice = (name, lo, w, val) => {
+      const sig = this.sigOrThrow(name);
+      this.writeSlice(sig, lo, w, { v: val, x: 0n });
+    };
+    this.K.writeMem = (name, idx, val) => {
+      const mem = this.M[name];
+      if (mem) this.writeMemory(mem, idx, val);
+    };
     this.ctx = { S: this.S, M: this.M, K: this.K, design };
     for (const [n, fn] of design.functions) {
       if (fn.width > 32 || fn.inputs.some((i) => i.width > 32))
@@ -273,11 +286,14 @@ export class Kernel {
     return s;
   }
 
+  listenersOf(name: string): Listener[] | undefined {
+    return this.S[name]?.listeners ?? this.M[name]?.listeners;
+  }
+
   private listen(names: Iterable<string>, listener: Listener): void {
     for (const n of names) {
-      const s = this.S[n];
-      if (s) s.listeners.push(listener);
-      else this.M[n]?.listeners.push(listener);
+      const list = this.listenersOf(n);
+      if (list) list.push(listener);
     }
   }
 
@@ -919,17 +935,20 @@ export class Kernel {
     }
   }
 
-  /** Interpreter for process bodies; yields are `#n` delay amounts. */
-  *exec(s: RtStmt): Generator<number, void> {
+  /** Interpreter for process bodies; yields delay or event/wait suspensions. */
+  *exec(s: RtStmt): Generator<YieldSpec, ProcFlow> {
     switch (s.type) {
       case 'block':
-        for (const st of s.stmts) yield* this.exec(st);
-        break;
+        for (const st of s.stmts) {
+          const flow = yield* this.exec(st);
+          if (flow !== 'normal') return flow;
+        }
+        return 'normal';
       case 'if': {
         // an unknown condition executes the else branch (LRM: x/z is not true)
-        if (isTrue(s.cond, this.ctx)) yield* this.exec(s.then);
-        else if (s.else) yield* this.exec(s.else);
-        break;
+        if (isTrue(s.cond, this.ctx)) return yield* this.exec(s.then);
+        if (s.else) return yield* this.exec(s.else);
+        return 'normal';
       }
       case 'case': {
         const [cw, cs] = caseCtx(s, this.ctx);
@@ -940,48 +959,91 @@ export class Kernel {
             ? caseMatchBig(s.kind, big, e, this.ctx, cw, cs)
             : this.caseMatch(s.kind, subj!, e, cw, cs);
         let dflt: RtStmt | null = null;
-        let matched = false;
         for (const item of s.items) {
           if (item.exprs === null) {
             dflt = item.body;
             continue;
           }
           if (item.exprs.some(hit)) {
-            matched = true;
-            yield* this.exec(item.body);
-            break;
+            return yield* this.exec(item.body);
           }
         }
-        if (!matched && dflt) yield* this.exec(dflt);
-        break;
+        if (dflt) return yield* this.exec(dflt);
+        return 'normal';
       }
       case 'for': {
         this.assign(s.init.lv as RtLValue, s.init.expr);
         let guard = 0;
         while (isTrue(s.cond, this.ctx)) {
-          yield* this.exec(s.body);
+          const flow = yield* this.exec(s.body);
+          if (flow === 'break') break;
+          if (flow === 'return') return 'return';
           this.assign(s.step.lv as RtLValue, s.step.expr);
           if (++guard > 1_000_000) throw new Error('for loop exceeded 1M iterations');
         }
-        break;
+        return 'normal';
       }
       case 'while': {
         let guard = 0;
         while (isTrue(s.cond, this.ctx)) {
-          yield* this.exec(s.body);
+          const flow = yield* this.exec(s.body);
+          if (flow === 'break') break;
+          if (flow === 'return') return 'return';
           if (++guard > 1_000_000) throw new Error('while loop exceeded 1M iterations');
         }
-        break;
+        return 'normal';
+      }
+      case 'dowhile': {
+        let guard = 0;
+        do {
+          const flow = yield* this.exec(s.body);
+          if (flow === 'break') break;
+          if (flow === 'return') return 'return';
+          if (++guard > 1_000_000) throw new Error('do-while loop exceeded 1M iterations');
+        } while (isTrue(s.cond, this.ctx));
+        return 'normal';
       }
       case 'repeat': {
         const n = evalRepeatCount(s.count, this.ctx);
         if (n > 1_000_000) throw new Error('repeat loop exceeded 1M iterations');
         for (let i = 0; i < n; i++) {
-          yield* this.exec(s.body);
+          const flow = yield* this.exec(s.body);
+          if (flow === 'break') break;
+          if (flow === 'return') return 'return';
         }
-        break;
+        return 'normal';
       }
+      case 'forever': {
+        let guard = 0;
+        for (;;) {
+          const t0 = this.time;
+          const flow = yield* this.exec(s.body);
+          if (flow === 'break') break;
+          if (flow === 'return') return 'return';
+          if (this.time === t0) {
+            if (++guard > 1_000_000) throw new Error('forever loop exceeded 1M iterations');
+          } else {
+            guard = 0;
+          }
+        }
+        return 'normal';
+      }
+      case 'break':
+        return 'break';
+      case 'continue':
+        return 'continue';
+      case 'return':
+        return 'return';
       case 'taskcall': {
+        if (s.isFnCall) {
+          const callExpr: RtExpr = { type: 'call', name: s.name, args: s.args };
+          if (hasWide(callExpr, this.ctx)) {
+            evalBig(callExpr, this.ctx);
+          } else {
+            this.eval4(callExpr);
+          }
+          return 'normal';
+        }
         const task = this.design.tasks?.get(s.name);
         if (!task) throw new Error('unknown task: ' + s.name);
         const outLvs = (s as TaskCall & { outLvs?: (RtLValue | null)[] }).outLvs ?? [];
@@ -999,21 +1061,46 @@ export class Kernel {
             this.assign(outLv, { type: 'id', name: p.flat });
           }
         }
-        break;
+        return 'normal';
       }
       case 'delay':
-        yield s.n;
-        if (s.stmt) yield* this.exec(s.stmt);
-        break;
+        yield { kind: 'delay', ticks: s.n };
+        if (s.stmt) return yield* this.exec(s.stmt);
+        return 'normal';
+      case 'event': {
+        if (s.sens === '*') {
+          const reads = s.stmt ? collectReads(s.stmt, this.design, new Set()) : new Set<string>();
+          if (reads.size > 0) {
+            yield { kind: 'event', items: [...reads].map((sig) => ({ edge: null, sig })) };
+          }
+        } else {
+          const items = s.sens.map((si) => ({
+            edge: si.edge,
+            sig: si.sig,
+            ...(si.bit !== undefined ? { bit: (si.bit as { value: number }).value | 0 } : {}),
+          }));
+          yield { kind: 'event', items };
+        }
+        if (s.stmt) return yield* this.exec(s.stmt);
+        return 'normal';
+      }
+      case 'wait': {
+        while (!isTrue(s.cond, this.ctx)) {
+          const reads = collectReads(s.cond, this.design, new Set());
+          yield { kind: 'event', items: [...reads].map((sig) => ({ edge: null, sig })) };
+        }
+        if (s.stmt) return yield* this.exec(s.stmt);
+        return 'normal';
+      }
       case 'syscall':
         this.handleSyscall(s.name, s.args as (RtExpr | Str)[]);
-        break;
+        return 'normal';
       case 'nba':
         this.prepare(s.lv as RtLValue, s.expr)(true);
-        break;
+        return 'normal';
       case 'ba':
         this.assign(s.lv as RtLValue, s.expr);
-        break;
+        return 'normal';
       default:
         throw new Error('unsupported statement: ' + (s as { type?: string }).type);
     }
@@ -1045,10 +1132,19 @@ export class Kernel {
   }
 }
 
-/** Behavioral process (always/initial). Suspended at delays; wakes on sensitivity. */
+type YieldSpec =
+  | { kind: 'delay'; ticks: number }
+  | {
+      kind: 'event';
+      items: { edge: 'posedge' | 'negedge' | null; sig: string; bit?: number }[];
+    };
+
+type ProcFlow = 'normal' | 'break' | 'continue' | 'return';
+
+/** Behavioral process (always/initial). Suspended at delays or inline @/wait; wakes on sensitivity. */
 class Process implements Wakeable {
   queued = false;
-  private gen: Generator<number, void> | null = null;
+  private gen: Generator<YieldSpec, unknown> | null = null;
 
   constructor(
     private kernel: Kernel,
@@ -1056,19 +1152,23 @@ class Process implements Wakeable {
   ) {}
 
   run(): void {
-    if (this.gen) return; // suspended at a # delay: triggers are ignored (LRM)
+    if (this.gen) return; // suspended at a delay/event: top-level triggers are ignored (LRM)
     this.gen = this.makeGen();
     this.resume();
   }
 
-  private makeGen(): Generator<number, void> {
+  private makeGen(): Generator<YieldSpec, unknown> {
     const { kernel, def } = this;
     if (def.kind === 'freerun') {
       return (function* () {
         for (;;) {
           const t0 = kernel.time;
-          yield* kernel.exec(def.body);
-          if (kernel.time === t0) {
+          let suspended = false;
+          for (const spec of kernel.exec(def.body)) {
+            suspended = true;
+            yield spec;
+          }
+          if (!suspended && kernel.time === t0) {
             throw new Error('free-running always must advance time with a nonzero # delay');
           }
         }
@@ -1081,7 +1181,7 @@ class Process implements Wakeable {
     // while a process executes it is not waiting at its sensitivity list,
     // so events made by its own blocking writes must not re-wake it:
     // F117 for combinational blocks, F129 for clocked ones. The marker
-    // also covers a continuation after a # delay, which enters here
+    // also covers a continuation after a # delay or @ event, which enters here
     // directly without run().
     const prev = this.kernel.runningProc;
     this.kernel.runningProc = this;
@@ -1091,11 +1191,43 @@ class Process implements Wakeable {
         this.gen = null;
         return;
       }
-      const delay = r.value;
-      this.kernel.scheduleAt(this.kernel.time + Math.max(1, delay), {
-        queued: false,
-        run: () => this.resume(),
-      });
+      const spec = r.value;
+      if (spec.kind === 'delay') {
+        this.kernel.scheduleAt(this.kernel.time + Math.max(1, spec.ticks), {
+          queued: false,
+          run: () => this.resume(),
+        });
+      } else {
+        const attached: { list: Listener[]; listener: Listener }[] = [];
+        let fired = false;
+        const detach = (): void => {
+          for (const { list, listener } of attached) {
+            const idx = list.indexOf(listener);
+            if (idx >= 0) list.splice(idx, 1);
+          }
+          attached.length = 0;
+        };
+        const waiter: Wakeable = {
+          queued: false,
+          run: () => {
+            if (fired || this.kernel.finished) return;
+            fired = true;
+            detach();
+            this.resume();
+          },
+        };
+        for (const it of spec.items) {
+          const list = this.kernel.listenersOf(it.sig);
+          if (!list) continue;
+          const listener: Listener = {
+            edge: it.edge,
+            ...(it.bit !== undefined ? { bit: it.bit } : {}),
+            wake: waiter,
+          };
+          list.push(listener);
+          attached.push({ list, listener });
+        }
+      }
     } catch (err) {
       this.gen = null;
       if (err !== FINISH) throw err;

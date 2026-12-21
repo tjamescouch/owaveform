@@ -260,14 +260,16 @@ export function evalBig(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): VXB {
     case 'call': {
       const fd = ctx.design.functions.get(e.name);
       const fw = fd?.width ?? 32;
-      const args = e.args.map((a, i) =>
-        evalBig(
+      const args = e.args.map((a, i) => {
+        const inp = fd?.inputs[i];
+        const r = evalBig(
           a,
           ctx,
-          Math.max(fd?.inputs[i]?.width ?? 32, selfWidth(a, ctx)),
+          Math.max(inp?.width ?? 32, selfWidth(a, ctx)),
           selfSigned(a, ctx),
-        ),
-      );
+        );
+        return inp?.twoState ? { v: r.v & ~r.x, x: 0n } : r;
+      });
       // function bodies are 2-state: any x argument yields all-x
       if (args.some((a) => a.x)) return { v: 0n, x: maskB(W) };
       const big = ctx.K.fnBig?.[e.name];

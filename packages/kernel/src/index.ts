@@ -9,6 +9,7 @@ export {
   selfSigned,
   assignCtx,
   caseCtx,
+  cmpCtx,
   lvalueWidth,
   signExtend,
   maskOf,

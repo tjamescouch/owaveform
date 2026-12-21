@@ -90,10 +90,12 @@ interface PortInfo {
   name: string;
   dir: 'input' | 'output' | 'inout';
   flat: string;
+  hasDefault?: boolean;
 }
 
 type Pass2Action =
   | { kind: 'fnBody'; fn: RtFunction; body: Stmt; locals: Locals }
+  | { kind: 'taskDefaults'; task: RtTask }
   | { kind: 'taskBody'; task: RtTask; body: Stmt }
   | { kind: 'gate'; item: GateInst }
   | { kind: 'declInit'; name: string; isWire: boolean; expr: Expr }
@@ -321,8 +323,10 @@ export function elaborate(ast: AstDesign, topName?: string): Design {
     new Set(),
     procBlockScopes,
   );
-  // Pass 2: elaborate function bodies, initializers, assigns, processes, and connections.
-  elaboratePass2(rootScope, rootScope, out, procBlockScopes);
+  // Pass 2a: elaborate default subroutine argument expressions in their declaring scopes.
+  elaboratePass2(rootScope, rootScope, out, procBlockScopes, true);
+  // Pass 2b: elaborate function bodies, initializers, assigns, processes, and connections.
+  elaboratePass2(rootScope, rootScope, out, procBlockScopes, false);
   return out;
 }
 
@@ -828,7 +832,8 @@ function instantiatePass1(
     const sig = out.signals.get(flat);
     const dir = sig?.dir;
     if (!dir) throw new Error(`port ${name} of ${mod.name} has no direction`);
-    return { name, dir, flat };
+    const hasDefault = !!(p.type === 'ansi' && p.init);
+    return { name, dir, flat, ...(hasDefault ? { hasDefault: true } : {}) };
   });
 
   return { scope: modScope, ports };
@@ -1024,10 +1029,14 @@ function scanProcStmtPass1(
       break;
     case 'for':
     case 'while':
+    case 'dowhile':
     case 'repeat':
+    case 'forever':
       scanProcStmtPass1(stmt.body, scope, out, procBlockScopes);
       break;
     case 'delay':
+    case 'event':
+    case 'wait':
       scanProcStmtPass1(stmt.stmt, scope, out, procBlockScopes);
       break;
     default:
@@ -1193,14 +1202,16 @@ function elaborateItemsPass1(
       case 'function': {
         const flat = flatName(scope.path, item.name);
         scope.names.set(item.name, { kind: 'fn', flat });
-        const retInfo = item.retType
-          ? resolveTypeSpecInEnv(item.retType, scope.paramEnv)
-          : {
-              ...vectorInScope(scope, item.range),
-              signed: !!item.signed,
-              twoState: false,
-              dims: [],
-            };
+        const retInfo = item.isVoid
+          ? { width: 1, lsb: 0, signed: false, twoState: true, dims: [] }
+          : item.retType
+            ? resolveTypeSpecInEnv(item.retType, scope.paramEnv)
+            : {
+                ...vectorInScope(scope, item.range),
+                signed: !!item.signed,
+                twoState: false,
+                dims: [],
+              };
         if (retInfo.width > 1024) throw new Error('signal widths > 1024 are not supported');
         const result = {
           width: retInfo.width,
@@ -1208,41 +1219,51 @@ function elaborateItemsPass1(
           ...(retInfo.signed ? { signed: true } : {}),
           ...(retInfo.twoState ? { twoState: true } : {}),
         };
+        const inputEntries = item.inputs.map((inp) => {
+          const inpInfo = inp.dataType
+            ? resolveTypeSpecInEnv(inp.dataType, scope.paramEnv)
+            : {
+                ...vectorInScope(scope, inp.range),
+                signed: !!inp.signed,
+                twoState: false,
+              };
+          return {
+            name: inp.name,
+            width: inpInfo.width,
+            lsb: inpInfo.lsb,
+            ...(inpInfo.signed ? { signed: true } : {}),
+            ...(inpInfo.twoState ? { twoState: true } : {}),
+            ...(inp.defaultExpr ? { rawDefault: inp.defaultExpr } : {}),
+          };
+        });
         const locals: Locals = new Map(
-          item.inputs.map((inp) => {
-            const inpInfo = inp.dataType
-              ? resolveTypeSpecInEnv(inp.dataType, scope.paramEnv)
-              : {
-                  ...vectorInScope(scope, inp.range),
-                  signed: !!inp.signed,
-                  twoState: false,
-                };
-            return [
-              inp.name,
-              {
-                width: inpInfo.width,
-                lsb: inpInfo.lsb,
-                ...(inpInfo.signed ? { signed: true } : {}),
-                ...(inpInfo.twoState ? { twoState: true } : {}),
-              },
-            ];
-          }),
+          inputEntries.map((e) => [
+            e.name,
+            {
+              width: e.width,
+              lsb: e.lsb,
+              ...(e.signed ? { signed: true } : {}),
+              ...(e.twoState ? { twoState: true } : {}),
+            },
+          ]),
         );
         const fn: RtFunction = {
           name: item.name,
           ...(item.automatic ? { automatic: true } : {}),
+          ...(item.isVoid ? { isVoid: true } : {}),
           width: result.width,
           ...(result.signed ? { signed: true } : {}),
           ...(result.twoState ? { twoState: true } : {}),
-          inputs: [...locals].map(([name, l]) => ({
-            name,
-            width: l.width,
-            ...(l.signed ? { signed: true } : {}),
-            ...(l.twoState ? { twoState: true } : {}),
+          inputs: inputEntries.map((e) => ({
+            name: e.name,
+            width: e.width,
+            ...(e.signed ? { signed: true } : {}),
+            ...(e.twoState ? { twoState: true } : {}),
+            ...(e.rawDefault ? { rawDefault: e.rawDefault } : {}),
           })),
           body: { type: 'block', stmts: [] },
         };
-        locals.set(item.name, result);
+        if (!item.isVoid) locals.set(item.name, result);
         out.functions.set(flat, fn);
         scope.actions.push({ kind: 'fnBody', fn, body: item.body, locals });
         break;
@@ -1260,6 +1281,11 @@ function elaborateItemsPass1(
         }
         const ports: RtTask['ports'] = [];
         for (const p of item.ports) {
+          if (p.defaultExpr && p.dir !== 'input') {
+            throw new Error(
+              `default argument value is only supported on input task ports: ${p.name}`,
+            );
+          }
           const pInfo = p.dataType
             ? resolveTypeSpecInEnv(p.dataType, scope.paramEnv)
             : {
@@ -1291,10 +1317,12 @@ function elaborateItemsPass1(
             pInfo.dims,
           );
           ports.push({
+            name: p.name,
             dir: p.dir,
             flat: flatName(flat, p.name),
             width: pInfo.width,
             ...(pInfo.signed ? { signed: true } : {}),
+            ...(p.defaultExpr ? { rawDefault: p.defaultExpr } : {}),
           });
         }
         for (const d of item.decls) {
@@ -1307,6 +1335,7 @@ function elaborateItemsPass1(
           body: { type: 'block', stmts: [] },
         };
         out.tasks!.set(flat, task);
+        scope.actions.push({ kind: 'taskDefaults', task });
         taskScope.actions.push({ kind: 'taskBody', task, body: item.body });
         scope.actions.push({ kind: 'child', scope: taskScope });
         break;
@@ -1483,11 +1512,80 @@ function resolveHierarchical(
   throw new Error('unknown hierarchical reference: ' + label);
 }
 
+function cloneRtSel(sel: Select): Select {
+  if (sel.type === 'bit') return { type: 'bit', idx: cloneRtExpr(sel.idx) as Expr };
+  if (sel.type === 'part') {
+    return { type: 'part', msb: cloneRtExpr(sel.msb) as Expr, lsb: cloneRtExpr(sel.lsb) as Expr };
+  }
+  return {
+    type: sel.type,
+    base: cloneRtExpr(sel.base) as Expr,
+    width: cloneRtExpr(sel.width) as Expr,
+  };
+}
+
+function cloneRtExpr(e: RtExpr): RtExpr {
+  switch (e.type) {
+    case 'num':
+      return {
+        ...e,
+        ...(e.wideWords ? { wideWords: [...e.wideWords] } : {}),
+        ...(e.wideX ? { wideX: [...e.wideX] } : {}),
+        ...(e.wideZ ? { wideZ: [...e.wideZ] } : {}),
+      };
+    case 'id':
+      return { type: 'id', name: e.name };
+    case 'str':
+      return { type: 'str', value: e.value };
+    case 'memread':
+      return scrub({ type: 'memread', name: e.name, idx: cloneRtExpr(e.idx) });
+    case 'sel':
+      return scrub({ type: 'sel', name: e.name, sel: cloneRtSel(e.sel) });
+    case 'cast':
+      return scrub({
+        type: 'cast',
+        target: { ...e.target },
+        expr: cloneRtExpr(e.expr) as Expr,
+      });
+    case 'un':
+      return scrub({ ...e, e: cloneRtExpr(e.e) as Expr });
+    case 'bin':
+      return scrub({ ...e, l: cloneRtExpr(e.l) as Expr, r: cloneRtExpr(e.r) as Expr });
+    case 'cond':
+      return scrub({
+        ...e,
+        c: cloneRtExpr(e.c) as Expr,
+        t: cloneRtExpr(e.t) as Expr,
+        f: cloneRtExpr(e.f) as Expr,
+      });
+    case 'concat':
+      return scrub({ ...e, parts: e.parts.map((p) => cloneRtExpr(p) as Expr) });
+    case 'repl':
+      return scrub({
+        ...e,
+        count: cloneRtExpr(e.count) as Expr,
+        parts: e.parts.map((p) => cloneRtExpr(p) as Expr),
+      });
+    case 'call':
+      return scrub({
+        type: 'call',
+        name: e.name,
+        args: e.args.map((a) => cloneRtExpr(a) as Expr),
+      });
+    case 'sys':
+      return scrub({
+        ...e,
+        ...(e.args ? { args: e.args.map((a) => cloneRtExpr(a) as Expr) } : {}),
+      });
+  }
+}
+
 function elaboratePass2(
   scope: LexScope,
   rootScope: LexScope,
   out: Design,
   procBlockScopes: WeakMap<Block, LexScope>,
+  defaultsOnly = false,
 ): void {
   const implicitDeclare = (curScope: LexScope, name: string): string => {
     declareInScope(curScope, out, name, null, 'wire', false, SCALAR);
@@ -1558,22 +1656,26 @@ function elaboratePass2(
     throw new Error('unknown function: ' + ref.name);
   };
 
-  const resolveTask = (curScope: LexScope, ref: RefLike): { kind: 'task'; flat: string } => {
+  const resolveRoutine = (
+    curScope: LexScope,
+    ref: RefLike,
+    voidCast?: boolean,
+  ): { kind: 'fn' | 'task'; flat: string } => {
     const hier = splitHierRef(curScope, ref);
     if (hier) {
       const r = resolveHierarchical(curScope, rootScope, hier.prefix, hier.leaf, hier.label);
-      if (r.kind !== 'task') throw new Error('unknown task: ' + hier.label);
-      return r;
+      if (r.kind === 'fn' || r.kind === 'task') return r;
+      throw new Error(`unknown ${voidCast ? 'function' : 'task'}: ${hier.label}`);
     }
     for (let s: LexScope | null = curScope; s !== null; s = s.lexicalParent) {
       const ent = s.names.get(ref.name);
       if (ent) {
-        if (ent.kind !== 'task') break;
-        return ent;
+        if (ent.kind === 'fn' || ent.kind === 'task') return ent;
+        break;
       }
       if (s.params.has(ref.name)) break;
     }
-    throw new Error('unknown task: ' + ref.name);
+    throw new Error(`unknown ${voidCast ? 'function' : 'task'}: ${ref.name}`);
   };
 
   const exprToLValue = (e: Expr): LValue | null => {
@@ -1832,10 +1934,35 @@ function elaboratePass2(
       }
       case 'call': {
         const fnEnt = resolveFn(curScope, e);
+        const fn = out.functions.get(fnEnt.flat);
+        if (!fn) throw new Error('unknown function: ' + e.name);
+        if (fn.isVoid) {
+          throw new Error(`void function '${e.name}' cannot be used in an expression`);
+        }
+        if (e.args.length > fn.inputs.length) {
+          throw new Error(
+            `function ${e.name} expects at most ${fn.inputs.length} arguments, got ${e.args.length}`,
+          );
+        }
+        const filledArgs: Expr[] = [];
+        for (let i = 0; i < fn.inputs.length; i++) {
+          const inp = fn.inputs[i];
+          const omitted = i >= e.args.length || !!e.omitted?.[i];
+          if (omitted) {
+            if (!inp.defaultExpr) {
+              throw new Error(
+                `missing argument #${i + 1} (${inp.name}) in call to function ${e.name}`,
+              );
+            }
+            filledArgs.push(cloneRtExpr(inp.defaultExpr) as Expr);
+          } else {
+            filledArgs.push(cloneExprIn(curScope, e.args[i], locals) as Expr);
+          }
+        }
         return scrub({
           type: 'call',
           name: fnEnt.flat,
-          args: e.args.map((a) => cloneExprIn(curScope, a, locals) as Expr),
+          args: filledArgs,
         });
       }
       case 'sys': {
@@ -2029,11 +2156,44 @@ function elaboratePass2(
     return { scope: fnBlkScope, locals: nextLocals, initStmts };
   }
 
+  function resolveSensIn(
+    curScope: LexScope,
+    s: SensItem,
+  ): {
+    edge: 'posedge' | 'negedge' | null;
+    sig: string;
+    bit?: number;
+  } {
+    const r = resolveIn(curScope, { name: s.sig, path: s.path });
+    if (
+      r.kind === 'param' ||
+      r.kind === 'mem' ||
+      r.kind === 'mem2d' ||
+      r.kind === 'fn' ||
+      r.kind === 'task'
+    )
+      throw new Error('invalid sensitivity target: ' + s.sig);
+    if (s.bit !== undefined) {
+      const rawIdx = constAt(curScope, s.bit);
+      const bit = rawIdx - lsbOf(r);
+      const sig = out.signals.get(r.flat);
+      if (bit < 0 || (sig && bit >= sig.width)) {
+        throw new Error(`sensitivity bit-select ${s.sig}[${rawIdx}] out of range`);
+      }
+      return { edge: s.edge, sig: r.flat, bit };
+    }
+    return { edge: s.edge, sig: r.flat };
+  }
+
+  type RoutineKind = 'none' | 'fn' | 'voidFn' | 'task';
+
   function cloneStmtIn(
     curScope: LexScope,
     s: Stmt,
     locals?: Locals,
     activeFn?: RtFunction,
+    loopDepth = 0,
+    routineKind: RoutineKind = 'none',
   ): RtStmt {
     switch (s.type) {
       case 'block': {
@@ -2043,22 +2203,28 @@ function elaboratePass2(
             type: 'block',
             stmts: [
               ...sub.initStmts,
-              ...s.stmts.map((st) => cloneStmtIn(sub.scope, st, sub.locals, activeFn)),
+              ...s.stmts.map((st) =>
+                cloneStmtIn(sub.scope, st, sub.locals, activeFn, loopDepth, routineKind),
+              ),
             ],
           };
         }
         const blkScope = !locals ? (procBlockScopes.get(s) ?? curScope) : curScope;
         return {
           type: 'block',
-          stmts: s.stmts.map((st) => cloneStmtIn(blkScope, st, locals, activeFn)),
+          stmts: s.stmts.map((st) =>
+            cloneStmtIn(blkScope, st, locals, activeFn, loopDepth, routineKind),
+          ),
         };
       }
       case 'if':
         return {
           ...s,
           cond: cloneExprIn(curScope, s.cond, locals) as Expr,
-          then: cloneStmtIn(curScope, s.then, locals, activeFn),
-          else: s.else ? cloneStmtIn(curScope, s.else, locals, activeFn) : null,
+          then: cloneStmtIn(curScope, s.then, locals, activeFn, loopDepth, routineKind),
+          else: s.else
+            ? cloneStmtIn(curScope, s.else, locals, activeFn, loopDepth, routineKind)
+            : null,
         };
       case 'case':
         return {
@@ -2066,7 +2232,7 @@ function elaboratePass2(
           subject: cloneExprIn(curScope, s.subject, locals) as Expr,
           items: s.items.map((it) => ({
             exprs: it.exprs ? it.exprs.map((e) => cloneExprIn(curScope, e, locals) as Expr) : null,
-            body: cloneStmtIn(curScope, it.body, locals, activeFn),
+            body: cloneStmtIn(curScope, it.body, locals, activeFn, loopDepth, routineKind),
           })),
         };
       case 'for':
@@ -2081,25 +2247,132 @@ function elaboratePass2(
             lv: cloneLValueIn(curScope, s.step.lv, locals) as never,
             expr: cloneExprIn(curScope, s.step.expr, locals) as Expr,
           },
-          body: cloneStmtIn(curScope, s.body, locals, activeFn),
+          body: cloneStmtIn(curScope, s.body, locals, activeFn, loopDepth + 1, routineKind),
         };
       case 'while':
         return {
           ...s,
           cond: cloneExprIn(curScope, s.cond, locals) as Expr,
-          body: cloneStmtIn(curScope, s.body, locals, activeFn),
+          body: cloneStmtIn(curScope, s.body, locals, activeFn, loopDepth + 1, routineKind),
+        };
+      case 'dowhile':
+        return {
+          ...s,
+          body: cloneStmtIn(curScope, s.body, locals, activeFn, loopDepth + 1, routineKind),
+          cond: cloneExprIn(curScope, s.cond, locals) as Expr,
         };
       case 'repeat':
         return {
           ...s,
           count: cloneExprIn(curScope, s.count, locals) as Expr,
-          body: cloneStmtIn(curScope, s.body, locals, activeFn),
+          body: cloneStmtIn(curScope, s.body, locals, activeFn, loopDepth + 1, routineKind),
         };
+      case 'forever':
+        return {
+          ...s,
+          body: cloneStmtIn(curScope, s.body, locals, activeFn, loopDepth + 1, routineKind),
+        };
+      case 'break':
+        if (loopDepth <= 0) throw errWithLoc('break statement outside of loop', s.loc);
+        return { ...s };
+      case 'continue':
+        if (loopDepth <= 0) throw errWithLoc('continue statement outside of loop', s.loc);
+        return { ...s };
+      case 'return': {
+        if (routineKind === 'none') {
+          throw errWithLoc('return statement outside of function or task', s.loc);
+        }
+        if (routineKind === 'fn') {
+          if (s.expr === null) {
+            throw errWithLoc(
+              `non-void function '${activeFn?.name ?? ''}' must return a value`,
+              s.loc,
+            );
+          }
+          return { ...s, expr: cloneExprIn(curScope, s.expr, locals) as Expr };
+        }
+        if (s.expr !== null) {
+          throw errWithLoc(
+            `${routineKind === 'voidFn' ? 'void function' : 'task'} cannot return a value`,
+            s.loc,
+          );
+        }
+        return { ...s, expr: null };
+      }
+      case 'event': {
+        if (activeFn) throw errWithLoc('event control inside function', s.loc);
+        const sens =
+          s.sens === '*'
+            ? ('*' as const)
+            : s.sens.map((si) => {
+                const r = resolveSensIn(curScope, si);
+                return {
+                  edge: r.edge,
+                  sig: r.sig,
+                  ...(r.bit !== undefined ? { bit: numNode(r.bit) } : {}),
+                };
+              });
+        return {
+          ...s,
+          sens,
+          stmt: s.stmt
+            ? cloneStmtIn(curScope, s.stmt, locals, activeFn, loopDepth, routineKind)
+            : null,
+        };
+      }
+      case 'wait': {
+        if (activeFn) throw errWithLoc('wait statement inside function', s.loc);
+        return {
+          ...s,
+          cond: cloneExprIn(curScope, s.cond, locals) as Expr,
+          stmt: s.stmt
+            ? cloneStmtIn(curScope, s.stmt, locals, activeFn, loopDepth, routineKind)
+            : null,
+        };
+      }
       case 'taskcall': {
-        const t = resolveTask(curScope, { name: s.name, path: s.path });
-        const task = out.tasks?.get(t.flat);
+        const routine = resolveRoutine(curScope, { name: s.name, path: s.path }, s.voidCast);
+        if (routine.kind === 'fn') {
+          const fn = out.functions.get(routine.flat);
+          if (!fn) throw new Error('unknown function: ' + s.name);
+          if (s.args.length > fn.inputs.length) {
+            throw new Error(
+              `function ${s.name} expects at most ${fn.inputs.length} arguments, got ${s.args.length}`,
+            );
+          }
+          const filledArgs: Expr[] = [];
+          for (let i = 0; i < fn.inputs.length; i++) {
+            const inp = fn.inputs[i];
+            const omitted = i >= s.args.length || !!s.omitted?.[i];
+            if (omitted) {
+              if (!inp.defaultExpr) {
+                throw new Error(
+                  `missing argument #${i + 1} (${inp.name}) in call to function ${s.name}`,
+                );
+              }
+              filledArgs.push(cloneRtExpr(inp.defaultExpr) as Expr);
+            } else {
+              filledArgs.push(cloneExprIn(curScope, s.args[i], locals) as Expr);
+            }
+          }
+          return {
+            ...s,
+            name: routine.flat,
+            path: undefined,
+            args: filledArgs,
+            omitted: undefined,
+            isFnCall: true,
+          };
+        }
+        if (s.voidCast) {
+          throw errWithLoc(`cannot cast task '${s.name}' to void`, s.loc);
+        }
+        if (activeFn) {
+          throw errWithLoc(`task call inside function: ${s.name}`, s.loc);
+        }
+        const task = out.tasks?.get(routine.flat);
         if (!task) throw new Error('unknown task: ' + s.name);
-        if (s.args.length !== task.ports.length) {
+        if (s.args.length > task.ports.length) {
           throw new Error(
             `task ${s.name} expects ${task.ports.length} arguments, got ${s.args.length}`,
           );
@@ -2108,6 +2381,17 @@ function elaboratePass2(
         const outLvs: (RtLValue | null)[] = [];
         for (let i = 0; i < task.ports.length; i++) {
           const p = task.ports[i];
+          const omitted = i >= s.args.length || !!s.omitted?.[i];
+          if (omitted) {
+            if (p.dir === 'input' && p.defaultExpr) {
+              args.push(cloneRtExpr(p.defaultExpr) as Expr);
+              outLvs.push(null);
+              continue;
+            }
+            throw new Error(
+              `task ${s.name} expects ${task.ports.length} arguments, got ${s.args.length}`,
+            );
+          }
           const a = s.args[i];
           if (p.dir === 'input') {
             args.push(cloneExprIn(curScope, a, locals) as Expr);
@@ -2121,12 +2405,24 @@ function elaboratePass2(
             outLvs.push(cloneLValueIn(curScope, lv, locals));
           }
         }
-        return { ...s, name: t.flat, path: undefined, args, outLvs } as TaskCall & {
+        return {
+          ...s,
+          name: routine.flat,
+          path: undefined,
+          args,
+          omitted: undefined,
+          outLvs,
+        } as TaskCall & {
           outLvs: (RtLValue | null)[];
         };
       }
       case 'delay':
-        return { ...s, stmt: s.stmt ? cloneStmtIn(curScope, s.stmt, locals, activeFn) : null };
+        return {
+          ...s,
+          stmt: s.stmt
+            ? cloneStmtIn(curScope, s.stmt, locals, activeFn, loopDepth, routineKind)
+            : null,
+        };
       case 'syscall':
         return {
           ...s,
@@ -2152,37 +2448,14 @@ function elaboratePass2(
     throw new Error('cannot elaborate statement: ' + (s as { type?: string })?.type);
   }
 
-  function resolveSens(s: SensItem): {
-    edge: 'posedge' | 'negedge' | null;
-    sig: string;
-    bit?: number;
-  } {
-    const r = resolveIn(scope, { name: s.sig, path: s.path });
-    if (
-      r.kind === 'param' ||
-      r.kind === 'mem' ||
-      r.kind === 'mem2d' ||
-      r.kind === 'fn' ||
-      r.kind === 'task'
-    )
-      throw new Error('invalid sensitivity target: ' + s.sig);
-    if (s.bit !== undefined) {
-      const rawIdx = constAt(scope, s.bit);
-      const bit = rawIdx - lsbOf(r);
-      const sig = out.signals.get(r.flat);
-      if (bit < 0 || (sig && bit >= sig.width)) {
-        throw new Error(`sensitivity bit-select ${s.sig}[${rawIdx}] out of range`);
-      }
-      return { edge: s.edge, sig: r.flat, bit };
-    }
-    return { edge: s.edge, sig: r.flat };
-  }
-
   function hasNonzeroDelay(st: RtStmt | null, seenTasks = new Set<string>()): boolean {
     if (!st) return false;
     switch (st.type) {
       case 'delay':
         return st.n > 0 || hasNonzeroDelay(st.stmt, seenTasks);
+      case 'event':
+      case 'wait':
+        return true;
       case 'block':
         return st.stmts.some((x) => hasNonzeroDelay(x, seenTasks));
       case 'if':
@@ -2191,10 +2464,12 @@ function elaboratePass2(
         return st.items.some((it) => hasNonzeroDelay(it.body, seenTasks));
       case 'for':
       case 'while':
+      case 'dowhile':
       case 'repeat':
+      case 'forever':
         return hasNonzeroDelay(st.body, seenTasks);
       case 'taskcall': {
-        if (seenTasks.has(st.name)) return false;
+        if (st.isFnCall || seenTasks.has(st.name)) return false;
         seenTasks.add(st.name);
         const task = out.tasks?.get(st.name);
         return task ? hasNonzeroDelay(task.body, seenTasks) : false;
@@ -2205,15 +2480,49 @@ function elaboratePass2(
   }
 
   function connect(conns: Conn[], ports: PortInfo[], instName: string): void {
-    const named = conns.some((c) => c.name !== null);
-    if (named && conns.some((c) => c.name === null))
+    const named = conns.some((c) => c.name !== null || c.wildcard);
+    if (named && conns.some((c) => c.name === null && !c.wildcard))
       throw new Error(`mixed named and positional connections on ${instName}`);
     const pairs: { port: PortInfo; expr: Expr | null }[] = [];
     if (named) {
+      const seen = new Set<string>();
+      let hasWildcard = false;
       for (const c of conns) {
+        if (c.wildcard) {
+          if (hasWildcard) throw new Error(`duplicate .* connection on ${instName}`);
+          hasWildcard = true;
+          continue;
+        }
         const port = ports.find((p) => p.name === c.name);
         if (!port) throw new Error(`no port .${c.name} on ${instName}`);
-        pairs.push({ port, expr: c.expr });
+        if (seen.has(port.name)) {
+          throw new Error(`duplicate connection to port .${port.name} on ${instName}`);
+        }
+        seen.add(port.name);
+        if (c.implicit) {
+          const existing = tryResolveExistingIn(scope, { name: port.name });
+          if (!existing || (existing.kind !== 'sig' && existing.kind !== 'param')) {
+            throw new Error(
+              `implicit port connection .${port.name} on ${instName} has no matching declaration in parent scope`,
+            );
+          }
+          pairs.push({ port, expr: { type: 'id', name: port.name } });
+        } else {
+          pairs.push({ port, expr: c.expr });
+        }
+      }
+      if (hasWildcard) {
+        for (const port of ports) {
+          if (seen.has(port.name)) continue;
+          const existing = tryResolveExistingIn(scope, { name: port.name });
+          if (!existing || (existing.kind !== 'sig' && existing.kind !== 'param')) {
+            if (port.dir === 'input' && port.hasDefault) continue;
+            throw new Error(
+              `wildcard port connection .* on ${instName}: no matching declaration '${port.name}' in parent scope`,
+            );
+          }
+          pairs.push({ port, expr: { type: 'id', name: port.name } });
+        }
       }
     } else {
       if (conns.length > ports.length) throw new Error(`too many connections on ${instName}`);
@@ -2255,18 +2564,43 @@ function elaboratePass2(
     }
   }
 
+  if (defaultsOnly) {
+    for (const act of scope.actions) {
+      if (act.kind === 'fnBody') {
+        for (const inp of act.fn.inputs) {
+          if (inp.rawDefault) inp.defaultExpr = cloneExprIn(scope, inp.rawDefault);
+        }
+      } else if (act.kind === 'taskDefaults') {
+        for (const p of act.task.ports) {
+          if (p.rawDefault) p.defaultExpr = cloneExprIn(scope, p.rawDefault);
+        }
+      } else if (act.kind === 'child') {
+        elaboratePass2(act.scope, rootScope, out, procBlockScopes, true);
+      }
+    }
+    return;
+  }
+
   // Elaborate function and task bodies in this scope first, then remaining items and child scopes.
   for (const act of scope.actions) {
     if (act.kind === 'fnBody') {
-      act.fn.body = cloneStmtIn(scope, act.body, act.locals, act.fn);
+      act.fn.body = cloneStmtIn(
+        scope,
+        act.body,
+        act.locals,
+        act.fn,
+        0,
+        act.fn.isVoid ? 'voidFn' : 'fn',
+      );
     } else if (act.kind === 'taskBody') {
-      act.task.body = cloneStmtIn(scope, act.body);
+      act.task.body = cloneStmtIn(scope, act.body, undefined, undefined, 0, 'task');
     }
   }
 
   for (const act of scope.actions) {
     switch (act.kind) {
       case 'fnBody':
+      case 'taskDefaults':
       case 'taskBody':
         break;
       case 'gate': {
@@ -2323,7 +2657,7 @@ function elaboratePass2(
             throw new Error('mixed edge and level sensitivity is not supported');
           if ((item as { sv?: string }).sv === 'ff' && !hasEdge)
             throw new Error('always_ff needs an edge (posedge/negedge) in its sensitivity list');
-          const sens = item.sens.map((s: SensItem) => resolveSens(s));
+          const sens = item.sens.map((s: SensItem) => resolveSensIn(scope, s));
           out.processes.push({ kind: hasEdge ? 'edge' : 'comb', sens, body });
         }
         break;
@@ -2335,7 +2669,7 @@ function elaboratePass2(
         connect(act.conns, act.ports, act.instName);
         break;
       case 'child':
-        elaboratePass2(act.scope, rootScope, out, procBlockScopes);
+        elaboratePass2(act.scope, rootScope, out, procBlockScopes, false);
         break;
     }
   }
@@ -2456,12 +2790,52 @@ export function collectReads(
         walkExpr(s.cond, locals);
         walkStmt(s.body, locals);
         return;
+      case 'dowhile':
+        walkStmt(s.body, locals);
+        walkExpr(s.cond, locals);
+        return;
       case 'repeat':
         walkExpr(s.count, locals);
         walkStmt(s.body, locals);
         return;
+      case 'forever':
+        walkStmt(s.body, locals);
+        return;
+      case 'return':
+        if (s.expr) walkExpr(s.expr, locals);
+        return;
+      case 'event':
+        if (s.sens !== '*') {
+          for (const si of s.sens) {
+            if (!locals?.has(si.sig) && !skip?.has(si.sig)) into.add(si.sig);
+          }
+        }
+        walkStmt(s.stmt, locals);
+        return;
+      case 'wait':
+        walkExpr(s.cond, locals);
+        walkStmt(s.stmt, locals);
+        return;
       case 'taskcall': {
         s.args.forEach((a) => walkExpr(a, locals));
+        if (s.isFnCall) {
+          if (!seenFns.has(s.name)) {
+            seenFns.add(s.name);
+            const fn = design.functions.get(s.name);
+            if (fn) {
+              const fnLocals = new Set([
+                fn.name,
+                ...fn.inputs.map((i) => i.name),
+                ...(fn.locals?.map((l) => l.name) ?? []),
+              ]);
+              for (const l of fn.locals ?? []) {
+                if (l.init) walkExpr(l.init, fnLocals);
+              }
+              walkStmt(fn.body, fnLocals);
+            }
+          }
+          return;
+        }
         const outLvs = (s as TaskCall & { outLvs?: (RtLValue | null)[] }).outLvs;
         outLvs?.forEach((lv) => {
           if (lv) walkLValueReads(lv, locals);
@@ -2498,7 +2872,14 @@ export function collectReads(
         'case',
         'for',
         'while',
+        'dowhile',
         'repeat',
+        'forever',
+        'break',
+        'continue',
+        'return',
+        'event',
+        'wait',
         'taskcall',
         'delay',
         'syscall',
@@ -2512,46 +2893,69 @@ export function collectReads(
   return into;
 }
 
-export function collectLValueWrites(lv: RtLValue, into: Set<string>): void {
+export function collectLValueWrites(
+  lv: RtLValue,
+  into: Set<string>,
+  skipLocals?: Set<string>,
+): void {
   if (lv.parts) {
-    for (const p of lv.parts) collectLValueWrites(p, into);
+    for (const p of lv.parts) collectLValueWrites(p, into, skipLocals);
     return;
   }
-  if (lv.name) into.add(lv.name);
+  if (lv.name && !skipLocals?.has(lv.name)) into.add(lv.name);
 }
 
-/** Collect flat signal names written (BA or NBA, including inside called tasks) by an elaborated statement. */
+/** Collect flat signal names written (BA or NBA, including inside called tasks/functions) by an elaborated statement. */
 export function collectWrites(
   s: RtStmt | null,
   into: Set<string>,
   design?: Design,
   seenTasks = new Set<string>(),
+  skipLocals?: Set<string>,
 ): Set<string> {
   if (!s) return into;
   switch (s.type) {
     case 'block':
-      s.stmts.forEach((st) => collectWrites(st, into, design, seenTasks));
+      s.stmts.forEach((st) => collectWrites(st, into, design, seenTasks, skipLocals));
       break;
     case 'if':
-      collectWrites(s.then, into, design, seenTasks);
-      collectWrites(s.else, into, design, seenTasks);
+      collectWrites(s.then, into, design, seenTasks, skipLocals);
+      collectWrites(s.else, into, design, seenTasks, skipLocals);
       break;
     case 'case':
-      s.items.forEach((it) => collectWrites(it.body, into, design, seenTasks));
+      s.items.forEach((it) => collectWrites(it.body, into, design, seenTasks, skipLocals));
       break;
     case 'for':
-      collectLValueWrites(s.init.lv as RtLValue, into);
-      collectLValueWrites(s.step.lv as RtLValue, into);
-      collectWrites(s.body, into, design, seenTasks);
+      collectLValueWrites(s.init.lv as RtLValue, into, skipLocals);
+      collectLValueWrites(s.step.lv as RtLValue, into, skipLocals);
+      collectWrites(s.body, into, design, seenTasks, skipLocals);
       break;
     case 'while':
+    case 'dowhile':
     case 'repeat':
-      collectWrites(s.body, into, design, seenTasks);
+    case 'forever':
+      collectWrites(s.body, into, design, seenTasks, skipLocals);
       break;
     case 'taskcall': {
+      if (s.isFnCall) {
+        const fnKey = `fn:${s.name}`;
+        if (design && !seenTasks.has(fnKey)) {
+          seenTasks.add(fnKey);
+          const fn = design.functions.get(s.name);
+          if (fn) {
+            const fnLocals = new Set([
+              fn.name,
+              ...fn.inputs.map((i) => i.name),
+              ...(fn.locals?.map((l) => l.name) ?? []),
+            ]);
+            collectWrites(fn.body, into, design, seenTasks, fnLocals);
+          }
+        }
+        break;
+      }
       const outLvs = (s as TaskCall & { outLvs?: (RtLValue | null)[] }).outLvs;
       outLvs?.forEach((lv) => {
-        if (lv) collectLValueWrites(lv, into);
+        if (lv) collectLValueWrites(lv, into, skipLocals);
       });
       if (design && !seenTasks.has(s.name)) {
         seenTasks.add(s.name);
@@ -2561,11 +2965,13 @@ export function collectWrites(
       break;
     }
     case 'delay':
-      collectWrites(s.stmt, into, design, seenTasks);
+    case 'event':
+    case 'wait':
+      collectWrites(s.stmt, into, design, seenTasks, skipLocals);
       break;
     case 'nba':
     case 'ba':
-      collectLValueWrites(s.lv as RtLValue, into);
+      collectLValueWrites(s.lv as RtLValue, into, skipLocals);
       break;
   }
   return into;

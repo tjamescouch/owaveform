@@ -24,7 +24,7 @@ export const REDUCTION_UNARY_OPS = ['!', '&', '~&', '|', '~|', '^', '~^', '^~'] 
 export const ALL_UNARY_OPS = [...CONTEXT_UNARY_OPS, ...REDUCTION_UNARY_OPS] as const;
 
 export const LOGICAL_BIN_OPS = ['&&', '||'] as const;
-export const CMP_BIN_OPS = ['==', '!=', '===', '!==', '<', '>', '<=', '>='] as const;
+export const CMP_BIN_OPS = ['==', '!=', '===', '!==', '==?', '!=?', '<', '>', '<=', '>='] as const;
 export const SHIFT_BIN_OPS = ['<<', '<<<', '>>', '>>>'] as const;
 export const POWER_BIN_OPS = ['**'] as const;
 export const ARITH_BIT_BIN_OPS = ['&', '|', '^', '^~', '~^', '+', '-', '*', '/', '%'] as const;
@@ -70,6 +70,13 @@ export function truthB(r: VXB): boolean | null {
 function equalB(l: VXB, r: VXB): boolean | null {
   if ((l.v ^ r.v) & ~l.x & ~r.x) return false;
   return l.x | r.x ? null : true;
+}
+
+/** SystemVerilog 4-state wildcard equality (IEEE 1800 §11.4.6): RHS x/z/? bits are don't-cares. */
+function wildEqualB(l: VXB, r: VXB): boolean | null {
+  const care = ~r.x;
+  if ((l.v ^ r.v) & ~l.x & care) return false;
+  return l.x & care ? null : true;
 }
 
 export function isReductionUnaryOp(op: string): op is ReductionUnaryOp {
@@ -171,6 +178,11 @@ export function evalCmp4(op: CmpBinOp, l0: VXB, r0: VXB, cw: number, cs: boolean
     case '!=': {
       const q = equalB(l, r);
       return q === null ? X1 : bool4(q === (op === '=='));
+    }
+    case '==?':
+    case '!=?': {
+      const q = wildEqualB(l, r);
+      return q === null ? X1 : bool4(q === (op === '==?'));
     }
     case '<':
     case '>':

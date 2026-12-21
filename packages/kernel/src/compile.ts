@@ -5,9 +5,9 @@
  * context-determined width calculus (see eval.ts) is resolved statically
  * here: W/S thread through exprSrc at compile time.
  */
-import type { Case, Num } from '@owaveform/grammar';
-import type { CompiledExpr, Design, RtExpr, RtFunction, RtStmt } from './types.js';
-import { strToNum } from './constant.js';
+import type { Case, Expr, Num } from '@owaveform/grammar';
+import type { CompiledExpr, Design, RtExpr, RtFunction, RtLValue, RtStmt } from './types.js';
+import { evalConstPlanesInContext, isPureConstAllowXZ, strToNum } from './constant.js';
 import {
   caseCtx,
   cmpCtx,
@@ -177,6 +177,25 @@ function exprSrc(e: RtExpr, sc: CompileScope, W?: number, S?: boolean): string {
         case '===':
         case '!==':
           throw new Error('not compilable: case equality needs z masks');
+        case '==?':
+        case '!=?': {
+          const [cw, cs] = cmpCtx(e, { design: sc.design, LW: sc.locals, LS: sc.localSigned });
+          const l = `(${exprSrc(e.l, sc, cw, cs)})`;
+          if (isPureConstAllowXZ(e.r as Expr)) {
+            const { v: rv, x: rx } = evalConstPlanesInContext(e.r as Expr, cw, cs);
+            const care = Number(~rx & BigInt(maskOf(cw))) >>> 0;
+            const pat = Number(rv & ~rx & BigInt(maskOf(cw))) >>> 0;
+            const maskedL = `((${l} & ${lit(care)}) >>> 0)`;
+            return e.op === '==?'
+              ? `(${maskedL} === ${lit(pat)} ? 1 : 0)`
+              : `(${maskedL} !== ${lit(pat)} ? 1 : 0)`;
+          }
+          if (exprHasXZOr4State(e.r, sc)) {
+            throw new Error('not compilable: wildcard equality with 4-state rhs');
+          }
+          const r = `(${exprSrc(e.r, sc, cw, cs)})`;
+          return e.op === '==?' ? `(${l} === ${r} ? 1 : 0)` : `(${l} !== ${r} ? 1 : 0)`;
+        }
         case '<<':
         case '<<<': {
           const l = `(${exprSrc(e.l, sc, W, S)})`,
@@ -302,15 +321,76 @@ function caseCondSrc(
   return `((${subjVar} & ${keep}) >>> 0) === (((${v}) & ${keep}) >>> 0)`;
 }
 
+function exprHasXZOr4State(e: RtExpr, sc: CompileScope): boolean {
+  switch (e.type) {
+    case 'num':
+      return !!(e.fill === 'x' || e.fill === 'z' || e.xmask || e.zmask || e.wideX || e.wideZ);
+    case 'id':
+      if (!sc.locals || e.name in sc.locals) return false;
+      return !(sc.design.signals.get(e.name)?.twoState ?? false);
+    case 'sel':
+      if (!sc.locals || e.name in sc.locals) return false;
+      return !(sc.design.signals.get(e.name)?.twoState ?? false);
+    case 'cast':
+      if (e.target.kind === 'resolved' && e.target.twoState) return false;
+      return exprHasXZOr4State(e.expr, sc);
+    case 'un':
+      return exprHasXZOr4State(e.e, sc);
+    case 'bin':
+      return exprHasXZOr4State(e.l, sc) || exprHasXZOr4State(e.r, sc);
+    case 'cond':
+      return exprHasXZOr4State(e.c, sc) || exprHasXZOr4State(e.t, sc) || exprHasXZOr4State(e.f, sc);
+    case 'concat':
+      return e.parts.some((p) => exprHasXZOr4State(p, sc));
+    default:
+      return false;
+  }
+}
+
 let genSym = 0;
 
-function fnStmtSrc(s: RtStmt, sc: CompileScope, fname: string): string {
+function fnAssignSrc(lv: RtLValue, expr: RtExpr, sc: CompileScope): string {
+  if (lv.parts) throw new Error('not compilable: lhs concat in function');
+  const name = lv.name;
+  if (!(sc.locals && name in sc.locals)) {
+    if (lv.mem) {
+      const mw = sc.design.memories.get(name)?.width ?? 32;
+      if (mw > 32) throw new Error('not compilable: wide memory write in function');
+      const idxExpr = (lv.sel as SelLike).idx;
+      const aw = Math.max(widthOf(expr, sc), mw);
+      const v = `(${exprSrc(expr, sc, aw, signedOf(expr, sc))})`;
+      return `K.writeMem(${JSON.stringify(name)}, ${positionSrc(idxExpr, sc)}, BigInt(((${v}) & ${lit(maskOf(mw))}) >>> 0));`;
+    }
+    const sig = sc.design.signals.get(name);
+    const sw = sig?.width ?? 32;
+    if (sw > 32) throw new Error('not compilable: wide signal write in function');
+    const [at, tw] = lv.sel ? boundsSrc(lv.sel as SelLike, sc) : [0, sw];
+    const aw = Math.max(widthOf(expr, sc), tw);
+    const v = `(${exprSrc(expr, sc, aw, signedOf(expr, sc))})`;
+    if (!lv.sel) {
+      return `K.writeSig(${JSON.stringify(name)}, BigInt(((${v}) & ${lit(maskOf(sw))}) >>> 0));`;
+    }
+    return `K.writeSigSlice(${JSON.stringify(name)}, BigInt(${at}), ${tw}, BigInt(((${v}) & ${lit(maskOf(tw))}) >>> 0));`;
+  }
+  const w = sc.locals[name];
+  const tgt = `L[${JSON.stringify(name)}]`;
+  const [at, tw] = lv.sel ? boundsSrc(lv.sel as SelLike, sc) : [0, w];
+  const aw = Math.max(widthOf(expr, sc), tw);
+  const v = `(${exprSrc(expr, sc, aw, signedOf(expr, sc))})`;
+  if (!lv.sel) return `${tgt} = ((${v}) & ${lit(maskOf(w))}) >>> 0;`;
+  if (typeof at === 'string' || at < 0 || at + tw > w)
+    return `${tgt} = K.wr(${tgt}, ${w}, ${at}, ${tw}, ${v});`;
+  const m = lit(maskOf(tw));
+  return `${tgt} = ((${tgt} & ~(${m} << ${at})) | (((${v}) & ${m}) << ${at})) >>> 0;`;
+}
+
+function fnStmtSrc(s: RtStmt, sc: CompileScope, fname: string, fwidth: number): string {
   switch (s.type) {
     case 'block':
-      return s.stmts.map((st) => fnStmtSrc(st, sc, fname)).join('\n');
+      return s.stmts.map((st) => fnStmtSrc(st, sc, fname, fwidth)).join('\n');
     case 'if': {
-      const t = fnStmtSrc(s.then, sc, fname);
-      const f = s.else ? fnStmtSrc(s.else, sc, fname) : '';
+      const t = fnStmtSrc(s.then, sc, fname, fwidth);
+      const f = s.else ? fnStmtSrc(s.else, sc, fname, fwidth) : '';
       return `if ((${exprSrc(s.cond, sc)}) !== 0) {\n${t}\n}${f ? ` else {\n${f}\n}` : ''}`;
     }
     case 'case': {
@@ -321,34 +401,74 @@ function fnStmtSrc(s: RtStmt, sc: CompileScope, fname: string): string {
       let dflt = '';
       for (const item of s.items) {
         if (item.exprs === null) {
-          dflt = fnStmtSrc(item.body, sc, fname);
+          dflt = fnStmtSrc(item.body, sc, fname, fwidth);
           continue;
         }
         const cond = item.exprs
           .map((e) => `(${caseCondSrc(s.kind, subj, e, sc, cw, cs)})`)
           .join(' || ');
-        src += `${first ? 'if' : 'else if'} (${cond}) {\n${fnStmtSrc(item.body, sc, fname)}\n}\n`;
+        src += `${first ? 'if' : 'else if'} (${cond}) {\n${fnStmtSrc(item.body, sc, fname, fwidth)}\n}\n`;
         first = false;
       }
       if (dflt) src += first ? `{\n${dflt}\n}\n` : `else {\n${dflt}\n}\n`;
       return src + '}';
     }
-    case 'ba': {
-      if (s.lv.parts) throw new Error('not compilable: lhs concat in function');
-      const name = s.lv.name;
-      if (!(sc.locals && name in sc.locals))
-        throw new Error(`function assigns to non-local: ${name}`);
-      const w = sc.locals[name];
-      const tgt = `L[${JSON.stringify(name)}]`;
-      // assignment context: max(RHS self width, target width), sign from the RHS
-      const [at, tw] = s.lv.sel ? boundsSrc(s.lv.sel as SelLike, sc) : [0, w];
-      const aw = Math.max(widthOf(s.expr, sc), tw);
-      const v = `(${exprSrc(s.expr, sc, aw, signedOf(s.expr, sc))})`;
-      if (!s.lv.sel) return `${tgt} = ((${v}) & ${lit(maskOf(w))}) >>> 0;`;
-      if (typeof at === 'string' || at < 0 || at + tw > w)
-        return `${tgt} = K.wr(${tgt}, ${w}, ${at}, ${tw}, ${v});`;
-      const m = lit(maskOf(tw));
-      return `${tgt} = ((${tgt} & ~(${m} << ${at})) | (((${v}) & ${m}) << ${at})) >>> 0;`;
+    case 'ba':
+      return fnAssignSrc(s.lv as RtLValue, s.expr, sc);
+    case 'for': {
+      const g = `_g${genSym++}`;
+      const initSrc = fnAssignSrc(s.init.lv as RtLValue, s.init.expr, sc);
+      const stepSrc = fnAssignSrc(s.step.lv as RtLValue, s.step.expr, sc);
+      const bodySrc = fnStmtSrc(s.body, sc, fname, fwidth);
+      return `{ ${initSrc}\nfor (let ${g} = 0; (${exprSrc(s.cond, sc)}) !== 0; (() => { ${stepSrc} })()) {\nif (++${g} > 1000000) throw new Error("for loop exceeded 1M iterations");\n${bodySrc}\n} }`;
+    }
+    case 'while': {
+      const g = `_g${genSym++}`;
+      const bodySrc = fnStmtSrc(s.body, sc, fname, fwidth);
+      return `{ let ${g} = 0; while ((${exprSrc(s.cond, sc)}) !== 0) {\nif (++${g} > 1000000) throw new Error("while loop exceeded 1M iterations");\n${bodySrc}\n} }`;
+    }
+    case 'dowhile': {
+      const g = `_g${genSym++}`;
+      const bodySrc = fnStmtSrc(s.body, sc, fname, fwidth);
+      return `{ let ${g} = 0; do {\nif (++${g} > 1000000) throw new Error("do-while loop exceeded 1M iterations");\n${bodySrc}\n} while ((${exprSrc(s.cond, sc)}) !== 0); }`;
+    }
+    case 'repeat': {
+      const nVar = `_n${genSym++}`;
+      const iVar = `_i${genSym++}`;
+      const cw = widthOf(s.count, sc);
+      const cs = signedOf(s.count, sc);
+      const raw = `(${exprSrc(s.count, sc, cw, cs)})`;
+      const cntSrc = cs ? numSrc(raw, cw, true) : raw;
+      const bodySrc = fnStmtSrc(s.body, sc, fname, fwidth);
+      return `{ const ${nVar} = ${cntSrc}; if (${nVar} > 1000000) throw new Error("repeat loop exceeded 1M iterations"); for (let ${iVar} = 0; ${iVar} < ${nVar}; ${iVar}++) {\n${bodySrc}\n} }`;
+    }
+    case 'forever': {
+      const g = `_g${genSym++}`;
+      const bodySrc = fnStmtSrc(s.body, sc, fname, fwidth);
+      return `{ let ${g} = 0; for (;;) {\nif (++${g} > 1000000) throw new Error("forever loop exceeded 1M iterations");\n${bodySrc}\n} }`;
+    }
+    case 'break':
+      return 'break;';
+    case 'continue':
+      return 'continue;';
+    case 'return': {
+      if (s.expr === null) return 'return 0;';
+      const assignRet = fnAssignSrc({ name: fname, sel: null }, s.expr, sc);
+      return `{ ${assignRet} return L[${JSON.stringify(fname)}]; }`;
+    }
+    case 'taskcall': {
+      if (s.isFnCall) {
+        const fd = sc.design.functions.get(s.name);
+        if (fd && (fd.width > 32 || fd.inputs.some((i) => i.width > 32))) {
+          throw new Error('not compilable: wide statement function call');
+        }
+        const args = s.args.map((a, i) => {
+          const iw = fd?.inputs[i]?.width ?? 32;
+          return exprSrc(a, sc, Math.max(iw, widthOf(a, sc)), signedOf(a, sc));
+        });
+        return `K.fn[${JSON.stringify(s.name)}](${args.join(', ')});`;
+      }
+      throw new Error('task call inside function');
     }
     case 'syscall':
       return '/* $-task in function: ignored */';
@@ -356,6 +476,10 @@ function fnStmtSrc(s: RtStmt, sc: CompileScope, fname: string): string {
       throw new Error('non-blocking assignment inside function');
     case 'delay':
       throw new Error('delay inside function');
+    case 'event':
+      throw new Error('event control inside function');
+    case 'wait':
+      throw new Error('wait statement inside function');
     default:
       throw new Error('unsupported statement in function: ' + (s as { type?: string }).type);
   }
@@ -415,7 +539,7 @@ export function compileFunction(
     staticSave =
       '\n' +
       staticLocals
-        .map((loc) => `  SL[${JSON.stringify(loc.name)}] = L[${JSON.stringify(loc.name)}];`)
+        .map((loc) => `    SL[${JSON.stringify(loc.name)}] = L[${JSON.stringify(loc.name)}];`)
         .join('\n');
   }
   const initLocals = (fn.locals ?? [])
@@ -425,14 +549,16 @@ export function compileFunction(
         : `  L[${JSON.stringify(loc.name)}] = 0;`,
     )
     .join('\n');
-  const body = fnStmtSrc(fn.body, sc, fn.name);
+  const body = fnStmtSrc(fn.body, sc, fn.name, fn.width);
+  const bodyWrapped = staticSave ? `  try {\n${body}\n  } finally {${staticSave}\n  }` : body;
+  const retExpr = fn.isVoid ? '0' : `L[${JSON.stringify(fn.name)}]`;
   const src = `"use strict";
 ${staticDecl}return function (...A) {
 ${staticInitGuard}  const L = Object.create(null);
 ${bindArgs}
 ${initLocals ? initLocals + '\n' : ''}  L[${JSON.stringify(fn.name)}] = 0;
-${body}${staticSave}
-  return L[${JSON.stringify(fn.name)}];
+${bodyWrapped}
+  return ${retExpr};
 };`;
   // eslint-disable-next-line no-new-func
   return new Function('S', 'M', 'K', src) as never;

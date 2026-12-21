@@ -83,10 +83,18 @@ export interface Wakeable {
 export interface RtFunction {
   name: string;
   automatic?: boolean;
+  isVoid?: boolean;
   width: number;
   signed?: boolean;
   twoState?: boolean;
-  inputs: { name: string; width: number; signed?: boolean; twoState?: boolean }[];
+  inputs: {
+    name: string;
+    width: number;
+    signed?: boolean;
+    twoState?: boolean;
+    rawDefault?: Expr;
+    defaultExpr?: RtExpr;
+  }[];
   locals?: {
     name: string;
     width: number;
@@ -100,7 +108,15 @@ export interface RtFunction {
 
 export interface RtTask {
   name: string;
-  ports: { dir: 'input' | 'output' | 'inout'; flat: string; width: number; signed?: boolean }[];
+  ports: {
+    name?: string;
+    dir: 'input' | 'output' | 'inout';
+    flat: string;
+    width: number;
+    signed?: boolean;
+    rawDefault?: Expr;
+    defaultExpr?: RtExpr;
+  }[];
   body: RtStmt;
 }
 
@@ -145,6 +161,10 @@ export interface KernelApi {
   wr?: (cur: number, width: number, lo: number, w: number, v: number) => number;
   /** runtime $sformatf helper returning packed ASCII bytes and bit width */
   sformatf?: (args: (RtExpr | Str)[]) => { v: bigint; w: number };
+  /** module-level variable/memory writes performed inside void/side-effecting functions */
+  writeSig?: (name: string, val: bigint) => void;
+  writeSigSlice?: (name: string, lo: bigint, w: number, val: bigint) => void;
+  writeMem?: (name: string, idx: number, val: bigint) => void;
 }
 
 export interface SimOptions {

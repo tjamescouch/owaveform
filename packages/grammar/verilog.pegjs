@@ -5,6 +5,26 @@
   function resolveSigned(sgn, dflt) {
     return sgn ? sgn === "signed" : dflt;
   }
+  function oneNum() {
+    return { type: "num", width: 32, value: 1, signed: true, unsized: true };
+  }
+  function lvalueToExpr(lv) {
+    if (lv.parts) {
+      return { type: "concat", parts: lv.parts.map(p => lvalueToExpr(p)) };
+    }
+    const p = lv.path ? { path: lv.path } : {};
+    if (lv.sels) return { type: "sel", name: lv.name, ...p, sel: lv.sels[0], sels: lv.sels };
+    if (lv.sel) return { type: "sel", name: lv.name, ...p, sel: lv.sel };
+    return { type: "id", name: lv.name, ...p };
+  }
+  function makeBodyBlock(decls, stmts) {
+    if (decls.length === 0 && stmts.length === 1) return stmts[0];
+    return {
+      type: "block",
+      ...(decls.length ? { decls } : {}),
+      stmts
+    };
+  }
   function hierRef(head, tail, err) {
     if (tail.length === 0) return { name: head.name, sels: head.sels };
     const all = [head, ...tail.map(t => t[3])];
@@ -373,7 +393,7 @@ EnumMember
   = name:Ident v:(_ "=" _ Expr)? { return { name, value: v ? v[3] : null }; }
 
 NonTypeDeclHead
-  = ("return" / "break" / "continue" / "forever" / "wait" / "do") !IdChar
+  = ("return" / "break" / "continue" / "forever" / "wait" / "do" / "void") !IdChar
 
 TypedDecl
   = !NonTypeDeclHead tname:Ident __ names:DeclAssignList _ ";"
@@ -429,11 +449,44 @@ AlwaysBlock
     { return { type: "always", sens: null, body, loc: location() }; }
 
 ForStmt
-  = FOR _ "(" _ init:ForAssign _ ";" _ cond:Expr _ ";" _ step:ForAssign _ ")" _ body:Stmt
+  = FOR _ "(" _ vdecl:ForVarInit _ ";" _ cond:Expr _ ";" _ step:ForAssign _ ")" _ body:Stmt
+    { return {
+        type: "block",
+        decls: [vdecl.decl],
+        stmts: [{ type: "for", init: vdecl.init, cond, step, body, loc: location() }]
+      }; }
+  / FOR _ "(" _ init:ForAssign _ ";" _ cond:Expr _ ";" _ step:ForAssign _ ")" _ body:Stmt
     { return { type: "for", init, cond, step, body, loc: location() }; }
 
+ForVarInit
+  = kind:IntKind __ sgn:(Signing __)? name:Ident _ "=" _ e:Expr
+    { return {
+        decl: { type: "decl", dir: null, kind, signed: resolveSigned(sgn && sgn[0], true), range: null, names: [name] },
+        init: { lv: { name, sel: null }, expr: e }
+      }; }
+  / kind:NetKind _ sgn:(Signing __)? range:Range? _ name:Ident _ "=" _ e:Expr
+    { return {
+        decl: { type: "decl", dir: null, kind, signed: resolveSigned(sgn && sgn[0], false), range: range || null, names: [name] },
+        init: { lv: { name, sel: null }, expr: e }
+      }; }
+  / !NonTypeDeclHead tname:Ident __ name:Ident _ "=" _ e:Expr
+    { return {
+        decl: { type: "typeddecl", tname, names: [name] },
+        init: { lv: { name, sel: null }, expr: e }
+      }; }
+
+CompoundOp
+  = $(">>>=" / "<<<=" / "<<=" / ">>=" / "+=" / "-=" / "*=" / "/=" / "%=" / "&=" / "|=" / "^=")
+
 ForAssign
-  = lv:LValue _ "=" _ e:Expr { return { lv, expr: e }; }
+  = op:("++" { return "+"; } / "--" { return "-"; }) _ lv:LValue
+    { return { lv, expr: { type: "bin", op, l: lvalueToExpr(lv), r: oneNum() } }; }
+  / lv:LValue _ op:("++" { return "+"; } / "--" { return "-"; })
+    { return { lv, expr: { type: "bin", op, l: lvalueToExpr(lv), r: oneNum() } }; }
+  / lv:LValue _ op:CompoundOp _ e:Expr
+    { return { lv, expr: { type: "bin", op: op.slice(0, -1), l: lvalueToExpr(lv), r: e } }; }
+  / lv:LValue _ "=" !"=" _ e:Expr
+    { return { lv, expr: e }; }
 
 InitialBlock
   = INITIAL _ body:Stmt
@@ -456,37 +509,50 @@ SensItem
       return { edge: null, sig: h.name, ...(h.path ? { path: h.path } : {}), ...(h.sels.length === 1 ? { bit: h.sels[0].idx } : {}) }; }
 
 FunctionDecl
-  = FUNCTION _ auto:("automatic" !IdChar __)? ret:FuncRet _ name:Ident _ "(" _ ports:FuncPortList? _ ")" _ ";" _ body:Stmt _ ENDFUNCTION endLbl:EndLabel?
+  = FUNCTION _ auto:("automatic" !IdChar __)? ret:FuncRet _ name:Ident _ "(" _ ports:FuncPortList? _ ")" _ ";" _ decls:(BlockLocalItem _)* stmts:(Stmt _)* ENDFUNCTION endLbl:EndLabel?
     { if (endLbl && endLbl !== name) error(`endfunction label '${endLbl}' does not match function '${name}'`);
+      const ds = decls.map(d => d[0]);
+      const ss = stmts.map(s => s[0]);
       return {
         type: "function",
         name,
         ...(auto ? { automatic: true } : {}),
+        ...(ret.isVoid ? { isVoid: true } : {}),
         range: ret.range,
         ...(ret.signed ? { signed: true } : {}),
         ...(ret.retType ? { retType: ret.retType } : {}),
         inputs: ports || [],
-        body,
+        body: makeBodyBlock(ds, ss),
         ...(endLbl ? { endLabel: endLbl } : {}),
         loc: location()
       }; }
-  / FUNCTION _ auto:("automatic" !IdChar __)? ret:FuncRet _ name:Ident _ ";" _ inputs:(FuncInput _)* body:Stmt _ ENDFUNCTION endLbl:EndLabel?
+  / FUNCTION _ auto:("automatic" !IdChar __)? ret:FuncRet _ name:Ident _ ";" _ items:(FuncBodyDecl _)* stmts:(Stmt _)* ENDFUNCTION endLbl:EndLabel?
     { if (endLbl && endLbl !== name) error(`endfunction label '${endLbl}' does not match function '${name}'`);
+      const inputs = []; const ds = [];
+      for (const it of items) { const x = it[0]; if (x._inp) inputs.push(...x.inputs); else ds.push(x); }
+      const ss = stmts.map(s => s[0]);
       return {
         type: "function",
         name,
         ...(auto ? { automatic: true } : {}),
+        ...(ret.isVoid ? { isVoid: true } : {}),
         range: ret.range,
         ...(ret.signed ? { signed: true } : {}),
         ...(ret.retType ? { retType: ret.retType } : {}),
-        inputs: inputs.flatMap(i => i[0]),
-        body,
+        inputs,
+        body: makeBodyBlock(ds, ss),
         ...(endLbl ? { endLabel: endLbl } : {}),
         loc: location()
       }; }
 
+FuncBodyDecl
+  = inps:FuncInput { return { _inp: true, inputs: inps }; }
+  / BlockLocalItem
+
 FuncRet
-  = kind:IntKind _ sgn:(Signing __)? __
+  = "void" !IdChar __ &Ident
+    { return { isVoid: true, signed: false, range: null }; }
+  / kind:IntKind _ sgn:(Signing __)? __
     { return { signed: resolveSigned(sgn && sgn[0], true), range: null, retType: { t: "net", kind, signed: resolveSigned(sgn && sgn[0], true), range: null } }; }
   / kind:NetKind _ sgn:(Signing __)? range:Range? __
     { return { signed: resolveSigned(sgn && sgn[0], false), range: range || null, retType: { t: "net", kind, signed: resolveSigned(sgn && sgn[0], false), range: range || null } }; }
@@ -505,36 +571,37 @@ FuncPortList
         out.push(p);
         prev = p;
       }
-      return out.map(({ name, range, signed, dataType }) => ({
+      return out.map(({ name, range, signed, dataType, defaultExpr }) => ({
         name,
         range,
         ...(signed ? { signed: true } : {}),
-        ...(dataType ? { dataType } : {})
+        ...(dataType ? { dataType } : {}),
+        ...(defaultExpr ? { defaultExpr } : {})
       })); }
 
 FuncPortItem
-  = INPUT __ kind:PortIntKind _ sgn:(Signing __)? _ name:Ident
+  = INPUT __ kind:PortIntKind _ sgn:(Signing __)? _ name:Ident dflt:(_ "=" _ Expr)?
     { const s = resolveSigned(sgn && sgn[0], true);
-      return { hasInput: true, name, signed: s, range: null, dataType: { t: "net", kind, signed: s, range: null } }; }
-  / INPUT __ kind:PortNetKind _ sgn:(Signing __)? range:Range? _ name:Ident
+      return { hasInput: true, name, signed: s, range: null, dataType: { t: "net", kind, signed: s, range: null }, ...(dflt ? { defaultExpr: dflt[3] } : {}) }; }
+  / INPUT __ kind:PortNetKind _ sgn:(Signing __)? range:Range? _ name:Ident dflt:(_ "=" _ Expr)?
     { const s = resolveSigned(sgn && sgn[0], false);
-      return { hasInput: true, name, signed: s, range: range || null, dataType: { t: "net", kind, signed: s, range: range || null } }; }
-  / INPUT __ sgn:Signing _ range:Range? _ name:Ident
-    { return { hasInput: true, name, signed: sgn === "signed", range: range || null }; }
-  / INPUT __ tname:Ident _ range:Range? _ name:Ident
-    { return { hasInput: true, name, signed: false, range: range || null, dataType: { t: "ref", name: tname, ...(range ? { range } : {}) } }; }
-  / INPUT _ range:Range? _ name:Ident
-    { return { hasInput: true, name, signed: false, range: range || null }; }
-  / kind:PortIntKind _ sgn:(Signing __)? _ name:Ident
+      return { hasInput: true, name, signed: s, range: range || null, dataType: { t: "net", kind, signed: s, range: range || null }, ...(dflt ? { defaultExpr: dflt[3] } : {}) }; }
+  / INPUT __ sgn:Signing _ range:Range? _ name:Ident dflt:(_ "=" _ Expr)?
+    { return { hasInput: true, name, signed: sgn === "signed", range: range || null, ...(dflt ? { defaultExpr: dflt[3] } : {}) }; }
+  / INPUT __ tname:Ident _ range:Range? _ name:Ident dflt:(_ "=" _ Expr)?
+    { return { hasInput: true, name, signed: false, range: range || null, dataType: { t: "ref", name: tname, ...(range ? { range } : {}) }, ...(dflt ? { defaultExpr: dflt[3] } : {}) }; }
+  / INPUT _ range:Range? _ name:Ident dflt:(_ "=" _ Expr)?
+    { return { hasInput: true, name, signed: false, range: range || null, ...(dflt ? { defaultExpr: dflt[3] } : {}) }; }
+  / kind:PortIntKind _ sgn:(Signing __)? _ name:Ident dflt:(_ "=" _ Expr)?
     { const s = resolveSigned(sgn && sgn[0], true);
-      return { hasInput: true, name, signed: s, range: null, dataType: { t: "net", kind, signed: s, range: null } }; }
-  / kind:PortNetKind _ sgn:(Signing __)? range:Range? _ name:Ident
+      return { hasInput: true, name, signed: s, range: null, dataType: { t: "net", kind, signed: s, range: null }, ...(dflt ? { defaultExpr: dflt[3] } : {}) }; }
+  / kind:PortNetKind _ sgn:(Signing __)? range:Range? _ name:Ident dflt:(_ "=" _ Expr)?
     { const s = resolveSigned(sgn && sgn[0], false);
-      return { hasInput: true, name, signed: s, range: range || null, dataType: { t: "net", kind, signed: s, range: range || null } }; }
-  / tname:Ident __ name:Ident
-    { return { hasInput: true, name, signed: false, range: null, dataType: { t: "ref", name: tname } }; }
-  / name:Ident
-    { return { hasInput: false, name, signed: false, range: null }; }
+      return { hasInput: true, name, signed: s, range: range || null, dataType: { t: "net", kind, signed: s, range: range || null }, ...(dflt ? { defaultExpr: dflt[3] } : {}) }; }
+  / tname:Ident __ name:Ident dflt:(_ "=" _ Expr)?
+    { return { hasInput: true, name, signed: false, range: null, dataType: { t: "ref", name: tname }, ...(dflt ? { defaultExpr: dflt[3] } : {}) }; }
+  / name:Ident dflt:(_ "=" _ Expr)?
+    { return { hasInput: false, name, signed: false, range: null, ...(dflt ? { defaultExpr: dflt[3] } : {}) }; }
 
 FuncInput
   = INPUT __ kind:PortIntKind _ sgn:(Signing __)? _ names:IdentList _ ";"
@@ -555,29 +622,31 @@ FuncInput
     { return names.map(n => ({ name: n, range: range || null })); }
 
 TaskDecl
-  = TASK _ auto:("automatic" !IdChar __)? name:Ident _ "(" _ ports:TaskPortList? _ ")" _ ";" _ decls:(BlockLocalItem _)* body:Stmt? _ ENDTASK endLbl:EndLabel?
+  = TASK _ auto:("automatic" !IdChar __)? name:Ident _ "(" _ ports:TaskPortList? _ ")" _ ";" _ decls:(BlockLocalItem _)* stmts:(Stmt _)* ENDTASK endLbl:EndLabel?
     { if (endLbl && endLbl !== name) error(`endtask label '${endLbl}' does not match task '${name}'`);
+      const ss = stmts.map(s => s[0]);
       return {
         type: "task",
         name,
         ...(auto ? { automatic: true } : {}),
         ports: ports || [],
         decls: decls.map(d => d[0]),
-        body: body || { type: "block", stmts: [] },
+        body: ss.length === 1 ? ss[0] : { type: "block", stmts: ss },
         ...(endLbl ? { endLabel: endLbl } : {}),
         loc: location()
       }; }
-  / TASK _ auto:("automatic" !IdChar __)? name:Ident _ ";" _ items:(TaskBodyDecl _)* body:Stmt? _ ENDTASK endLbl:EndLabel?
+  / TASK _ auto:("automatic" !IdChar __)? name:Ident _ ";" _ items:(TaskBodyDecl _)* stmts:(Stmt _)* ENDTASK endLbl:EndLabel?
     { if (endLbl && endLbl !== name) error(`endtask label '${endLbl}' does not match task '${name}'`);
       const ports = []; const decls = [];
       for (const it of items) { const x = it[0]; if (x._port) ports.push(...x.ports); else decls.push(x); }
+      const ss = stmts.map(s => s[0]);
       return {
         type: "task",
         name,
         ...(auto ? { automatic: true } : {}),
         ports,
         decls,
-        body: body || { type: "block", stmts: [] },
+        body: ss.length === 1 ? ss[0] : { type: "block", stmts: ss },
         ...(endLbl ? { endLabel: endLbl } : {}),
         loc: location()
       }; }
@@ -589,40 +658,43 @@ TaskPortList
       for (const t of tail) {
         const p = t[3];
         if (!p.hasDir) { p.dir = prev.dir; p.range = prev.range; p.signed = prev.signed; p.dataType = prev.dataType; }
+        if (p.defaultExpr && p.dir !== "input") error("default value is only allowed on input task ports");
         out.push(p);
         prev = p;
       }
-      return out.map(({ dir, name, range, signed, dataType }) => ({
+      if (head.defaultExpr && head.dir !== "input") error("default value is only allowed on input task ports");
+      return out.map(({ dir, name, range, signed, dataType, defaultExpr }) => ({
         dir,
         name,
         range,
         ...(signed ? { signed: true } : {}),
-        ...(dataType ? { dataType } : {})
+        ...(dataType ? { dataType } : {}),
+        ...(defaultExpr ? { defaultExpr } : {})
       })); }
 
 TaskPortItem
-  = dir:Direction __ kind:PortIntKind _ sgn:(Signing __)? _ name:Ident
+  = dir:Direction __ kind:PortIntKind _ sgn:(Signing __)? _ name:Ident dflt:(_ "=" _ Expr)?
     { const s = resolveSigned(sgn && sgn[0], true);
-      return { hasDir: true, dir, name, signed: s, range: null, dataType: { t: "net", kind, signed: s, range: null } }; }
-  / dir:Direction __ kind:PortNetKind _ sgn:(Signing __)? range:Range? _ name:Ident
+      return { hasDir: true, dir, name, signed: s, range: null, dataType: { t: "net", kind, signed: s, range: null }, ...(dflt ? { defaultExpr: dflt[3] } : {}) }; }
+  / dir:Direction __ kind:PortNetKind _ sgn:(Signing __)? range:Range? _ name:Ident dflt:(_ "=" _ Expr)?
     { const s = resolveSigned(sgn && sgn[0], false);
-      return { hasDir: true, dir, name, signed: s, range: range || null, dataType: { t: "net", kind, signed: s, range: range || null } }; }
-  / dir:Direction __ sgn:Signing _ range:Range? _ name:Ident
-    { return { hasDir: true, dir, name, signed: sgn === "signed", range: range || null }; }
-  / dir:Direction __ tname:Ident _ range:Range? _ name:Ident
-    { return { hasDir: true, dir, name, signed: false, range: range || null, dataType: { t: "ref", name: tname, ...(range ? { range } : {}) } }; }
-  / dir:Direction _ range:Range? _ name:Ident
-    { return { hasDir: true, dir, name, signed: false, range: range || null }; }
-  / kind:PortIntKind _ sgn:(Signing __)? _ name:Ident
+      return { hasDir: true, dir, name, signed: s, range: range || null, dataType: { t: "net", kind, signed: s, range: range || null }, ...(dflt ? { defaultExpr: dflt[3] } : {}) }; }
+  / dir:Direction __ sgn:Signing _ range:Range? _ name:Ident dflt:(_ "=" _ Expr)?
+    { return { hasDir: true, dir, name, signed: sgn === "signed", range: range || null, ...(dflt ? { defaultExpr: dflt[3] } : {}) }; }
+  / dir:Direction __ tname:Ident _ range:Range? _ name:Ident dflt:(_ "=" _ Expr)?
+    { return { hasDir: true, dir, name, signed: false, range: range || null, dataType: { t: "ref", name: tname, ...(range ? { range } : {}) }, ...(dflt ? { defaultExpr: dflt[3] } : {}) }; }
+  / dir:Direction _ range:Range? _ name:Ident dflt:(_ "=" _ Expr)?
+    { return { hasDir: true, dir, name, signed: false, range: range || null, ...(dflt ? { defaultExpr: dflt[3] } : {}) }; }
+  / kind:PortIntKind _ sgn:(Signing __)? _ name:Ident dflt:(_ "=" _ Expr)?
     { const s = resolveSigned(sgn && sgn[0], true);
-      return { hasDir: true, dir: "input", name, signed: s, range: null, dataType: { t: "net", kind, signed: s, range: null } }; }
-  / kind:PortNetKind _ sgn:(Signing __)? range:Range? _ name:Ident
+      return { hasDir: true, dir: "input", name, signed: s, range: null, dataType: { t: "net", kind, signed: s, range: null }, ...(dflt ? { defaultExpr: dflt[3] } : {}) }; }
+  / kind:PortNetKind _ sgn:(Signing __)? range:Range? _ name:Ident dflt:(_ "=" _ Expr)?
     { const s = resolveSigned(sgn && sgn[0], false);
-      return { hasDir: true, dir: "input", name, signed: s, range: range || null, dataType: { t: "net", kind, signed: s, range: range || null } }; }
-  / tname:Ident __ name:Ident
-    { return { hasDir: true, dir: "input", name, signed: false, range: null, dataType: { t: "ref", name: tname } }; }
-  / name:Ident
-    { return { hasDir: false, dir: "input", name, signed: false, range: null }; }
+      return { hasDir: true, dir: "input", name, signed: s, range: range || null, dataType: { t: "net", kind, signed: s, range: range || null }, ...(dflt ? { defaultExpr: dflt[3] } : {}) }; }
+  / tname:Ident __ name:Ident dflt:(_ "=" _ Expr)?
+    { return { hasDir: true, dir: "input", name, signed: false, range: null, dataType: { t: "ref", name: tname }, ...(dflt ? { defaultExpr: dflt[3] } : {}) }; }
+  / name:Ident dflt:(_ "=" _ Expr)?
+    { return { hasDir: false, dir: "input", name, signed: false, range: null, ...(dflt ? { defaultExpr: dflt[3] } : {}) }; }
 
 TaskBodyDecl
   = dir:Direction __ kind:PortIntKind _ sgn:(Signing __)? _ names:IdentList _ ";"
@@ -704,7 +776,9 @@ ConnList
   = head:Conn tail:(_ "," _ Conn)* { return [head, ...tail.map(t => t[3])]; }
 
 Conn
-  = "." _ name:Ident _ "(" _ e:Expr? _ ")" { return { name, expr: e || null }; }
+  = ".*" { return { name: "*", expr: null, wildcard: true }; }
+  / "." _ name:Ident _ "(" _ e:Expr? _ ")" { return { name, expr: e || null }; }
+  / "." _ name:Ident { return { name, expr: { type: "id", name }, implicit: true }; }
   / e:Expr { return { name: null, expr: e }; }
 
 Stmt
@@ -712,13 +786,40 @@ Stmt
   / IfStmt
   / CaseStmt
   / ForStmt
+  / DoWhileStmt
   / WhileStmt
   / RepeatStmt
+  / ForeverStmt
+  / WaitStmt
+  / BreakStmt
+  / ContinueStmt
+  / ReturnStmt
+  / VoidCastStmt
+  / EventCtrlStmt
   / DelayStmt
   / SysTaskStmt
-  / lv:LValue _ "<=" _ e:Expr _ ";" { return { type: "nba", lv, expr: e, loc: location() }; }
-  / lv:LValue _ "=" !"=" _ e:Expr _ ";" { return { type: "ba", lv, expr: e, loc: location() }; }
+  / AssignOrIncStmt
   / TaskCallStmt
+  / ";" { return { type: "block", stmts: [] }; }
+
+AssignOrIncStmt
+  = op:("++" { return "+"; } / "--" { return "-"; }) _ lv:LValue _ ";"
+    { return { type: "ba", lv, expr: { type: "bin", op, l: lvalueToExpr(lv), r: oneNum() }, loc: location() }; }
+  / lv:LValue _ tail:(
+        op:("++" { return "+"; } / "--" { return "-"; }) _ ";"
+          { return { type: "ba", lv, expr: { type: "bin", op, l: lvalueToExpr(lv), r: oneNum() }, loc: location() }; }
+      / op:CompoundOp _ e:Expr _ ";"
+          { return { type: "ba", lv, expr: { type: "bin", op: op.slice(0, -1), l: lvalueToExpr(lv), r: e }, loc: location() }; }
+      / "<=" _ e:Expr _ ";"
+          { return { type: "nba", lv, expr: e, loc: location() }; }
+      / "=" !"=" _ e:Expr _ ";"
+          { return { type: "ba", lv, expr: e, loc: location() }; }
+    )
+    { return tail; }
+
+DoWhileStmt
+  = "do" !IdChar _ !("=" / "<=" / "[" / ".") body:Stmt _ WHILE _ "(" _ cond:Expr _ ")" _ ";"
+    { return { type: "dowhile", body, cond, loc: location() }; }
 
 WhileStmt
   = WHILE _ "(" _ cond:Expr _ ")" _ body:Stmt
@@ -728,10 +829,56 @@ RepeatStmt
   = REPEAT _ "(" _ count:Expr _ ")" _ body:Stmt
     { return { type: "repeat", count, body, loc: location() }; }
 
+ForeverStmt
+  = "forever" !IdChar _ !("=" / "<=" / "[" / ".") body:Stmt
+    { return { type: "forever", body, loc: location() }; }
+
+WaitStmt
+  = "wait" !IdChar _ "(" _ cond:Expr _ ")" _ ";"
+    { return { type: "wait", cond, stmt: null, loc: location() }; }
+  / "wait" !IdChar _ "(" _ cond:Expr _ ")" _ s:Stmt
+    { return { type: "wait", cond, stmt: s, loc: location() }; }
+
+BreakStmt
+  = "break" !IdChar _ ";" { return { type: "break", loc: location() }; }
+
+ContinueStmt
+  = "continue" !IdChar _ ";" { return { type: "continue", loc: location() }; }
+
+ReturnStmt
+  = "return" !IdChar _ ";" { return { type: "return", expr: null, loc: location() }; }
+  / "return" !IdChar _ !("=" / "<=") e:Expr _ ";" { return { type: "return", expr: e, loc: location() }; }
+
+VoidCastStmt
+  = "void" !IdChar _ "'" _ "(" _ e:Expr _ ")" _ ";"
+    { if (e.type === "call") {
+        return {
+          type: "taskcall",
+          name: e.name,
+          ...(e.path ? { path: e.path } : {}),
+          args: e.args,
+          ...(e.omitted ? { omitted: e.omitted } : {}),
+          voidCast: true,
+          loc: location()
+        };
+      }
+      return { type: "block", stmts: [] }; }
+
+EventCtrlStmt
+  = "@" _ sens:SensSpec _ ";" { return { type: "event", sens, stmt: null, loc: location() }; }
+  / "@" _ sens:SensSpec _ s:Stmt { return { type: "event", sens, stmt: s, loc: location() }; }
+
 TaskCallStmt
-  = h:HierChain _ "(" _ args:ExprList? _ ")" _ ";"
+  = h:HierChain _ "(" _ cal:CallArgList? _ ")" _ ";"
     { if (h.sels.length) error("cannot call a bit or part select");
-      return { type: "taskcall", name: h.name, ...(h.path ? { path: h.path } : {}), args: args || [], loc: location() }; }
+      return {
+        type: "taskcall",
+        name: h.name,
+        ...(h.path ? { path: h.path } : {}),
+        args: cal ? cal.args : [],
+        ...(cal && cal.omitted ? { omitted: cal.omitted } : {}),
+        loc: location()
+      }; }
   / h:HierChain _ ";"
     { if (h.sels.length) error("cannot call a bit or part select");
       return { type: "taskcall", name: h.name, ...(h.path ? { path: h.path } : {}), args: [], loc: location() }; }
@@ -815,7 +962,7 @@ LogAnd = head:BitOr  tail:(_ "&&" _ BitOr)*  { return binfold(head, tail); }
 BitOr  = head:BitXor tail:(_ $("|" !"|") _ BitXor)* { return binfold(head, tail); }
 BitXor = head:BitAnd tail:(_ $("^~" / "~^" / "^") _ BitAnd)* { return binfold(head, tail); }
 BitAnd = head:Equality tail:(_ $("&" !"&") _ Equality)* { return binfold(head, tail); }
-Equality = head:Relational tail:(_ $("===" / "!==" / "==" / "!=") _ Relational)* { return binfold(head, tail); }
+Equality = head:Relational tail:(_ $("===" / "!==" / "==?" / "!=?" / "==" / "!=") _ Relational)* { return binfold(head, tail); }
 Relational = head:Shift tail:(_ $("<=" / ">=" / ("<" !"<") / (">" !">")) _ Shift)* { return binfold(head, tail); }
 Shift = head:Additive tail:(_ $(">>>" / "<<<" / "<<" / ">>") _ Additive)* { return binfold(head, tail); }
 Additive = head:Mult tail:(_ $("+" / "-") _ Mult)* { return binfold(head, tail); }
@@ -849,11 +996,18 @@ Primary
   / "$" name:$([a-zA-Z_][a-zA-Z0-9_$]*) { return { type: "sys", name }; }
   / tname:Ident _ "'" _ "(" _ e:Expr _ ")"
     { return { type: "cast", target: { kind: "id", name: tname }, expr: e }; }
-  / h:HierChain call:(_ "(" _ ExprList? _ ")")?
+  / h:HierChain call:(_ "(" _ CallArgList? _ ")")?
     { const p = h.path ? { path: h.path } : {};
       if (call) {
         if (h.sels.length) error("cannot call a bit or part select");
-        return { type: "call", name: h.name, ...p, args: call[3] || [] };
+        const cal = call[3];
+        return {
+          type: "call",
+          name: h.name,
+          ...p,
+          args: cal ? cal.args : [],
+          ...(cal && cal.omitted ? { omitted: cal.omitted } : {})
+        };
       }
       if (!h.sels.length) return { type: "id", name: h.name, ...p };
       if (h.sels.length === 1) return { type: "sel", name: h.name, ...p, sel: h.sels[0] };
@@ -866,6 +1020,19 @@ HierChain
 HierStep
   = name:Ident sels:(_ Select)*
     { return { name, sels: sels.map(s => s[1]) }; }
+
+CallArgList
+  = head:Expr? tail:(_ "," _ Expr?)+
+    { const raw = [head, ...tail.map(t => t[3])];
+      if (raw.some(a => a === null)) {
+        return {
+          args: raw.map(a => a || { type: "num", width: 1, value: 0 }),
+          omitted: raw.map(a => a === null)
+        };
+      }
+      return { args: raw }; }
+  / e:Expr
+    { return { args: [e] }; }
 
 ExprList
   = head:Expr tail:(_ "," _ Expr)* { return [head, ...tail.map(t => t[3])]; }

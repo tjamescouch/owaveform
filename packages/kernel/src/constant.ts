@@ -25,6 +25,7 @@ import type {
 import {
   evalArithBit2,
   evalCmp2,
+  evalCmp4,
   evalLogical2,
   evalPow2,
   evalShift2,
@@ -286,7 +287,7 @@ export function constToNum(c: Constant): Num {
 }
 
 const REDUCTION_OR_NOT = new Set(['!', '&', '|', '^', '~&', '~|', '~^', '^~']);
-const CMP_OPS = new Set(['==', '!=', '===', '!==', '<', '>', '<=', '>=']);
+const CMP_OPS = new Set(['==', '!=', '===', '!==', '==?', '!=?', '<', '>', '<=', '>=']);
 const ARRAY_QUERY_FNS = new Set([
   'left',
   'right',
@@ -1052,6 +1053,7 @@ function mayHaveUnknownConst(e: Expr, env: ConstEnv): boolean {
       return mayHaveUnknownConst(e.e, env);
     case 'bin':
       if (e.op === '===' || e.op === '!==') return false;
+      if (e.op === '==?' || e.op === '!=?') return mayHaveUnknownConst(e.l, env);
       return mayHaveUnknownConst(e.l, env) || mayHaveUnknownConst(e.r, env);
     case 'cond':
       return (
@@ -1136,6 +1138,29 @@ function evalUnknownMask(e: Expr, W: number, S: boolean, env: ConstEnv): bigint 
       if (e.op === '~') return evalUnknownMask(e.e, W, S, env) & m;
       if (e.op === '-') return evalUnknownMask(e.e, W, S, env) ? m : 0n;
       return 0n;
+    }
+    case 'bin': {
+      if (e.op === '===' || e.op === '!==') return 0n;
+      if (isCmpBinOp(e.op)) {
+        const { width: cw, signed: cs } = sizeComparison(e.l, e.r, env);
+        const lv = evalInContext(e.l, cw, cs, env);
+        const rv = evalInContext(e.r, cw, cs, env);
+        const lu = evalUnknownMask(e.l, cw, cs, env);
+        const ru = evalUnknownMask(e.r, cw, cs, env);
+        return evalCmp4(e.op, { v: lv & ~lu, x: lu }, { v: rv & ~ru, x: ru }, cw, cs).x;
+      }
+      if (isLogicalBinOp(e.op)) {
+        const lc = evalConstant(e.l, env);
+        const rc = evalConstant(e.r, env);
+        if (e.op === '&&') {
+          if (lc.bits === 0n && !lc.xbits) return 0n;
+          if (rc.bits === 0n && !rc.xbits) return 0n;
+          return lc.xbits || rc.xbits ? 1n : 0n;
+        }
+        if (lc.bits !== 0n || rc.bits !== 0n) return 0n;
+        return lc.xbits || rc.xbits ? 1n : 0n;
+      }
+      return evalUnknownMask(e.l, W, S, env) || evalUnknownMask(e.r, W, S, env) ? m : 0n;
     }
     case 'cond': {
       const c = evalConstant(e.c, env);
@@ -1247,8 +1272,15 @@ export function evalInContext(e: Expr, W: number, S: boolean, env: ConstEnv): bi
         const { width: cw, signed: cs } = sizeComparison(e.l, e.r, env);
         const lv = evalInContext(e.l, cw, cs, env);
         const rv = evalInContext(e.r, cw, cs, env);
-        const lu = e.op === '===' || e.op === '!==' ? evalUnknownMask(e.l, cw, cs, env) : 0n;
-        const ru = e.op === '===' || e.op === '!==' ? evalUnknownMask(e.r, cw, cs, env) : 0n;
+        const needU =
+          e.op === '===' ||
+          e.op === '!==' ||
+          e.op === '==?' ||
+          e.op === '!=?' ||
+          mayHaveUnknownConst(e.l, env) ||
+          mayHaveUnknownConst(e.r, env);
+        const lu = needU ? evalUnknownMask(e.l, cw, cs, env) : 0n;
+        const ru = needU ? evalUnknownMask(e.r, cw, cs, env) : 0n;
         return evalCmp2(e.op, lv, rv, cw, cs, lu, ru);
       }
       if (isShiftBinOp(e.op)) {
@@ -1593,6 +1625,9 @@ export function isPure2StateConst(e: Expr): boolean {
       if (e.op === '===' || e.op === '!==') {
         return isPureConstAllowXZ(e.l) && isPureConstAllowXZ(e.r);
       }
+      if (e.op === '==?' || e.op === '!=?') {
+        return isPure2StateConst(e.l) && isPureConstAllowXZ(e.r);
+      }
       return isPure2StateConst(e.l) && isPure2StateConst(e.r);
     case 'cond':
       return isPure2StateConst(e.c) && isPure2StateConst(e.t) && isPure2StateConst(e.f);
@@ -1611,7 +1646,7 @@ export function isPure2StateConst(e: Expr): boolean {
   }
 }
 
-function isPureConstAllowXZ(e: Expr): boolean {
+export function isPureConstAllowXZ(e: Expr): boolean {
   switch (e.type) {
     case 'str':
       return true;
@@ -1638,6 +1673,19 @@ function isPureConstAllowXZ(e: Expr): boolean {
     default:
       return false;
   }
+}
+
+/** Evaluate both value and unknown planes of a constant expression (allowing x/z/?) in `(W, S)`. */
+export function evalConstPlanesInContext(
+  e: Expr,
+  W: number,
+  S: boolean,
+  env: ConstEnv = new Map(),
+): { v: bigint; x: bigint } {
+  const m = maskConst(W);
+  const x = evalUnknownMask(e, W, S, env) & m;
+  const v = evalInContext(e, W, S, env) & m & ~x;
+  return { v, x };
 }
 
 /**

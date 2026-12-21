@@ -12,10 +12,13 @@ import type { Design, ProcDef, RtExpr, RtLValue, RtStmt } from '@owaveform/kerne
 import {
   assignCtx,
   caseCtx,
+  cmpCtx,
   collectReads,
   collectWrites,
   evalConst,
+  evalConstPlanesInContext,
   evalInContext,
+  isPureConstAllowXZ,
   maskConst,
   maskOf,
   numValueBits,
@@ -247,6 +250,61 @@ class Builder {
       case 'bin': {
         if (e.op === '===' || e.op === '!==')
           throw new SynthError(`4-state comparison '${e.op}' is not synthesizable`);
+        if (e.op === '==?' || e.op === '!=?') {
+          const [cw, cs] = cmpCtx(e, ctx);
+          if (isPureConstAllowXZ(e.r as Expr)) {
+            const lhsNet = this.expr(e.l, cw, cs);
+            const { v: rv, x: rx } = evalConstPlanesInContext(e.r as Expr, cw, cs);
+            const fullMask = maskConst(cw);
+            const care = ~rx & fullMask;
+            const pat = rv & care;
+            if (care === 0n) {
+              return this.ext(this.constN(e.op === '==?' ? 1 : 0, 1, false), W, sx);
+            }
+            if (care === fullMask) {
+              const out = this.net(1, false);
+              this.cells.push({
+                kind: 'bin',
+                op: e.op === '==?' ? '==' : '!=',
+                a: lhsNet,
+                b: this.constBig(pat, cw, cs),
+                out,
+              });
+              return this.ext(out, W, sx);
+            }
+            const maskedL = this.net(cw, cs);
+            this.cells.push({
+              kind: 'bin',
+              op: '&',
+              a: lhsNet,
+              b: this.constBig(care, cw, cs),
+              out: maskedL,
+            });
+            const out = this.net(1, false);
+            this.cells.push({
+              kind: 'bin',
+              op: e.op === '==?' ? '==' : '!=',
+              a: maskedL,
+              b: this.constBig(pat, cw, cs),
+              out,
+            });
+            return this.ext(out, W, sx);
+          }
+          if (!isExpr2State(e.r, this.design)) {
+            throw new SynthError(
+              `wildcard equality '${e.op}' requires a constant or 2-state right-hand operand for synthesis`,
+            );
+          }
+          const out = this.net(1, false);
+          this.cells.push({
+            kind: 'bin',
+            op: e.op === '==?' ? '==' : '!=',
+            a: this.expr(e.l, cw, cs),
+            b: this.expr(e.r, cw, cs),
+            out,
+          });
+          return this.ext(out, W, sx);
+        }
         if (e.op === '||' || e.op === '&&') {
           const out = this.net(1, false);
           this.cells.push({ kind: 'bin', op: e.op, a: this.expr(e.l), b: this.expr(e.r), out });
@@ -517,13 +575,17 @@ function execEdge(b: Builder, proc: ProcDef): void {
       case 'for':
         throw new SynthError('for loop in an edge process (stage 3)');
       case 'while':
-        throw new SynthError('while loop in an edge process (stage 3)');
+      case 'dowhile':
+      case 'forever':
+        throw new SynthError(`${s.type} loop in an edge process (testbench construct)`);
       case 'repeat':
         throw new SynthError('repeat loop in an edge process (stage 3)');
       case 'taskcall':
         throw new SynthError(`task call '${s.name}' in an edge process (stage 3)`);
       case 'delay':
-        throw new SynthError('delay in an edge process (testbench construct)');
+      case 'event':
+      case 'wait':
+        throw new SynthError(`${s.type} control in an edge process (testbench construct)`);
       case 'syscall':
         throw new SynthError(`$${s.name} in an edge process (testbench construct)`);
       default:
@@ -582,6 +644,57 @@ function combTarget(proc: ProcDef): { lv: RtLValue; expr: RtExpr } {
   throw new SynthError('comb process with control flow (stage 3)');
 }
 
+function isExpr2State(e: RtExpr, design: Design): boolean {
+  switch (e.type) {
+    case 'str':
+      return true;
+    case 'num':
+      return !hasXZ(e);
+    case 'id':
+      return !!design.signals.get(e.name)?.twoState;
+    case 'sel':
+      return !!design.signals.get(e.name)?.twoState && isSelIndex2State(e.sel, design);
+    case 'memread':
+      return isExpr2State(e.idx, design);
+    case 'cast':
+      if (e.target.kind === 'resolved' && e.target.twoState) return true;
+      return isExpr2State(e.expr, design);
+    case 'un':
+      return isExpr2State(e.e, design);
+    case 'bin':
+      if (e.op === '===' || e.op === '!==') return true;
+      if ((e.op === '==?' || e.op === '!=?') && isPureConstAllowXZ(e.r as Expr)) {
+        return isExpr2State(e.l, design);
+      }
+      return isExpr2State(e.l, design) && isExpr2State(e.r, design);
+    case 'cond':
+      return isExpr2State(e.c, design) && isExpr2State(e.t, design) && isExpr2State(e.f, design);
+    case 'concat':
+      return e.parts.every((p) => isExpr2State(p, design));
+    case 'repl':
+      return e.parts.every((p) => isExpr2State(p, design));
+    case 'sys':
+      if (
+        (e.name === 'signed' || e.name === 'unsigned' || e.name === 'clog2') &&
+        e.args?.length === 1
+      ) {
+        return isExpr2State(e.args[0], design);
+      }
+      return false;
+    default:
+      return false;
+  }
+}
+
+function isSelIndex2State(
+  sel: { type: string; idx?: RtExpr; msb?: RtExpr; lsb?: RtExpr; base?: RtExpr },
+  design: Design,
+): boolean {
+  if (sel.type === 'bit') return isExpr2State(sel.idx!, design);
+  if (sel.type === 'part') return isExpr2State(sel.msb!, design) && isExpr2State(sel.lsb!, design);
+  return isExpr2State(sel.base!, design);
+}
+
 /** does this constant expression contain an x/z literal anywhere? */
 function hasXZ(e: RtExpr): boolean {
   if (!e || typeof e !== 'object') return false;
@@ -595,6 +708,9 @@ function hasXZ(e: RtExpr): boolean {
       f === 'x' ||
       f === 'z'
     );
+  }
+  if (e.type === 'bin' && (e.op === '==?' || e.op === '!=?') && isPureConstAllowXZ(e.r as Expr)) {
+    return hasXZ(e.l);
   }
   for (const k of ['l', 'r', 'e', 'c', 't', 'f', 'expr'] as const) {
     const sub = (e as unknown as Record<string, RtExpr>)[k];

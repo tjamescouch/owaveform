@@ -215,10 +215,17 @@ export interface FunctionDecl {
   type: 'function';
   name: string;
   automatic?: boolean;
+  isVoid?: boolean;
   signed?: boolean;
   range: Range | null;
   retType?: TypeSpec;
-  inputs: { name: string; range: Range | null; signed?: boolean; dataType?: TypeSpec }[];
+  inputs: {
+    name: string;
+    range: Range | null;
+    signed?: boolean;
+    dataType?: TypeSpec;
+    defaultExpr?: Expr;
+  }[];
   body: Stmt;
   endLabel?: string | null;
   loc: Loc;
@@ -230,6 +237,7 @@ export interface TaskPort {
   range: Range | null;
   signed?: boolean;
   dataType?: TypeSpec;
+  defaultExpr?: Expr;
 }
 
 export type BlockDeclItem = ParamDecl | Typedef | Decl | TypedDecl;
@@ -266,14 +274,36 @@ export interface Inst {
 }
 
 export interface Conn {
-  /** null for positional connections. */
+  /** null for positional connections; '*' when wildcard is true. */
   name: string | null;
   expr: Expr | null;
   /** present when a parameter override explicitly passes a TypeSpec (`#(.T(int unsigned))`) */
   typeArg?: TypeSpec;
+  /** true for SystemVerilog `.port` implicit named port connection */
+  implicit?: boolean;
+  /** true for SystemVerilog `.*` wildcard port connection */
+  wildcard?: boolean;
 }
 
-export type Stmt = Block | If | Case | For | While | Repeat | Delay | SysCall | TaskCall | Nba | Ba;
+export type Stmt =
+  | Block
+  | If
+  | Case
+  | For
+  | While
+  | DoWhile
+  | Repeat
+  | Forever
+  | Break
+  | Continue
+  | Return
+  | EventCtrl
+  | WaitStmt
+  | Delay
+  | SysCall
+  | TaskCall
+  | Nba
+  | Ba;
 
 export interface For {
   type: 'for';
@@ -291,10 +321,53 @@ export interface While {
   loc: Loc;
 }
 
+export interface DoWhile {
+  type: 'dowhile';
+  body: Stmt;
+  cond: Expr;
+  loc: Loc;
+}
+
 export interface Repeat {
   type: 'repeat';
   count: Expr;
   body: Stmt;
+  loc: Loc;
+}
+
+export interface Forever {
+  type: 'forever';
+  body: Stmt;
+  loc: Loc;
+}
+
+export interface Break {
+  type: 'break';
+  loc: Loc;
+}
+
+export interface Continue {
+  type: 'continue';
+  loc: Loc;
+}
+
+export interface Return {
+  type: 'return';
+  expr: Expr | null;
+  loc: Loc;
+}
+
+export interface EventCtrl {
+  type: 'event';
+  sens: SensItem[] | '*';
+  stmt: Stmt | null;
+  loc: Loc;
+}
+
+export interface WaitStmt {
+  type: 'wait';
+  cond: Expr;
+  stmt: Stmt | null;
   loc: Loc;
 }
 
@@ -303,6 +376,9 @@ export interface TaskCall {
   name: string;
   path?: HierSeg[];
   args: Expr[];
+  omitted?: boolean[];
+  voidCast?: boolean;
+  isFnCall?: boolean;
   loc: Loc;
 }
 
@@ -512,6 +588,7 @@ export interface Call {
   name: string;
   path?: HierSeg[];
   args: Expr[];
+  omitted?: boolean[];
 }
 
 /** $time, $clog2, $bits, $sformatf, and friends used inside expressions. */
