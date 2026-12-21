@@ -531,3 +531,22 @@ without altering default RTL simulation:
   and inject `X` onto the violating output when a data/address/enable bit
   transitions inside the forbidden window. Analog transmission-line ringing
   (SPICE/IBIS) is out of scope by design.
+
+## D27 — Elaboration bit-slice flattening for packed structs, unions, multi-dim packed arrays, and assignment patterns (2026-12-21)
+
+SystemVerilog `struct packed`, `union packed`, and multi-dimensional packed
+arrays (`logic [3:0][7:0]`, `word_t [1:0]`) are bit-exact packed vectors under
+IEEE 1800-2017 §7.2–§7.4. Rather than introducing separate aggregate runtime
+value representations across `eval.ts`, `wide.ts`, `compile.ts`, VCD I/O, and
+`@owaveform/synth`, `constant.ts` resolves recursive `ResolvedTypeInfo` layouts
+(MSB-first `lsbOffset` fields for `struct packed`, overlaid `lsbOffset = 0`
+equal-width fields for `union packed`, and ascending/descending outer-to-inner
+packed dimensions) and `elaborate.ts` projects chained `.member` and `[sel]`
+operations directly to bit/part/`+:` selects on the underlying flat vector
+(wrapping signed sub-field/element reads in `$signed(...)` and lowering
+positional/replicated `'{...}` patterns to per-member width casts plus
+concatenation, or per-word initializers/writes on 1D/2D unpacked memories).
+Both evaluators, waveform/VCD traces, and `@owaveform/synth` (`slice` cells for
+constant offsets, logical right-shift + width `cast` for dynamic packed-array
+indexing, and `roms` initialization for constant unpacked array initializers)
+work uniformly without duplicating datapath evaluation.

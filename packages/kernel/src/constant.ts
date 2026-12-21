@@ -13,12 +13,14 @@
  * or operators throw by name.
  */
 import type {
+  AssignPattern,
   Cast,
   CastTarget,
   Expr,
   IntKind,
   NetKind,
   Num,
+  Range,
   Select,
   TypeSpec,
 } from '@owaveform/grammar';
@@ -62,11 +64,19 @@ export interface ParamEntry {
   c: Constant;
   /** Lowest index of a ranged parameter; `null` when declared with an ascending range (`[0:7]`). */
   lsb: number | null;
+  /** Optional full packed layout for struct/union/packed-array parameters. */
+  typeInfo?: ResolvedTypeInfo;
 }
 
 export interface DimBounds {
   left: number;
   right: number;
+}
+
+export interface ResolvedFieldInfo {
+  name: string;
+  lsbOffset: number;
+  type: ResolvedTypeInfo;
 }
 
 export interface ResolvedTypeInfo {
@@ -75,6 +85,9 @@ export interface ResolvedTypeInfo {
   signed: boolean;
   twoState: boolean;
   dims: DimBounds[];
+  elem?: ResolvedTypeInfo;
+  aggregate?: 'struct' | 'union';
+  fields?: ResolvedFieldInfo[];
 }
 
 export interface ResolvedDimsInfo {
@@ -196,7 +209,7 @@ function extendPlanesConst(
   return { v: mv, x: mx };
 }
 
-function sliceParamPlanes(c: Constant, lo: bigint, width: number): { v: bigint; x: bigint } {
+export function sliceParamPlanes(c: Constant, lo: bigint, width: number): { v: bigint; x: bigint } {
   const m = maskConst(width);
   if (lo >= BigInt(c.width) || lo <= BigInt(-width)) {
     return { v: 0n, x: m };
@@ -312,36 +325,129 @@ function checkWidth(w: number, desc: string): number {
   return w;
 }
 
+export function wrapPackedDims(
+  inner: ResolvedTypeInfo,
+  packedRanges: readonly Range[] | undefined,
+  env: ConstEnv,
+  outerSigned?: boolean,
+): ResolvedTypeInfo {
+  if (!packedRanges || packedRanges.length === 0) {
+    return outerSigned !== undefined ? { ...inner, signed: outerSigned } : inner;
+  }
+  let cur = inner;
+  for (let i = packedRanges.length - 1; i >= 0; i--) {
+    const r = packedRanges[i];
+    const left = constPosition(evalConstant(r.msb, env));
+    const right = constPosition(evalConstant(r.lsb, env));
+    const count = checkWidth(Math.abs(left - right) + 1, 'packed array dimension');
+    cur = {
+      width: checkWidth(cur.width * count, 'packed array'),
+      lsb: 0,
+      signed: false,
+      twoState: cur.twoState,
+      dims: [{ left, right }, ...cur.dims],
+      elem: cur,
+    };
+  }
+  return outerSigned !== undefined ? { ...cur, signed: outerSigned } : cur;
+}
+
 export function resolveTypeSpecInEnv(spec: TypeSpec, env: ConstEnv): ResolvedTypeInfo {
+  const preResolved = (spec as { _resolved?: ResolvedTypeInfo })._resolved;
+  if (preResolved) {
+    const extraDims =
+      spec.t === 'ref' ? (spec.packedDims ?? (spec.range ? [spec.range] : undefined)) : undefined;
+    return wrapPackedDims(preResolved, extraDims, env);
+  }
+  if (spec.t === 'struct' || spec.t === 'union') {
+    const rawFields: { name: string; type: ResolvedTypeInfo }[] = [];
+    const seen = new Set<string>();
+    for (const m of spec.members) {
+      const mType = resolveTypeSpecInEnv(m.spec, env);
+      for (const fname of m.names) {
+        if (seen.has(fname)) {
+          throw new Error(`duplicate member '${fname}' in packed ${spec.t}`);
+        }
+        seen.add(fname);
+        rawFields.push({ name: fname, type: mType });
+      }
+    }
+    let baseAgg: ResolvedTypeInfo;
+    if (spec.t === 'struct') {
+      const totalW = checkWidth(
+        rawFields.reduce((acc, f) => acc + f.type.width, 0),
+        'packed struct',
+      );
+      let cursor = totalW;
+      const fields: ResolvedFieldInfo[] = rawFields.map((f) => {
+        cursor -= f.type.width;
+        return { name: f.name, lsbOffset: cursor, type: f.type };
+      });
+      baseAgg = {
+        width: totalW,
+        lsb: 0,
+        signed: spec.signed,
+        twoState: rawFields.every((f) => f.type.twoState),
+        dims: [{ left: totalW - 1, right: 0 }],
+        aggregate: 'struct',
+        fields,
+      };
+    } else {
+      const w0 = checkWidth(rawFields[0].type.width, 'packed union');
+      for (const f of rawFields) {
+        if (f.type.width !== w0) {
+          throw new Error(
+            `packed union member '${f.name}' width (${f.type.width}) does not match union width (${w0})`,
+          );
+        }
+      }
+      const fields: ResolvedFieldInfo[] = rawFields.map((f) => ({
+        name: f.name,
+        lsbOffset: 0,
+        type: f.type,
+      }));
+      baseAgg = {
+        width: w0,
+        lsb: 0,
+        signed: spec.signed,
+        twoState: rawFields.every((f) => f.type.twoState),
+        dims: [{ left: w0 - 1, right: 0 }],
+        aggregate: 'union',
+        fields,
+      };
+    }
+    return wrapPackedDims(baseAgg, spec.packedDims, env);
+  }
   if (spec.t === 'enum') {
     if (!spec.base) {
       return { width: 32, lsb: 0, signed: true, twoState: true, dims: [{ left: 31, right: 0 }] };
     }
-    return resolveKindAndRange(spec.base.kind, spec.base.signed, spec.base.range, env);
+    return resolveKindAndRange(
+      spec.base.kind,
+      spec.base.signed,
+      spec.base.range,
+      env,
+      spec.base.packedDims,
+    );
   }
   if (spec.t === 'net') {
-    return resolveKindAndRange(spec.kind, spec.signed, spec.range, env);
+    return resolveKindAndRange(spec.kind, spec.signed, spec.range, env, spec.packedDims);
   }
-  const base = env.resolveType?.(spec.name) ?? builtinTypeInfo(spec.name);
-  if (!base) throw new Error(`unknown type '${spec.name}'`);
-  if (!spec.range) return base;
-  const msb = constPosition(evalConstant(spec.range.msb, env));
-  const lsb = constPosition(evalConstant(spec.range.lsb, env));
-  const count = checkWidth(msb - lsb + 1, `range on type ${spec.name}`);
-  return {
-    width: checkWidth(base.width * count, `packed range on type ${spec.name}`),
-    lsb: 0,
-    signed: false,
-    twoState: base.twoState,
-    dims: [{ left: msb, right: lsb }, ...base.dims],
-  };
+  if (spec.t === 'ref') {
+    const base = env.resolveType?.(spec.name) ?? builtinTypeInfo(spec.name);
+    if (!base) throw new Error(`unknown type '${spec.name}'`);
+    const extraDims = spec.packedDims ?? (spec.range ? [spec.range] : undefined);
+    return wrapPackedDims(base, extraDims, env);
+  }
+  throw new Error('unsupported TypeSpec');
 }
 
-function resolveKindAndRange(
+export function resolveKindAndRange(
   kind: NetKind | IntKind,
   signed: boolean,
   range: { msb: Expr; lsb: Expr } | null,
   env: ConstEnv,
+  packedDims?: readonly Range[],
 ): ResolvedTypeInfo {
   if (
     kind === 'byte' ||
@@ -360,6 +466,20 @@ function resolveKindAndRange(
     };
   }
   const twoState = kind === 'bit';
+  if (packedDims && packedDims.length > 1) {
+    const last = packedDims[packedDims.length - 1];
+    const leftLast = constPosition(evalConstant(last.msb, env));
+    const rightLast = constPosition(evalConstant(last.lsb, env));
+    const innerW = checkWidth(Math.abs(leftLast - rightLast) + 1, `type ${kind}`);
+    const inner1D: ResolvedTypeInfo = {
+      width: innerW,
+      lsb: leftLast >= rightLast ? rightLast : 0,
+      signed: false,
+      twoState,
+      dims: [{ left: leftLast, right: rightLast }],
+    };
+    return wrapPackedDims(inner1D, packedDims.slice(0, -1), env, signed);
+  }
   if (!range) {
     return { width: 1, lsb: 0, signed, twoState, dims: [{ left: 0, right: 0 }] };
   }
@@ -373,6 +493,101 @@ function resolveKindAndRange(
     twoState,
     dims: [{ left: msb, right: lsb }],
   };
+}
+
+export function lowerPackedPatternAST(
+  pat: AssignPattern,
+  target: ResolvedTypeInfo,
+  evalCount: (e: Expr) => number,
+  mapLeaf: (e: Expr, leafTarget: ResolvedTypeInfo) => Expr,
+): Expr {
+  let expanded: Expr[];
+  if (pat.repeat) {
+    const n = evalCount(pat.repeat);
+    if (!Number.isInteger(n) || n < 1 || n > 1024) {
+      throw new Error(`invalid assignment pattern replication count: ${n}`);
+    }
+    expanded = [];
+    for (let i = 0; i < n; i++) expanded.push(...pat.items);
+  } else {
+    expanded = pat.items;
+  }
+
+  const coerceItem = (item: Expr, subTarget: ResolvedTypeInfo): Expr => {
+    if (item.type === 'pattern') {
+      const inner = lowerPackedPatternAST(item, subTarget, evalCount, mapLeaf);
+      return {
+        type: 'cast',
+        target: {
+          kind: 'resolved',
+          width: subTarget.width,
+          signed: false,
+          twoState: subTarget.twoState,
+        },
+        expr: inner,
+      };
+    }
+    return mapLeaf(item, subTarget);
+  };
+
+  let parts: Expr[];
+  if (target.aggregate === 'union' && target.fields) {
+    if (expanded.length !== 1) {
+      throw new Error(`packed union assignment pattern expects 1 element, got ${expanded.length}`);
+    }
+    parts = [coerceItem(expanded[0], target.fields[0].type)];
+  } else if (target.aggregate === 'struct' && target.fields) {
+    if (expanded.length !== target.fields.length) {
+      throw new Error(
+        `packed struct assignment pattern expects ${target.fields.length} elements, got ${expanded.length}`,
+      );
+    }
+    parts = target.fields.map((f, i) => coerceItem(expanded[i], f.type));
+  } else if (target.elem) {
+    const d = target.dims[0];
+    const count = Math.abs(d.left - d.right) + 1;
+    if (expanded.length !== count) {
+      throw new Error(
+        `packed array assignment pattern expects ${count} elements, got ${expanded.length}`,
+      );
+    }
+    parts = expanded.map((it) => coerceItem(it, target.elem!));
+  } else {
+    if (expanded.length !== target.width) {
+      throw new Error(
+        `packed vector assignment pattern expects ${target.width} elements, got ${expanded.length}`,
+      );
+    }
+    const bitTarget: ResolvedTypeInfo = {
+      width: 1,
+      lsb: 0,
+      signed: false,
+      twoState: target.twoState,
+      dims: [{ left: 0, right: 0 }],
+    };
+    parts = expanded.map((it) => coerceItem(it, bitTarget));
+  }
+  const cat: Expr = parts.length === 1 ? parts[0] : { type: 'concat', parts };
+  return target.signed ? { type: 'sys', name: 'signed', args: [cat] } : cat;
+}
+
+export function lowerConstPackedPattern(e: Expr, target: ResolvedTypeInfo, env: ConstEnv): Expr {
+  if (e.type !== 'pattern') return e;
+  return lowerPackedPatternAST(
+    e,
+    target,
+    (cnt) => constPosition(evalConstant(cnt, env)),
+    (leaf, subTarget) => ({
+      type: 'cast',
+      target: {
+        kind: 'resolved',
+        width: subTarget.width,
+        signed: false,
+        twoState: subTarget.twoState,
+      },
+      expr: leaf,
+    }),
+  );
 }
 
 export function resolveCastTargetInEnv(
@@ -628,6 +843,7 @@ function carriesLosslessValue(e: Expr, env: ConstEnv): boolean {
           ? carriesLosslessValue(e.args[0], env)
           : false;
       break;
+    case 'pattern':
     case 'call':
       res = false;
       break;
@@ -1003,6 +1219,8 @@ function sizeConstUncached(e: Expr, mode: ConstMode, env: ConstEnv): ConstSize {
       }
       throw new Error(`unsupported constant system function: $${e.name}`);
     }
+    case 'pattern':
+      throw new Error("assignment pattern '{...}' requires a target data type context");
     case 'call':
       throw new Error(`constant function call is not supported: ${e.name}`);
     default: {
@@ -1351,6 +1569,8 @@ export function evalInContext(e: Expr, W: number, S: boolean, env: ConstEnv): bi
       }
       throw new Error(`unsupported constant system function: $${e.name}`);
     }
+    case 'pattern':
+      throw new Error("assignment pattern '{...}' requires a target data type context");
     case 'call':
       throw new Error(`constant function call is not supported: ${e.name}`);
     default: {
@@ -1460,18 +1680,40 @@ export function storeParam(
   };
 }
 
+function substRangeList(ranges: Range[] | undefined, env: ConstEnv): Range[] | undefined {
+  if (!ranges) return undefined;
+  return ranges.map((r) => ({
+    msb: substConstExpr(r.msb, env),
+    lsb: substConstExpr(r.lsb, env),
+  }));
+}
+
 export function substConstTypeSpec(spec: TypeSpec, env: ConstEnv): TypeSpec {
   if (env.size === 0 && !env.resolveType) return spec;
+  if (spec.t === 'struct' || spec.t === 'union') {
+    const packedDims = substRangeList(spec.packedDims, env);
+    return {
+      t: spec.t,
+      signed: spec.signed,
+      members: spec.members.map((m) => ({
+        spec: substConstTypeSpec(m.spec, env),
+        names: [...m.names],
+      })),
+      ...(packedDims ? { packedDims } : {}),
+    };
+  }
   if (spec.t === 'net') {
-    return spec.range
-      ? {
-          ...spec,
-          range: {
+    const packedDims = substRangeList(spec.packedDims, env);
+    return {
+      ...spec,
+      range: spec.range
+        ? {
             msb: substConstExpr(spec.range.msb, env),
             lsb: substConstExpr(spec.range.lsb, env),
-          },
-        }
-      : spec;
+          }
+        : null,
+      ...(packedDims ? { packedDims } : {}),
+    };
   }
   if (spec.t === 'enum') {
     return {
@@ -1485,6 +1727,9 @@ export function substConstTypeSpec(spec: TypeSpec, env: ConstEnv): TypeSpec {
                   lsb: substConstExpr(spec.base.range.lsb, env),
                 }
               : null,
+            ...(spec.base.packedDims
+              ? { packedDims: substRangeList(spec.base.packedDims, env) }
+              : {}),
           }
         : null,
       members: spec.members.map((m) => ({
@@ -1493,35 +1738,32 @@ export function substConstTypeSpec(spec: TypeSpec, env: ConstEnv): TypeSpec {
       })),
     };
   }
-  const resolved = env.resolveType?.(spec.name);
-  const range = spec.range
-    ? {
-        msb: substConstExpr(spec.range.msb, env),
-        lsb: substConstExpr(spec.range.lsb, env),
-      }
-    : undefined;
-  if (resolved && !range) {
+  if (spec.t === 'ref') {
+    const resolved = env.resolveType?.(spec.name);
+    const range = spec.range
+      ? {
+          msb: substConstExpr(spec.range.msb, env),
+          lsb: substConstExpr(spec.range.lsb, env),
+        }
+      : undefined;
+    const packedDims = substRangeList(spec.packedDims, env);
+    if (resolved) {
+      const out: TypeSpec & { _resolved?: ResolvedTypeInfo } = {
+        t: 'ref',
+        name: spec.name,
+        ...(range ? { range } : {}),
+        ...(packedDims ? { packedDims } : {}),
+      };
+      out._resolved = resolved;
+      return out;
+    }
     return {
-      t: 'net',
-      kind: resolved.twoState ? 'bit' : 'logic',
-      signed: resolved.signed,
-      range: {
-        msb: constToNum({
-          bits: BigInt.asUintN(32, BigInt(resolved.lsb + resolved.width - 1)),
-          width: 32,
-          signed: true,
-          sized: true,
-        }),
-        lsb: constToNum({
-          bits: BigInt.asUintN(32, BigInt(resolved.lsb)),
-          width: 32,
-          signed: true,
-          sized: true,
-        }),
-      },
+      ...spec,
+      ...(range ? { range } : {}),
+      ...(packedDims ? { packedDims } : {}),
     };
   }
-  return range ? { ...spec, range } : spec;
+  return spec;
 }
 
 /**
@@ -1593,6 +1835,12 @@ export function substConstExpr(e: Expr, env: ConstEnv): Expr {
       }
       return e.args ? { ...e, args: e.args.map((a) => substConstExpr(a, env)) } : e;
     }
+    case 'pattern':
+      return {
+        type: 'pattern',
+        ...(e.repeat ? { repeat: substConstExpr(e.repeat, env) } : {}),
+        items: e.items.map((it) => substConstExpr(it, env)),
+      };
     case 'call':
       return { ...e, args: e.args.map((a) => substConstExpr(a, env)) };
     default: {

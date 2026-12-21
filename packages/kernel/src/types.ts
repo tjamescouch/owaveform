@@ -87,11 +87,13 @@ export interface RtFunction {
   width: number;
   signed?: boolean;
   twoState?: boolean;
+  retTypeInfo?: unknown;
   inputs: {
     name: string;
     width: number;
     signed?: boolean;
     twoState?: boolean;
+    typeInfo?: unknown;
     rawDefault?: Expr;
     defaultExpr?: RtExpr;
   }[];
@@ -114,6 +116,7 @@ export interface RtTask {
     flat: string;
     width: number;
     signed?: boolean;
+    typeInfo?: unknown;
     rawDefault?: Expr;
     defaultExpr?: RtExpr;
   }[];
