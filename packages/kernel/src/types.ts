@@ -82,9 +82,19 @@ export interface Wakeable {
 
 export interface RtFunction {
   name: string;
+  automatic?: boolean;
   width: number;
   signed?: boolean;
-  inputs: { name: string; width: number; signed?: boolean }[];
+  twoState?: boolean;
+  inputs: { name: string; width: number; signed?: boolean; twoState?: boolean }[];
+  locals?: {
+    name: string;
+    width: number;
+    signed?: boolean;
+    twoState?: boolean;
+    static?: boolean;
+    init?: RtExpr;
+  }[];
   body: RtStmt;
 }
 
@@ -133,6 +143,8 @@ export interface KernelApi {
    * vector handled as in the interpreter */
   rd?: (v: number, lo: number, w: number) => number;
   wr?: (cur: number, width: number, lo: number, w: number, v: number) => number;
+  /** runtime $sformatf helper returning packed ASCII bytes and bit width */
+  sformatf?: (args: (RtExpr | Str)[]) => { v: bigint; w: number };
 }
 
 export interface SimOptions {

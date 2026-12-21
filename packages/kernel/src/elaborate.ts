@@ -1,20 +1,23 @@
 /*
  * Elaboration: flatten a parsed design into a single runtime Design while
- * preserving full lexical generate scoping (F160) and two-pass hierarchical
- * name resolution (F162).
+ * preserving full lexical generate/procedural-block scoping (F160) and
+ * two-pass hierarchical name resolution (F162).
  *
  * Pass 1 builds the lexical/hierarchical scope tree (`LexScope`): evaluates
- * module parameters, enum constants, and generate constructs (`genif` /
- * `genfor`, numbered per IEEE 1364-2005 §12.4.3), instantiates child modules,
- * and declares all ports, signals, memories, and function headers.
+ * module parameters (including typed parameters and `parameter type`), enum
+ * constants, and generate constructs (`genif` / `genfor`, numbered per
+ * IEEE 1364-2005 §12.4.3), instantiates child modules, creates lexical scopes
+ * for named/declaration-bearing procedural blocks, and declares all ports,
+ * signals, memories, tasks, and function headers.
  *
  * Pass 2 elaborates function bodies, declaration initializers, continuous
- * assignments, processes, and port connections across the completed scope tree,
- * so forward and cross-branch hierarchical paths (`u_fwd.y`, `u_fwd.K`,
- * `loop[2].tap`, `blk.fn(x)`, `top.blk.s`) resolve regardless of source order.
+ * assignments, processes, casts, array/bit query system functions, and port
+ * connections across the completed scope tree.
  */
 import type {
   Always,
+  Block,
+  BlockDeclItem,
   Conn,
   Decl,
   Design as AstDesign,
@@ -26,9 +29,11 @@ import type {
   GenItem,
   HierSeg,
   Initial,
+  IntKind,
   Loc,
   LValue,
   Module,
+  NetKind,
   Range,
   Select,
   SensItem,
@@ -38,23 +43,35 @@ import type {
   TypeSpec,
 } from '@owaveform/grammar';
 import type { Design, RtExpr, RtFunction, RtLValue, RtStmt, RtTask, Signal } from './types.js';
+import {
+  builtinTypeInfo,
+  constPosition,
+  constToNum,
+  evalArrayQueryFromDims,
+  evalConstant,
+  intKindProps,
+  isPure2StateConst,
+  resolveCastTargetInEnv,
+  resolveTypeSpecInEnv,
+  SIZED,
+  storeParam,
+  strToNum,
+  substConstExpr,
+  substConstTypeSpec,
+  type ConstEnv,
+  type Constant,
+  type DimBounds,
+  type ParamEntry,
+  type ResolvedDimsInfo,
+  type ResolvedTypeInfo,
+} from './constant.js';
+import { constPos, exprSigned, exprWidth, maskOf } from './eval.js';
 
 function errWithLoc(msg: string, loc?: Loc): Error {
   const err = new Error(msg) as Error & { loc?: Loc };
   if (loc) err.loc = loc;
   return err;
 }
-import {
-  constPosition,
-  constToNum,
-  evalConstant,
-  storeParam,
-  substConstExpr,
-  type ConstEnv,
-  type Constant,
-  type ParamEntry,
-} from './constant.js';
-import { constPos, exprSigned, exprWidth, maskOf } from './eval.js';
 
 type ScopeEntry =
   | { kind: 'sig'; flat: string }
@@ -63,8 +80,11 @@ type ScopeEntry =
   | { kind: 'task'; flat: string }
   | { kind: 'mem2d'; flat: string; base0: number; size0: number; base1: number; size1: number };
 
-/** The names local to a function body: its arguments and its return variable. */
-type Locals = Map<string, { width: number; lsb: number; signed?: boolean }>;
+/** The names local to a function body: its arguments, block locals, and return variable. */
+type Locals = Map<
+  string,
+  { slot?: string; width: number; lsb: number; signed?: boolean; twoState?: boolean }
+>;
 
 interface PortInfo {
   name: string;
@@ -76,7 +96,7 @@ type Pass2Action =
   | { kind: 'fnBody'; fn: RtFunction; body: Stmt; locals: Locals }
   | { kind: 'taskBody'; task: RtTask; body: Stmt }
   | { kind: 'gate'; item: GateInst }
-  | { kind: 'declInit'; name: string; declKind: Decl['kind']; expr: Expr }
+  | { kind: 'declInit'; name: string; isWire: boolean; expr: Expr }
   | { kind: 'assign'; lv: LValue; expr: Expr }
   | { kind: 'always'; item: Always }
   | { kind: 'initial'; item: Initial }
@@ -89,11 +109,12 @@ interface LexScope {
   path: string;
   /** Enclosing lexical scope within the same module (`null` across module boundaries). */
   lexicalParent: LexScope | null;
-  /** Child module instances and generate blocks/iterations (`u0`, `blk`, `genblk1`, `loop[0]`). */
+  /** Child module instances, generate blocks, tasks, and named procedural blocks. */
   children: Map<string, LexScope>;
   params: Map<string, ParamEntry>;
   paramEnv: ConstEnv;
   typedefs: Map<string, TypeSpec>;
+  dims: Map<string, ResolvedDimsInfo>;
   genvars: Set<string>;
   /** Declared lowest index of a vector in this scope, where it is not 0 (F154). */
   lsb: Map<string, number>;
@@ -102,7 +123,20 @@ interface LexScope {
   actions: Pass2Action[];
   /** Per-scope generate construct counter (`genblk1`, `genblk2`, ...). */
   genblkCount: number;
+  /** Per-scope synthetic procedural block counter (`__blk1`, `__blk2`, ...). */
+  procBlkCount: number;
 }
+
+const ARRAY_QUERY_FNS = new Set([
+  'left',
+  'right',
+  'low',
+  'high',
+  'increment',
+  'size',
+  'dimensions',
+  'unpacked_dimensions',
+]);
 
 /**
  * Dynamic `ConstEnv` view walking `scope -> scope.lexicalParent -> ...`
@@ -124,10 +158,28 @@ class LexicalParamEnv {
     return this.get(key) !== undefined;
   }
 
+  resolveType = (name: string): ResolvedTypeInfo | undefined => {
+    for (let s: LexScope | null = this.scope; s !== null; s = s.lexicalParent) {
+      const ts = s.typedefs.get(name);
+      if (ts !== undefined) {
+        return resolveTypeSpecInEnv(ts, s.paramEnv);
+      }
+    }
+    return undefined;
+  };
+
+  resolveDims = (name: string): ResolvedDimsInfo | undefined => {
+    for (let s: LexScope | null = this.scope; s !== null; s = s.lexicalParent) {
+      const d = s.dims.get(name);
+      if (d !== undefined) return d;
+    }
+    return undefined;
+  };
+
   get size(): number {
     let total = 0;
     for (let s: LexScope | null = this.scope; s !== null; s = s.lexicalParent) {
-      total += s.params.size;
+      total += s.params.size + s.typedefs.size;
     }
     return total;
   }
@@ -137,6 +189,8 @@ function overlayEnv(base: ConstEnv, key: string, entry: ParamEntry): ConstEnv {
   return {
     get: (k: string) => (k === key ? entry : base.get(k)),
     has: (k: string) => k === key || base.has(k),
+    resolveType: base.resolveType,
+    resolveDims: base.resolveDims,
     get size() {
       return base.size + 1;
     },
@@ -158,12 +212,14 @@ function createScope(
     params: new Map(),
     paramEnv: new Map(),
     typedefs: new Map(),
+    dims: new Map(),
     genvars: new Set(),
     lsb: new Map(),
     ranged: new Map(),
     names: new Map(),
     actions: [],
     genblkCount: 0,
+    procBlkCount: 0,
   };
   scope.paramEnv = new LexicalParamEnv(scope) as unknown as ConstEnv;
   return scope;
@@ -182,12 +238,19 @@ function hasGenvar(scope: LexScope, name: string): boolean {
   return false;
 }
 
-function findTypedef(scope: LexScope, name: string): TypeSpec | undefined {
+function findTypedef(
+  scope: LexScope,
+  name: string,
+): { spec: TypeSpec; owner: LexScope } | undefined {
   for (let s: LexScope | null = scope; s !== null; s = s.lexicalParent) {
     const t = s.typedefs.get(name);
-    if (t !== undefined) return t;
+    if (t !== undefined) return { spec: t, owner: s };
   }
   return undefined;
+}
+
+function isIntKind(k: string | null | undefined): k is IntKind {
+  return k === 'integer' || k === 'byte' || k === 'shortint' || k === 'int' || k === 'longint';
 }
 
 /** Spread clones must not carry the evaluator's per-node width/sign caches (F10). */
@@ -200,6 +263,7 @@ function scrub<T extends object>(c: T): T {
   delete r._wd;
   delete r._bl;
   delete r._cl;
+  delete r._cls;
   delete r._sz;
   delete r._sc;
   return c;
@@ -244,10 +308,21 @@ export function elaborate(ast: AstDesign, topName?: string): Design {
     tasks: new Map(),
   };
 
-  // Pass 1: build the full module/generate scope hierarchy and all declarations.
-  const { scope: rootScope } = instantiatePass1(top, '', new Map(), modules, out, new Set());
+  const procBlockScopes = new WeakMap<Block, LexScope>();
+
+  // Pass 1: build the full module/generate/block scope hierarchy and all declarations.
+  const { scope: rootScope } = instantiatePass1(
+    top,
+    '',
+    new Map(),
+    new Map(),
+    modules,
+    out,
+    new Set(),
+    procBlockScopes,
+  );
   // Pass 2: elaborate function bodies, initializers, assigns, processes, and connections.
-  elaboratePass2(rootScope, rootScope, out);
+  elaboratePass2(rootScope, rootScope, out, procBlockScopes);
   return out;
 }
 
@@ -277,6 +352,8 @@ function isConstNode(e: RtExpr): boolean {
       return isConstNode(e.c) && isConstNode(e.t) && isConstNode(e.f);
     case 'concat':
       return e.parts.every(isConstNode);
+    case 'cast':
+      return e.target.kind === 'resolved' && isConstNode(e.expr);
     default:
       return false;
   }
@@ -285,11 +362,6 @@ function isConstNode(e: RtExpr): boolean {
 /**
  * The position of index `i` in a vector whose lowest index is `off`: i - off,
  * as an expression the evaluators read as a signed position (F154).
- *
- * An index is self-determined, so `a[i + j]` with 4-bit i and j wraps at 4
- * bits. Subtracting must not widen it: a compound index goes through a
- * concatenation, which cuts it at its own width, and a signed one has its
- * sign put back by the (x ^ s) - s identity.
  */
 function rebase(i: RtExpr, off: number, width: () => number, signed: () => boolean): Expr {
   const e = i as Expr;
@@ -306,7 +378,7 @@ function rebase(i: RtExpr, off: number, width: () => number, signed: () => boole
 }
 
 /** Honest x-init (D13) at the signal's width; SystemVerilog's 2-state types
- * (`bit`, `int`) start at 0 instead. */
+ * (`bit`, `byte`, `shortint`, `int`, `longint`) start at 0 instead. */
 function initPlanes(s: Signal): void {
   const n = Math.ceil(s.width / 32);
   s.wide = s.width > 32 ? new Uint32Array(n) : null;
@@ -369,16 +441,25 @@ function declareInScope(
   name: string,
   dir: 'input' | 'output' | 'inout' | null,
   kind: 'wire' | 'reg' | 'logic' | 'bit' | null,
-  range: Range | null,
+  hasExplicitRange: boolean,
   { width, lsb }: { width: number; lsb: number },
   signed = false,
   twoState = false,
+  packedDims?: DimBounds[],
 ): void {
   const flat = flatName(scope.path, name);
   const k = kind === 'logic' || kind === 'bit' ? 'reg' : kind;
   declareSignal(out, flat, dir, k, width, signed, twoState || kind === 'bit');
   if (!scope.names.has(name)) scope.names.set(name, { kind: 'sig', flat });
-  if (range) {
+  if (packedDims) {
+    scope.dims.set(name, { dims: packedDims, unpacked: 0 });
+  } else if (!scope.dims.has(name)) {
+    scope.dims.set(name, {
+      dims: [{ left: lsb + width - 1, right: lsb }],
+      unpacked: 0,
+    });
+  }
+  if (hasExplicitRange) {
     const had = scope.ranged.get(name);
     if (had !== undefined && had !== lsb)
       throw new Error(`${name} is declared with lowest index ${had} and again with ${lsb}`);
@@ -404,49 +485,30 @@ function vectorInScope(scope: LexScope, range: Range | null): { width: number; l
   return { width, lsb };
 }
 
-function typeToDecl(ts: TypeSpec, names: string[], inits?: Decl['inits']): Decl {
-  if (ts.t === 'enum') {
-    const b = ts.base;
-    if (!b)
-      return { type: 'decl', dir: null, kind: 'int', signed: true, range: null, names, inits };
-    return {
-      type: 'decl',
-      dir: null,
-      kind: b.kind,
-      signed: b.signed,
-      range: b.range,
-      names,
-      inits,
-    };
-  }
-  return {
-    type: 'decl',
-    dir: null,
-    kind: ts.kind,
-    signed: ts.signed,
-    range: ts.range,
-    names,
-    inits,
-  };
-}
-
 interface ParamDef {
   name: string;
   value: Expr;
   overridable: boolean;
   range: Range | null;
   signed?: boolean;
-  enum?: { width: number | null; signed: boolean };
+  dataType?: TypeSpec;
+  enum?: { width: number | null; signed: boolean; twoState: boolean };
 }
 
 function collectEnumDefs(espec: EnumTypeSpec, into: ParamDef[]): void {
   const base = espec.base;
-  const en =
-    !base || base.kind === 'int'
-      ? { width: 32, signed: true }
-      : base.range
-        ? { width: null, signed: !!base.signed }
-        : { width: 1, signed: !!base.signed };
+  let en: { width: number | null; signed: boolean; twoState: boolean };
+  if (!base) {
+    en = { width: 32, signed: true, twoState: true };
+  } else if (isIntKind(base.kind)) {
+    const p = intKindProps(base.kind);
+    en = { width: p.width, signed: !!base.signed, twoState: p.twoState };
+  } else {
+    const twoState = base.kind === 'bit';
+    en = base.range
+      ? { width: null, signed: !!base.signed, twoState }
+      : { width: 1, signed: !!base.signed, twoState };
+  }
   let prev: string | null = null;
   for (const m of espec.members) {
     const one: Expr = { type: 'num', width: 32, value: 1, signed: true, unsized: true };
@@ -466,23 +528,50 @@ function collectEnumDefs(espec: EnumTypeSpec, into: ParamDef[]): void {
 }
 
 function evalParamDefInScope(scope: LexScope, def: ParamDef, ovExpr?: Expr): void {
+  if (def.dataType) {
+    const info = resolveTypeSpecInEnv(def.dataType, scope.paramEnv);
+    const c: Constant =
+      ovExpr !== undefined
+        ? storeParam(ovExpr, new Map(), {
+            rangeWidth: info.width,
+            declSigned: info.signed,
+            twoState: info.twoState,
+          })
+        : storeParam(def.value, scope.paramEnv, {
+            rangeWidth: info.width,
+            declSigned: info.signed,
+            twoState: info.twoState,
+          });
+    scope.params.set(def.name, { c, lsb: info.lsb });
+    scope.dims.set(def.name, { dims: info.dims, unpacked: 0 });
+    return;
+  }
+
   let rangeWidth: number | null = null;
   let paramLsb: number | null = 0;
+  let dims: DimBounds[] | undefined;
   if (def.range != null) {
     // Parameters accept ascending ranges: `[0:7]` is 8 bits with `lsb = null` (F22, F154)
     const msb = constPosition(evalConstant(def.range.msb, scope.paramEnv));
     const lsb = constPosition(evalConstant(def.range.lsb, scope.paramEnv));
     rangeWidth = Math.abs(msb - lsb) + 1;
     paramLsb = lsb <= msb ? lsb : null;
+    dims = [{ left: msb, right: lsb }];
   } else if (def.enum != null) {
     rangeWidth = def.enum.width;
+    if (rangeWidth != null) dims = [{ left: rangeWidth - 1, right: 0 }];
   }
   const declSigned = def.enum ? def.enum.signed : !!def.signed;
+  const twoState = def.enum ? def.enum.twoState : false;
   const c: Constant =
     ovExpr !== undefined
-      ? storeParam(ovExpr, new Map(), { rangeWidth, declSigned })
-      : storeParam(def.value, scope.paramEnv, { rangeWidth, declSigned });
+      ? storeParam(ovExpr, new Map(), { rangeWidth, declSigned, twoState })
+      : storeParam(def.value, scope.paramEnv, { rangeWidth, declSigned, twoState });
   scope.params.set(def.name, { c, lsb: paramLsb });
+  scope.dims.set(def.name, {
+    dims: dims ?? [{ left: c.width - 1, right: 0 }],
+    unpacked: 0,
+  });
 }
 
 function genvarEntry(v: number): ParamEntry {
@@ -505,67 +594,192 @@ function registerChildScope(parent: LexScope, seg: string, child: LexScope): voi
   parent.actions.push({ kind: 'child', scope: child });
 }
 
+interface OverridableSlot {
+  name: string;
+  isType: boolean;
+}
+
+function collectOverridableSlots(mod: Module): OverridableSlot[] {
+  const slots: OverridableSlot[] = [];
+  for (const p of mod.params) {
+    slots.push({ name: p.name, isType: !!p.isType });
+  }
+  for (const item of mod.items) {
+    if (item.type === 'paramdecl' && item.kind === 'parameter') {
+      if (item.isType && item.typeParams) {
+        for (const tp of item.typeParams) slots.push({ name: tp.name, isType: true });
+      } else {
+        for (const p of item.params) slots.push({ name: p.name, isType: false });
+      }
+    }
+  }
+  return slots;
+}
+
+function resolveBaseInfoForDecl(
+  scope: LexScope,
+  opts: {
+    kind: NetKind | IntKind | 'enum' | null;
+    tname?: string;
+    signed?: boolean;
+    range: Range | null;
+    enumSpec?: EnumTypeSpec;
+  },
+  declNames?: string[],
+): {
+  width: number;
+  lsb: number;
+  signed: boolean;
+  twoState: boolean;
+  netOrRegKind: 'wire' | 'reg' | 'logic' | 'bit' | null;
+  hasExplicitRange: boolean;
+  dims: DimBounds[];
+} {
+  if (opts.tname) {
+    const found = findTypedef(scope, opts.tname);
+    const builtin = !found ? builtinTypeInfo(opts.tname) : undefined;
+    if (!found && !builtin) {
+      throw new Error(
+        `unknown type '${opts.tname}'${declNames ? ` in the declaration of ${declNames.join(', ')}` : ''}`,
+      );
+    }
+    const resolved = resolveTypeSpecInEnv(
+      { t: 'ref', name: opts.tname, ...(opts.range ? { range: opts.range } : {}) },
+      scope.paramEnv,
+    );
+    if (resolved.width > 1024) throw new Error('signal widths > 1024 are not supported');
+    return {
+      width: resolved.width,
+      lsb: resolved.lsb,
+      signed: resolved.signed,
+      twoState: resolved.twoState,
+      netOrRegKind: resolved.twoState ? 'bit' : 'reg',
+      hasExplicitRange: resolved.width > 1 || resolved.lsb !== 0 || !!opts.range,
+      dims: resolved.dims,
+    };
+  }
+  if (opts.kind === 'enum' && opts.enumSpec) {
+    const resolved = resolveTypeSpecInEnv(opts.enumSpec, scope.paramEnv);
+    if (resolved.width > 1024) throw new Error('signal widths > 1024 are not supported');
+    return {
+      width: resolved.width,
+      lsb: resolved.lsb,
+      signed: resolved.signed,
+      twoState: resolved.twoState,
+      netOrRegKind: resolved.twoState ? 'bit' : 'reg',
+      hasExplicitRange: !!opts.enumSpec.base?.range,
+      dims: resolved.dims,
+    };
+  }
+  if (isIntKind(opts.kind)) {
+    const p = intKindProps(opts.kind);
+    return {
+      width: p.width,
+      lsb: 0,
+      signed: opts.signed ?? true,
+      twoState: p.twoState,
+      netOrRegKind: 'reg',
+      hasExplicitRange: false,
+      dims: [{ left: p.width - 1, right: 0 }],
+    };
+  }
+  const vec = vectorInScope(scope, opts.range);
+  const twoState = opts.kind === 'bit';
+  return {
+    width: vec.width,
+    lsb: vec.lsb,
+    signed: !!opts.signed,
+    twoState,
+    netOrRegKind: opts.kind as 'wire' | 'reg' | 'logic' | 'bit' | null,
+    hasExplicitRange: !!opts.range,
+    dims: opts.range
+      ? [{ left: vec.lsb + vec.width - 1, right: vec.lsb }]
+      : [{ left: 0, right: 0 }],
+  };
+}
+
 function instantiatePass1(
   mod: Module,
   path: string,
-  overrides: Map<string, Expr>,
+  valueOverrides: Map<string, Expr>,
+  typeOverrides: Map<string, TypeSpec>,
   modules: Map<string, Module>,
   out: Design,
   stack: Set<string>,
+  procBlockScopes: WeakMap<Block, LexScope>,
   instLoc?: Loc,
 ): { scope: LexScope; ports: PortInfo[] } {
   if (stack.has(mod.name)) {
     throw errWithLoc('recursive instantiation of module ' + mod.name, instLoc);
   }
   const nextStack = new Set(stack).add(mod.name);
-
   const modScope = createScope('module', path, null, mod.name);
 
-  // Evaluate module-level parameters and top-level enum constants first so
-  // positional/named parameter overrides and ANSI/non-ANSI ports resolve cleanly.
-  const defs: ParamDef[] = [];
+  // Evaluate header parameters, top-level module parameters/localparams, type
+  // parameters, and top-level enum constants in exact declaration order.
   for (const p of mod.params) {
-    defs.push({
-      name: p.name,
-      value: p.value,
-      overridable: true,
-      range: p.range ?? null,
-      signed: p.signed,
-    });
-  }
-  for (const item of mod.items) {
-    if (item.type === 'paramdecl') {
-      for (const p of item.params) {
-        defs.push({
+    if (p.isType) {
+      const spec = typeOverrides.get(p.name) ?? p.defaultType!;
+      modScope.typedefs.set(p.name, spec);
+      if (spec.t === 'enum') {
+        const enumDefs: ParamDef[] = [];
+        collectEnumDefs(spec, enumDefs);
+        for (const d of enumDefs) evalParamDefInScope(modScope, d);
+      }
+    } else {
+      evalParamDefInScope(
+        modScope,
+        {
           name: p.name,
           value: p.value,
-          overridable: item.kind === 'parameter',
-          range: item.range,
-          signed: item.signed,
-        });
-      }
-    } else if (item.type === 'typedef' && item.base.t === 'enum') {
-      collectEnumDefs(item.base, defs);
-    } else if (item.type === 'decl' && item.kind === 'enum' && item.enum) {
-      collectEnumDefs(item.enum, defs);
-    }
-  }
-
-  const resolvedOverrides = new Map<string, Expr>();
-  const overridable = defs.filter((d) => d.overridable);
-  for (const [k, v] of overrides) {
-    const name = k.startsWith('#') ? overridable[Number(k.slice(1))]?.name : k;
-    if (name == null || !defs.some((d) => d.name === name && d.overridable)) {
-      throw errWithLoc(
-        `invalid parameter override ${k.startsWith('#') ? '#' + k.slice(1) : '.' + k} on module ${mod.name}`,
-        instLoc,
+          overridable: true,
+          range: p.range ?? null,
+          signed: p.signed,
+          dataType: p.dataType,
+        },
+        valueOverrides.get(p.name),
       );
     }
-    resolvedOverrides.set(name, v);
   }
 
-  for (const def of defs) {
-    evalParamDefInScope(modScope, def, resolvedOverrides.get(def.name));
+  for (const item of mod.items) {
+    if (item.type === 'paramdecl') {
+      if (item.isType && item.typeParams) {
+        for (const tp of item.typeParams) {
+          const spec =
+            item.kind === 'parameter' && typeOverrides.has(tp.name)
+              ? typeOverrides.get(tp.name)!
+              : tp.spec;
+          modScope.typedefs.set(tp.name, spec);
+        }
+      } else {
+        for (const p of item.params) {
+          evalParamDefInScope(
+            modScope,
+            {
+              name: p.name,
+              value: p.value,
+              overridable: item.kind === 'parameter',
+              range: item.range,
+              signed: item.signed,
+              dataType: item.dataType,
+            },
+            item.kind === 'parameter' ? valueOverrides.get(p.name) : undefined,
+          );
+        }
+      }
+    } else if (item.type === 'typedef') {
+      modScope.typedefs.set(item.name, item.base);
+      if (item.base.t === 'enum') {
+        const enumDefs: ParamDef[] = [];
+        collectEnumDefs(item.base, enumDefs);
+        for (const d of enumDefs) evalParamDefInScope(modScope, d);
+      }
+    } else if (item.type === 'decl' && item.kind === 'enum' && item.enum) {
+      const enumDefs: ParamDef[] = [];
+      collectEnumDefs(item.enum, enumDefs);
+      for (const d of enumDefs) evalParamDefInScope(modScope, d);
+    }
   }
 
   // Declare module ports in declaration order.
@@ -574,26 +788,39 @@ function instantiatePass1(
     const eff = p.type === 'ansi' ? p : prevAnsi;
     if (p.type === 'ansi') prevAnsi = p;
     if (eff && eff.type === 'ansi') {
+      const info = resolveBaseInfoForDecl(modScope, {
+        kind: eff.kind,
+        tname: eff.tname,
+        signed: eff.signed,
+        range: eff.range,
+      });
       declareInScope(
         modScope,
         out,
         p.name,
         eff.dir,
-        eff.kind,
-        eff.range,
-        vectorInScope(modScope, eff.range),
-        !!eff.signed,
+        info.netOrRegKind,
+        info.hasExplicitRange,
+        { width: info.width, lsb: info.lsb },
+        info.signed,
+        info.twoState,
+        info.dims,
       );
     } else {
-      declareInScope(modScope, out, p.name, null, null, null, SCALAR);
+      declareInScope(modScope, out, p.name, null, null, false, SCALAR);
     }
     if (p.type === 'ansi' && p.init) {
-      modScope.actions.push({ kind: 'declInit', name: p.name, declKind: p.kind, expr: p.init });
+      modScope.actions.push({
+        kind: 'declInit',
+        name: p.name,
+        isWire: p.kind === 'wire',
+        expr: p.init,
+      });
     }
   }
 
-  // Walk module items (top-level paramdecls/enums were already evaluated above).
-  elaborateItemsPass1(mod.items, modScope, modules, out, nextStack, true);
+  // Walk module items (top-level paramdecls/typedefs/enums were already evaluated above).
+  elaborateItemsPass1(mod.items, modScope, modules, out, nextStack, procBlockScopes, true);
 
   const ports: PortInfo[] = mod.ports.map((p) => {
     const name = p.name;
@@ -608,11 +835,18 @@ function instantiatePass1(
 }
 
 function elaborateDeclPass1(item: Decl, scope: LexScope, out: Design): void {
-  const isInteger = item.kind === 'integer' || item.kind === 'int';
-  const vec = isInteger ? { width: 32, lsb: 0 } : vectorInScope(scope, item.range);
-  const w = vec.width;
-  const kind = isInteger ? 'reg' : (item.kind as 'wire' | 'reg' | 'logic' | 'bit' | null);
-  const twoState = item.kind === 'int';
+  const info = resolveBaseInfoForDecl(
+    scope,
+    {
+      kind: item.kind,
+      tname: item.tname,
+      signed: item.signed,
+      range: item.range,
+      enumSpec: item.enum,
+    },
+    item.names,
+  );
+  const w = info.width;
 
   item.names.forEach((n, i) => {
     const mdim = item.mdims?.[i] ?? null;
@@ -620,6 +854,10 @@ function elaborateDeclPass1(item: Decl, scope: LexScope, out: Design): void {
     if (mdim && mdim.length > 1) {
       if (mdim.length > 2)
         throw new Error('arrays with more than 2 dimensions are not supported: ' + n);
+      if (w > 32)
+        throw new Error(
+          `memory '${n}' has ${w}-bit words (> 32 bits; split into <= 32-bit memories)`,
+        );
       const a0 = constAt(scope, mdim[0].msb),
         b0 = constAt(scope, mdim[0].lsb);
       const a1 = constAt(scope, mdim[1].msb),
@@ -635,12 +873,16 @@ function elaborateDeclPass1(item: Decl, scope: LexScope, out: Design): void {
         width: w,
         size: size0 * size1,
         base: 0,
-        signed: !!item.signed || isInteger,
+        signed: info.signed,
         stride: Math.ceil(w / 32),
         data: new Uint32Array(size0 * size1 * Math.ceil(w / 32)),
         listeners: [],
       });
       scope.names.set(n, { kind: 'mem2d', flat, base0, size0, base1, size1 });
+      scope.dims.set(n, {
+        dims: [{ left: a0, right: b0 }, { left: a1, right: b1 }, ...info.dims],
+        unpacked: 2,
+      });
     } else if (dim) {
       const a = constAt(scope, dim.msb),
         b = constAt(scope, dim.lsb);
@@ -653,32 +895,154 @@ function elaborateDeclPass1(item: Decl, scope: LexScope, out: Design): void {
         width: w,
         size,
         base,
-        signed: !!item.signed || isInteger,
+        signed: info.signed,
         stride: Math.ceil(w / 32),
         data: new Uint32Array(size * Math.ceil(w / 32)),
         listeners: [],
       });
       scope.names.set(n, { kind: 'mem', flat });
+      scope.dims.set(n, {
+        dims: [{ left: a, right: b }, ...info.dims],
+        unpacked: 1,
+      });
     } else {
       declareInScope(
         scope,
         out,
         n,
         item.dir,
-        kind,
-        item.range,
-        vec,
-        !!item.signed || isInteger,
-        twoState,
+        info.netOrRegKind,
+        info.hasExplicitRange,
+        { width: w, lsb: info.lsb },
+        info.signed,
+        info.twoState,
+        info.dims,
       );
     }
   });
 
   for (const di of item.inits ?? []) {
     if (di.init) {
-      scope.actions.push({ kind: 'declInit', name: di.name, declKind: item.kind, expr: di.init });
+      const isWire =
+        item.kind === 'wire' || (item.kind === null && !item.tname && item.dir !== 'output');
+      scope.actions.push({ kind: 'declInit', name: di.name, isWire, expr: di.init });
     }
   }
+}
+
+function elaborateBlockLocalItemPass1(item: BlockDeclItem, scope: LexScope, out: Design): void {
+  switch (item.type) {
+    case 'paramdecl':
+      if (item.isType && item.typeParams) {
+        for (const tp of item.typeParams) scope.typedefs.set(tp.name, tp.spec);
+      } else {
+        for (const p of item.params) {
+          evalParamDefInScope(scope, {
+            name: p.name,
+            value: p.value,
+            overridable: false,
+            range: item.range,
+            signed: item.signed,
+            dataType: item.dataType,
+          });
+        }
+      }
+      break;
+    case 'typedef':
+      scope.typedefs.set(item.name, item.base);
+      if (item.base.t === 'enum') {
+        const enumDefs: ParamDef[] = [];
+        collectEnumDefs(item.base, enumDefs);
+        for (const d of enumDefs) evalParamDefInScope(scope, d);
+      }
+      break;
+    case 'typeddecl':
+      elaborateDeclPass1(
+        {
+          type: 'decl',
+          dir: null,
+          kind: null,
+          tname: item.tname,
+          range: null,
+          names: item.names,
+          inits: item.inits,
+          dims: item.dims,
+          mdims: item.mdims,
+        },
+        scope,
+        out,
+      );
+      break;
+    case 'decl':
+      if (item.kind === 'enum' && item.enum) {
+        const enumDefs: ParamDef[] = [];
+        collectEnumDefs(item.enum, enumDefs);
+        for (const d of enumDefs) evalParamDefInScope(scope, d);
+      }
+      elaborateDeclPass1(item, scope, out);
+      break;
+  }
+}
+
+function scanProcStmtPass1(
+  stmt: Stmt | null,
+  scope: LexScope,
+  out: Design,
+  procBlockScopes: WeakMap<Block, LexScope>,
+): void {
+  if (!stmt) return;
+  switch (stmt.type) {
+    case 'block': {
+      let bodyScope = scope;
+      if (stmt.label || (stmt.decls && stmt.decls.length > 0)) {
+        const seg = stmt.label ?? `__blk${++scope.procBlkCount}`;
+        const blkScope = createScope('gen', flatName(scope.path, seg), scope);
+        if (stmt.label) {
+          if (scope.children.has(seg)) {
+            throw new Error('duplicate scope name: ' + flatName(scope.path, seg));
+          }
+          scope.children.set(seg, blkScope);
+        }
+        scope.actions.push({ kind: 'child', scope: blkScope });
+        procBlockScopes.set(stmt, blkScope);
+        for (const d of stmt.decls ?? []) {
+          elaborateBlockLocalItemPass1(d, blkScope, out);
+        }
+        bodyScope = blkScope;
+      }
+      for (const st of stmt.stmts) {
+        scanProcStmtPass1(st, bodyScope, out, procBlockScopes);
+      }
+      break;
+    }
+    case 'if':
+      scanProcStmtPass1(stmt.then, scope, out, procBlockScopes);
+      scanProcStmtPass1(stmt.else, scope, out, procBlockScopes);
+      break;
+    case 'case':
+      for (const it of stmt.items) scanProcStmtPass1(it.body, scope, out, procBlockScopes);
+      break;
+    case 'for':
+    case 'while':
+    case 'repeat':
+      scanProcStmtPass1(stmt.body, scope, out, procBlockScopes);
+      break;
+    case 'delay':
+      scanProcStmtPass1(stmt.stmt, scope, out, procBlockScopes);
+      break;
+    default:
+      break;
+  }
+}
+
+function resolveTypeOverrideInCaller(c: Conn, callerScope: LexScope, instLoc?: Loc): TypeSpec {
+  if (c.typeArg) {
+    return substConstTypeSpec(c.typeArg, callerScope.paramEnv);
+  }
+  if (c.expr && c.expr.type === 'id' && !c.expr.path && !c.expr.name.includes('.')) {
+    return substConstTypeSpec({ t: 'ref', name: c.expr.name }, callerScope.paramEnv);
+  }
+  throw errWithLoc(`type parameter override requires a type specification`, instLoc);
 }
 
 function elaborateItemsPass1(
@@ -687,12 +1051,13 @@ function elaborateItemsPass1(
   modules: Map<string, Module>,
   out: Design,
   stack: Set<string>,
+  procBlockScopes: WeakMap<Block, LexScope>,
   skipModuleTopParams: boolean,
 ): void {
   const enterGenBlock = (body: GenBody, seg: string): void => {
     const childScope = createScope('gen', flatName(scope.path, seg), scope);
     registerChildScope(scope, seg, childScope);
-    elaborateItemsPass1(body.items, childScope, modules, out, stack, false);
+    elaborateItemsPass1(body.items, childScope, modules, out, stack, procBlockScopes, false);
   };
 
   const elaborateGenIf = (gif: GenIf, idx: number): void => {
@@ -700,8 +1065,6 @@ function elaborateItemsPass1(
     if (evalConstant(gif.cond, scope.paramEnv).bits !== 0n) {
       enterGenBlock(gif.then, gif.then.label ?? `genblk${idx}`);
     } else if (gif.else) {
-      // IEEE 1364-2005 §12.4.2 / §12.4.3: a bare `else if (...)` (no `begin...end`)
-      // belongs to the same conditional generate construct and reuses `idx`.
       if (
         !gif.else.block &&
         gif.else.label === null &&
@@ -722,8 +1085,7 @@ function elaborateItemsPass1(
         break;
 
       case 'generate':
-        // `generate ... endgenerate` is a syntactic region, not a scope level.
-        elaborateItemsPass1(item.items, scope, modules, out, stack, false);
+        elaborateItemsPass1(item.items, scope, modules, out, stack, procBlockScopes, false);
         break;
 
       case 'genif': {
@@ -752,7 +1114,15 @@ function elaborateItemsPass1(
           const iterScope = createScope('gen', flatName(scope.path, seg), scope);
           iterScope.params.set(gname, genvarEntry(v));
           registerChildScope(scope, seg, iterScope);
-          elaborateItemsPass1(item.body.items, iterScope, modules, out, stack, false);
+          elaborateItemsPass1(
+            item.body.items,
+            iterScope,
+            modules,
+            out,
+            stack,
+            procBlockScopes,
+            false,
+          );
           v = constPosition(evalConstant(item.step.expr, iterEnv)) | 0;
         }
         if (!done) throw new Error('generate for exceeds 1024 iterations');
@@ -761,75 +1131,114 @@ function elaborateItemsPass1(
 
       case 'paramdecl': {
         if (!skipModuleTopParams) {
-          for (const p of item.params) {
-            evalParamDefInScope(scope, {
-              name: p.name,
-              value: p.value,
-              overridable: false,
-              range: item.range,
-              signed: item.signed,
-            });
+          if (item.isType && item.typeParams) {
+            for (const tp of item.typeParams) scope.typedefs.set(tp.name, tp.spec);
+          } else {
+            for (const p of item.params) {
+              evalParamDefInScope(scope, {
+                name: p.name,
+                value: p.value,
+                overridable: false,
+                range: item.range,
+                signed: item.signed,
+                dataType: item.dataType,
+              });
+            }
           }
         }
         break;
       }
 
       case 'typedef': {
-        scope.typedefs.set(item.name, item.base);
-        if (!skipModuleTopParams && item.base.t === 'enum') {
-          const enumDefs: ParamDef[] = [];
-          collectEnumDefs(item.base, enumDefs);
-          for (const d of enumDefs) evalParamDefInScope(scope, d);
+        if (!skipModuleTopParams) {
+          scope.typedefs.set(item.name, item.base);
+          if (item.base.t === 'enum') {
+            const enumDefs: ParamDef[] = [];
+            collectEnumDefs(item.base, enumDefs);
+            for (const d of enumDefs) evalParamDefInScope(scope, d);
+          }
         }
         break;
       }
 
       case 'typeddecl': {
-        const ts = findTypedef(scope, item.tname);
-        if (!ts) {
-          throw new Error(
-            `unknown type '${item.tname}' in the declaration of ${item.names.join(', ')}`,
-          );
-        }
-        elaborateDeclPass1(typeToDecl(ts, item.names, item.inits), scope, out);
+        elaborateDeclPass1(
+          {
+            type: 'decl',
+            dir: null,
+            kind: null,
+            tname: item.tname,
+            range: null,
+            names: item.names,
+            inits: item.inits,
+            dims: item.dims,
+            mdims: item.mdims,
+          },
+          scope,
+          out,
+        );
         break;
       }
 
       case 'decl': {
-        if (item.kind === 'enum' && item.enum) {
-          if (!skipModuleTopParams) {
-            const enumDefs: ParamDef[] = [];
-            collectEnumDefs(item.enum, enumDefs);
-            for (const d of enumDefs) evalParamDefInScope(scope, d);
-          }
-          elaborateDeclPass1(typeToDecl(item.enum, item.names, item.inits), scope, out);
-        } else {
-          elaborateDeclPass1(item, scope, out);
+        if (item.kind === 'enum' && item.enum && !skipModuleTopParams) {
+          const enumDefs: ParamDef[] = [];
+          collectEnumDefs(item.enum, enumDefs);
+          for (const d of enumDefs) evalParamDefInScope(scope, d);
         }
+        elaborateDeclPass1(item, scope, out);
         break;
       }
 
       case 'function': {
         const flat = flatName(scope.path, item.name);
         scope.names.set(item.name, { kind: 'fn', flat });
+        const retInfo = item.retType
+          ? resolveTypeSpecInEnv(item.retType, scope.paramEnv)
+          : {
+              ...vectorInScope(scope, item.range),
+              signed: !!item.signed,
+              twoState: false,
+              dims: [],
+            };
+        if (retInfo.width > 1024) throw new Error('signal widths > 1024 are not supported');
         const result = {
-          ...vectorInScope(scope, item.range),
-          ...(item.signed ? { signed: true } : {}),
+          width: retInfo.width,
+          lsb: retInfo.lsb,
+          ...(retInfo.signed ? { signed: true } : {}),
+          ...(retInfo.twoState ? { twoState: true } : {}),
         };
         const locals: Locals = new Map(
-          item.inputs.map((inp) => [
-            inp.name,
-            { ...vectorInScope(scope, inp.range), ...(inp.signed ? { signed: true } : {}) },
-          ]),
+          item.inputs.map((inp) => {
+            const inpInfo = inp.dataType
+              ? resolveTypeSpecInEnv(inp.dataType, scope.paramEnv)
+              : {
+                  ...vectorInScope(scope, inp.range),
+                  signed: !!inp.signed,
+                  twoState: false,
+                };
+            return [
+              inp.name,
+              {
+                width: inpInfo.width,
+                lsb: inpInfo.lsb,
+                ...(inpInfo.signed ? { signed: true } : {}),
+                ...(inpInfo.twoState ? { twoState: true } : {}),
+              },
+            ];
+          }),
         );
         const fn: RtFunction = {
           name: item.name,
+          ...(item.automatic ? { automatic: true } : {}),
           width: result.width,
-          ...(item.signed ? { signed: true } : {}),
+          ...(result.signed ? { signed: true } : {}),
+          ...(result.twoState ? { twoState: true } : {}),
           inputs: [...locals].map(([name, l]) => ({
             name,
             width: l.width,
             ...(l.signed ? { signed: true } : {}),
+            ...(l.twoState ? { twoState: true } : {}),
           })),
           body: { type: 'block', stmts: [] },
         };
@@ -851,18 +1260,47 @@ function elaborateItemsPass1(
         }
         const ports: RtTask['ports'] = [];
         for (const p of item.ports) {
-          const v = vectorInScope(scope, p.range);
-          declareInScope(taskScope, out, p.name, null, 'reg', p.range, v, !!p.signed);
+          const pInfo = p.dataType
+            ? resolveTypeSpecInEnv(p.dataType, scope.paramEnv)
+            : {
+                ...vectorInScope(scope, p.range),
+                signed: !!p.signed,
+                twoState: false,
+                dims: p.range
+                  ? [
+                      {
+                        left:
+                          vectorInScope(scope, p.range).lsb +
+                          vectorInScope(scope, p.range).width -
+                          1,
+                        right: vectorInScope(scope, p.range).lsb,
+                      },
+                    ]
+                  : [{ left: 0, right: 0 }],
+              };
+          declareInScope(
+            taskScope,
+            out,
+            p.name,
+            null,
+            'reg',
+            !!p.range || pInfo.width > 1 || pInfo.lsb !== 0,
+            { width: pInfo.width, lsb: pInfo.lsb },
+            pInfo.signed,
+            pInfo.twoState,
+            pInfo.dims,
+          );
           ports.push({
             dir: p.dir,
             flat: flatName(flat, p.name),
-            width: v.width,
-            ...(p.signed ? { signed: true } : {}),
+            width: pInfo.width,
+            ...(pInfo.signed ? { signed: true } : {}),
           });
         }
         for (const d of item.decls) {
-          elaborateDeclPass1(d, taskScope, out);
+          elaborateBlockLocalItemPass1(d, taskScope, out);
         }
+        scanProcStmtPass1(item.body, taskScope, out, procBlockScopes);
         const task: RtTask = {
           name: item.name,
           ports,
@@ -883,10 +1321,12 @@ function elaborateItemsPass1(
         break;
 
       case 'always':
+        scanProcStmtPass1(item.body, scope, out, procBlockScopes);
         scope.actions.push({ kind: 'always', item });
         break;
 
       case 'initial':
+        scanProcStmtPass1(item.body, scope, out, procBlockScopes);
         scope.actions.push({ kind: 'initial', item });
         break;
 
@@ -894,18 +1334,40 @@ function elaborateItemsPass1(
         const childMod = modules.get(item.mod);
         if (!childMod) throw errWithLoc('unknown module: ' + item.mod, item.loc);
         const childPath = flatName(scope.path, item.inst);
-        const childOverrides = new Map<string, Expr>();
+        const slots = collectOverridableSlots(childMod);
+        const childValOverrides = new Map<string, Expr>();
+        const childTypeOverrides = new Map<string, TypeSpec>();
         item.params.forEach((c: Conn, i: number) => {
-          if (!c.expr) return;
-          childOverrides.set(c.name ?? '#' + i, substConstExpr(c.expr, scope.paramEnv));
+          const slot = c.name ? slots.find((s) => s.name === c.name) : slots[i];
+          if (!slot) {
+            throw errWithLoc(
+              `invalid parameter override ${c.name ? '.' + c.name : '#' + i} on module ${childMod.name}`,
+              item.loc,
+            );
+          }
+          if (slot.isType) {
+            if (!c.typeArg && !c.expr) return;
+            childTypeOverrides.set(slot.name, resolveTypeOverrideInCaller(c, scope, item.loc));
+          } else {
+            if (c.typeArg) {
+              throw errWithLoc(
+                `invalid parameter override ${c.name ? '.' + c.name : '#' + i} on module ${childMod.name}`,
+                item.loc,
+              );
+            }
+            if (!c.expr) return;
+            childValOverrides.set(slot.name, substConstExpr(c.expr, scope.paramEnv));
+          }
         });
         const { scope: childScope, ports } = instantiatePass1(
           childMod,
           childPath,
-          childOverrides,
+          childValOverrides,
+          childTypeOverrides,
           modules,
           out,
           stack,
+          procBlockScopes,
           item.loc,
         );
         if (scope.children.has(item.inst)) {
@@ -923,11 +1385,19 @@ function elaborateItemsPass1(
 type ResolvedRef =
   | { kind: 'local'; flat: string; lsb: number }
   | { kind: 'param'; entry: ParamEntry }
-  | { kind: 'sig'; flat: string; lsb: number }
-  | { kind: 'mem'; flat: string }
+  | { kind: 'sig'; flat: string; lsb: number; dims?: ResolvedDimsInfo }
+  | { kind: 'mem'; flat: string; dims?: ResolvedDimsInfo }
   | { kind: 'fn'; flat: string }
   | { kind: 'task'; flat: string }
-  | { kind: 'mem2d'; flat: string; base0: number; size0: number; base1: number; size1: number };
+  | {
+      kind: 'mem2d';
+      flat: string;
+      base0: number;
+      size0: number;
+      base1: number;
+      size1: number;
+      dims?: ResolvedDimsInfo;
+    };
 
 interface RefLike {
   name: string;
@@ -978,7 +1448,6 @@ function resolveHierarchical(
   const first = prefix[0];
   let target: LexScope | undefined;
 
-  // 1. Walk upward from the referencing lexical scope looking for child scope `first`.
   for (let s: LexScope | null = curScope; s !== null; s = s.lexicalParent) {
     const found = s.children.get(first);
     if (found) {
@@ -987,7 +1456,6 @@ function resolveHierarchical(
     }
   }
 
-  // 2. Otherwise allow module-rooted paths (`enclosingMod.x` or `top.blk.x`).
   if (!target) {
     const encMod = enclosingModuleScope(curScope);
     if (encMod.modName === first) target = encMod;
@@ -1007,41 +1475,79 @@ function resolveHierarchical(
   if (p) return { kind: 'param', entry: p };
   const ent = cur.names.get(leaf);
   if (ent) {
-    return ent.kind === 'sig' ? { ...ent, lsb: cur.lsb.get(leaf) ?? 0 } : ent;
+    const dims = cur.dims.get(leaf);
+    if (ent.kind === 'sig') return { ...ent, lsb: cur.lsb.get(leaf) ?? 0, dims };
+    if (ent.kind === 'mem' || ent.kind === 'mem2d') return { ...ent, dims };
+    return ent;
   }
   throw new Error('unknown hierarchical reference: ' + label);
 }
 
-function elaboratePass2(scope: LexScope, rootScope: LexScope, out: Design): void {
-  const implicitDeclare = (name: string): string => {
-    declareInScope(scope, out, name, null, 'wire', null, SCALAR);
-    return scope.names.get(name)!.flat;
+function elaboratePass2(
+  scope: LexScope,
+  rootScope: LexScope,
+  out: Design,
+  procBlockScopes: WeakMap<Block, LexScope>,
+): void {
+  const implicitDeclare = (curScope: LexScope, name: string): string => {
+    declareInScope(curScope, out, name, null, 'wire', false, SCALAR);
+    return curScope.names.get(name)!.flat;
   };
 
-  const resolve = (ref: RefLike, locals?: Locals): ResolvedRef => {
+  const resolveIn = (curScope: LexScope, ref: RefLike, locals?: Locals): ResolvedRef => {
     if (!ref.path && !ref.name.includes('.')) {
       const local = locals?.get(ref.name);
-      if (local) return { kind: 'local', flat: ref.name, lsb: local.lsb };
-      for (let s: LexScope | null = scope; s !== null; s = s.lexicalParent) {
+      if (local) return { kind: 'local', flat: local.slot ?? ref.name, lsb: local.lsb };
+      for (let s: LexScope | null = curScope; s !== null; s = s.lexicalParent) {
         const p = s.params.get(ref.name);
         if (p) return { kind: 'param', entry: p };
         const ent = s.names.get(ref.name);
-        if (ent) return ent.kind === 'sig' ? { ...ent, lsb: s.lsb.get(ref.name) ?? 0 } : ent;
+        if (ent) {
+          const dims = s.dims.get(ref.name);
+          if (ent.kind === 'sig') return { ...ent, lsb: s.lsb.get(ref.name) ?? 0, dims };
+          if (ent.kind === 'mem' || ent.kind === 'mem2d') return { ...ent, dims };
+          return ent;
+        }
       }
-      return { kind: 'sig', flat: implicitDeclare(ref.name), lsb: 0 };
+      return { kind: 'sig', flat: implicitDeclare(curScope, ref.name), lsb: 0 };
     }
-    const hier = splitHierRef(scope, ref)!;
-    return resolveHierarchical(scope, rootScope, hier.prefix, hier.leaf, hier.label);
+    const hier = splitHierRef(curScope, ref)!;
+    return resolveHierarchical(curScope, rootScope, hier.prefix, hier.leaf, hier.label);
   };
 
-  const resolveFn = (ref: RefLike): { kind: 'fn'; flat: string } => {
-    const hier = splitHierRef(scope, ref);
+  const tryResolveExistingIn = (
+    curScope: LexScope,
+    ref: RefLike,
+    locals?: Locals,
+  ): ResolvedRef | null => {
+    if (!ref.path && !ref.name.includes('.')) {
+      const local = locals?.get(ref.name);
+      if (local) return { kind: 'local', flat: local.slot ?? ref.name, lsb: local.lsb };
+      for (let s: LexScope | null = curScope; s !== null; s = s.lexicalParent) {
+        const p = s.params.get(ref.name);
+        if (p) return { kind: 'param', entry: p };
+        const ent = s.names.get(ref.name);
+        if (ent) {
+          const dims = s.dims.get(ref.name);
+          if (ent.kind === 'sig') return { ...ent, lsb: s.lsb.get(ref.name) ?? 0, dims };
+          if (ent.kind === 'mem' || ent.kind === 'mem2d') return { ...ent, dims };
+          return ent;
+        }
+      }
+      return null;
+    }
+    const hier = splitHierRef(curScope, ref)!;
+    return resolveHierarchical(curScope, rootScope, hier.prefix, hier.leaf, hier.label);
+  };
+
+  const resolveFn = (curScope: LexScope, ref: RefLike): { kind: 'fn'; flat: string } => {
+    const hier = splitHierRef(curScope, ref);
     if (hier) {
-      const r = resolveHierarchical(scope, rootScope, hier.prefix, hier.leaf, hier.label);
+      const r = resolveHierarchical(curScope, rootScope, hier.prefix, hier.leaf, hier.label);
       if (r.kind !== 'fn') throw new Error('unknown function: ' + hier.label);
       return r;
     }
-    for (let s: LexScope | null = scope; s !== null; s = s.lexicalParent) {
+    for (let s: LexScope | null = curScope; s !== null; s = s.lexicalParent) {
       const ent = s.names.get(ref.name);
       if (ent) {
         if (ent.kind !== 'fn') break;
@@ -1052,14 +1558,14 @@ function elaboratePass2(scope: LexScope, rootScope: LexScope, out: Design): void
     throw new Error('unknown function: ' + ref.name);
   };
 
-  const resolveTask = (ref: RefLike): { kind: 'task'; flat: string } => {
-    const hier = splitHierRef(scope, ref);
+  const resolveTask = (curScope: LexScope, ref: RefLike): { kind: 'task'; flat: string } => {
+    const hier = splitHierRef(curScope, ref);
     if (hier) {
-      const r = resolveHierarchical(scope, rootScope, hier.prefix, hier.leaf, hier.label);
+      const r = resolveHierarchical(curScope, rootScope, hier.prefix, hier.leaf, hier.label);
       if (r.kind !== 'task') throw new Error('unknown task: ' + hier.label);
       return r;
     }
-    for (let s: LexScope | null = scope; s !== null; s = s.lexicalParent) {
+    for (let s: LexScope | null = curScope; s !== null; s = s.lexicalParent) {
       const ent = s.names.get(ref.name);
       if (ent) {
         if (ent.kind !== 'task') break;
@@ -1085,13 +1591,22 @@ function elaboratePass2(scope: LexScope, rootScope: LexScope, out: Design): void
     return null;
   };
 
+  const widthCtxFor = (locals?: Locals) => ({
+    design: out,
+    LW: locals && Object.fromEntries([...locals].map(([n, l]) => [l.slot ?? n, l.width])),
+    LS: locals && Object.fromEntries([...locals].map(([n, l]) => [l.slot ?? n, !!l.signed])),
+  });
+
   /** Index `i` of a vector or array dimension whose lowest index is `off`. */
-  const indexAt = (i: Expr, off: number, locals?: Locals, cut = false): Expr => {
-    const idx = cloneExpr(i, locals);
-    const ctx = {
-      design: out,
-      LW: locals && Object.fromEntries([...locals].map(([n, l]) => [n, l.width])),
-    };
+  const indexAt = (
+    curScope: LexScope,
+    i: Expr,
+    off: number,
+    locals?: Locals,
+    cut = false,
+  ): Expr => {
+    const idx = cloneExprIn(curScope, i, locals);
+    const ctx = widthCtxFor(locals);
     const width = () => exprWidth(idx, ctx);
     const signed = () => exprSigned(idx, ctx);
     if (off === 0 && cut && !isConstNode(idx) && (signed() || width() < 32)) {
@@ -1102,6 +1617,7 @@ function elaboratePass2(scope: LexScope, rootScope: LexScope, out: Design): void
   };
 
   const mem2dIndex = (
+    curScope: LexScope,
     r: { base0: number; size1: number; base1: number },
     sels: Select[] | null | undefined,
     locals?: Locals,
@@ -1109,8 +1625,8 @@ function elaboratePass2(scope: LexScope, rootScope: LexScope, out: Design): void
   ): Expr => {
     if (!sels || sels.length !== 2 || sels[0].type !== 'bit' || sels[1].type !== 'bit')
       throw new Error('2D array access requires two scalar indices: ' + name);
-    const off0 = indexAt(sels[0].idx, r.base0, locals, true);
-    const off1 = indexAt(sels[1].idx, r.base1, locals, true);
+    const off0 = indexAt(curScope, sels[0].idx, r.base0, locals, true);
+    const off1 = indexAt(curScope, sels[1].idx, r.base1, locals, true);
     const row: Expr = {
       type: 'bin',
       op: '*',
@@ -1124,28 +1640,107 @@ function elaboratePass2(scope: LexScope, rootScope: LexScope, out: Design): void
     return 'lsb' in r ? r.lsb : 0;
   }
 
-  /** A select, rebased so that the vector's lowest bit is bit 0 (F154). */
-  function cloneSel(sel: Select, lsb0: number, locals?: Locals): any {
-    if (sel.type === 'bit') return { type: 'bit', idx: indexAt(sel.idx, lsb0, locals) };
+  function cloneSelIn(curScope: LexScope, sel: Select, lsb0: number, locals?: Locals): any {
+    if (sel.type === 'bit') return { type: 'bit', idx: indexAt(curScope, sel.idx, lsb0, locals) };
     if (sel.type === 'part') {
-      const msb = indexAt(sel.msb, lsb0, locals);
-      const lsb = indexAt(sel.lsb, lsb0, locals);
+      const msb = indexAt(curScope, sel.msb, lsb0, locals);
+      const lsb = indexAt(curScope, sel.lsb, lsb0, locals);
       if (isConstNode(msb) && isConstNode(lsb) && constPos(msb) < constPos(lsb))
         throw new Error('part-select bounds are reversed');
       return { type: 'part', msb, lsb };
     }
-    // [base +: w] / [base -: w] both become plus-form with a constant width
-    const w = constAt(scope, sel.width);
+    const w = constAt(curScope, sel.width);
     if (!Number.isInteger(w) || w < 1) throw new Error('invalid part-select width: ' + w);
     const off = sel.type === 'plus' ? lsb0 : lsb0 + w - 1;
-    return { type: 'plus', base: indexAt(sel.base, off, locals), width: numNode(w) };
+    return { type: 'plus', base: indexAt(curScope, sel.base, off, locals), width: numNode(w) };
   }
 
-  function cloneExpr(e: Expr, locals?: Locals): RtExpr {
+  function makeSigned32Num(val: number): Expr {
+    return constToNum({
+      bits: BigInt.asUintN(32, BigInt(val)),
+      width: 32,
+      signed: true,
+      sized: true,
+    });
+  }
+
+  function resolveDimsForTarget(curScope: LexScope, arg: Expr, locals?: Locals): ResolvedDimsInfo {
+    if (arg.type === 'id') {
+      const r = tryResolveExistingIn(curScope, arg, locals);
+      if (r) {
+        if (r.kind === 'local') {
+          const loc = locals!.get(arg.name)!;
+          return { dims: [{ left: loc.lsb + loc.width - 1, right: loc.lsb }], unpacked: 0 };
+        }
+        if (r.kind === 'param') {
+          const lsb = r.entry.lsb ?? 0;
+          return { dims: [{ left: lsb + r.entry.c.width - 1, right: lsb }], unpacked: 0 };
+        }
+        if ((r.kind === 'sig' || r.kind === 'mem' || r.kind === 'mem2d') && r.dims) {
+          return r.dims;
+        }
+        if (r.kind === 'sig') {
+          const sig = out.signals.get(r.flat)!;
+          const lsb = sig.lsb ?? 0;
+          return { dims: [{ left: lsb + sig.width - 1, right: lsb }], unpacked: 0 };
+        }
+      }
+      if (!arg.path && !arg.name.includes('.')) {
+        const tInfo = curScope.paramEnv.resolveType?.(arg.name) ?? builtinTypeInfo(arg.name);
+        if (tInfo) return { dims: tInfo.dims, unpacked: 0 };
+      }
+    }
+    const cloned = cloneExprIn(curScope, arg, locals);
+    const w = exprWidth(cloned, widthCtxFor(locals));
+    return { dims: [{ left: w - 1, right: 0 }], unpacked: 0 };
+  }
+
+  function evalBitsInScope(
+    curScope: LexScope,
+    e: Extract<Expr, { type: 'sys' }>,
+    locals?: Locals,
+  ): number {
+    if (e.typeArg) {
+      return resolveTypeSpecInEnv(e.typeArg, curScope.paramEnv).width;
+    }
+    if (!e.args || e.args.length !== 1) throw new Error('$bits expects 1 argument');
+    const info = resolveDimsForTarget(curScope, e.args[0], locals);
+    return info.dims.reduce((acc, d) => acc * (Math.abs(d.left - d.right) + 1), 1);
+  }
+
+  function evalArrayQueryInScope(
+    curScope: LexScope,
+    e: Extract<Expr, { type: 'sys' }>,
+    locals?: Locals,
+  ): number {
+    if (!e.args || e.args.length < 1 || e.args.length > 2) {
+      throw new Error(`$${e.name} expects 1 or 2 arguments`);
+    }
+    const dim = e.args.length === 2 ? constAt(curScope, e.args[1]) : 1;
+    const info = resolveDimsForTarget(curScope, e.args[0], locals);
+    return evalArrayQueryFromDims(e.name, info, dim);
+  }
+
+  function cloneExprIn(curScope: LexScope, e: Expr, locals?: Locals): RtExpr {
     switch (e.type) {
+      case 'str':
+        return strToNum(e.value);
+      case 'cast': {
+        const ct = resolveCastTargetInEnv(e.target, curScope.paramEnv);
+        if (ct.width > 1024) throw new Error('signal widths > 1024 are not supported');
+        return scrub({
+          type: 'cast',
+          target: {
+            kind: 'resolved',
+            width: ct.width,
+            signed: ct.signed,
+            twoState: ct.twoState,
+            ...(ct.widthCast ? { widthCast: true } : {}),
+          },
+          expr: cloneExprIn(curScope, e.expr, locals) as Expr,
+        });
+      }
       case 'num':
-        // Fresh node per use: instances evaluate literals in their own
-        // contexts, and the evaluator caches context on the node (F10).
         return {
           type: 'num',
           width: e.width,
@@ -1164,18 +1759,18 @@ function elaboratePass2(scope: LexScope, rootScope: LexScope, out: Design): void
           ...(e.wideZ ? { wideZ: e.wideZ } : {}),
         };
       case 'id': {
-        const r = resolve(e, locals);
+        const r = resolveIn(curScope, e, locals);
         if (r.kind === 'param') return constToNum(r.entry.c);
         if (r.kind === 'mem' || r.kind === 'mem2d')
           throw new Error('memory used without an index: ' + e.name);
         return { type: 'id', name: r.flat };
       }
       case 'sel': {
-        const r = resolve(e, locals);
+        const r = resolveIn(curScope, e, locals);
         if (r.kind === 'param') {
           if (e.sels) throw new Error(`too many selects on ${e.name}`);
           try {
-            const env = overlayEnv(scope.paramEnv, '__hier_param__', r.entry);
+            const env = overlayEnv(curScope.paramEnv, '__hier_param__', r.entry);
             return constToNum(
               evalConstant({ type: 'sel', name: '__hier_param__', sel: e.sel }, env),
             );
@@ -1193,7 +1788,7 @@ function elaboratePass2(scope: LexScope, rootScope: LexScope, out: Design): void
           return {
             type: 'memread',
             name: r.flat,
-            idx: mem2dIndex(r, e.sels, locals, e.name),
+            idx: mem2dIndex(curScope, r, e.sels, locals, e.name),
           };
         }
         if (e.sels)
@@ -1205,55 +1800,81 @@ function elaboratePass2(scope: LexScope, rootScope: LexScope, out: Design): void
         if (r.kind === 'mem') {
           if (e.sel.type !== 'bit')
             throw new Error('part-select on memory is not supported: ' + e.name);
-          return { type: 'memread', name: r.flat, idx: cloneExpr(e.sel.idx, locals) };
+          return { type: 'memread', name: r.flat, idx: cloneExprIn(curScope, e.sel.idx, locals) };
         }
-        return { type: 'sel', name: r.flat, sel: cloneSel(e.sel, lsbOf(r), locals) };
+        return { type: 'sel', name: r.flat, sel: cloneSelIn(curScope, e.sel, lsbOf(r), locals) };
       }
       case 'un':
-        return scrub({ ...e, e: cloneExpr(e.e, locals) as Expr });
+        return scrub({ ...e, e: cloneExprIn(curScope, e.e, locals) as Expr });
       case 'bin':
         return scrub({
           ...e,
-          l: cloneExpr(e.l, locals) as Expr,
-          r: cloneExpr(e.r, locals) as Expr,
+          l: cloneExprIn(curScope, e.l, locals) as Expr,
+          r: cloneExprIn(curScope, e.r, locals) as Expr,
         });
       case 'cond':
         return scrub({
           ...e,
-          c: cloneExpr(e.c, locals) as Expr,
-          t: cloneExpr(e.t, locals) as Expr,
-          f: cloneExpr(e.f, locals) as Expr,
+          c: cloneExprIn(curScope, e.c, locals) as Expr,
+          t: cloneExprIn(curScope, e.t, locals) as Expr,
+          f: cloneExprIn(curScope, e.f, locals) as Expr,
         });
       case 'concat':
-        return scrub({ ...e, parts: e.parts.map((p) => cloneExpr(p, locals) as Expr) });
+        return scrub({ ...e, parts: e.parts.map((p) => cloneExprIn(curScope, p, locals) as Expr) });
       case 'repl': {
-        const count = constAt(scope, e.count);
+        const count = constAt(curScope, e.count);
         if (!Number.isInteger(count) || count < 1 || count > 1024)
           throw new Error('invalid replication count: ' + count);
-        const inner = e.parts.map((p) => cloneExpr(p, locals) as Expr);
+        const inner = e.parts.map((p) => cloneExprIn(curScope, p, locals) as Expr);
         const parts: Expr[] = [];
         for (let i = 0; i < count; i++) parts.push(...inner);
         return { type: 'concat', parts };
       }
       case 'call': {
-        const fnEnt = resolveFn(e);
+        const fnEnt = resolveFn(curScope, e);
         return scrub({
           type: 'call',
           name: fnEnt.flat,
-          args: e.args.map((a) => cloneExpr(a, locals) as Expr),
+          args: e.args.map((a) => cloneExprIn(curScope, a, locals) as Expr),
         });
       }
-      case 'sys':
-        return e.args ? scrub({ ...e, args: e.args.map((a) => cloneExpr(a, locals) as Expr) }) : e;
+      case 'sys': {
+        if (e.name === 'bits') {
+          return makeSigned32Num(evalBitsInScope(curScope, e, locals));
+        }
+        if (ARRAY_QUERY_FNS.has(e.name)) {
+          return makeSigned32Num(evalArrayQueryInScope(curScope, e, locals));
+        }
+        if (e.name === 'sformatf') {
+          return scrub({
+            type: 'sys',
+            name: 'sformatf',
+            args: (e.args ?? []).map((a, idx) =>
+              idx === 0 && a.type === 'str' ? a : (cloneExprIn(curScope, a, locals) as Expr),
+            ),
+          });
+        }
+        const clonedArgs = e.args?.map((a) => cloneExprIn(curScope, a, locals) as Expr);
+        if (e.name === 'clog2' && clonedArgs?.length === 1 && isPure2StateConst(clonedArgs[0])) {
+          return constToNum(
+            evalConstant({ type: 'sys', name: 'clog2', args: clonedArgs }, new Map(), SIZED),
+          );
+        }
+        return clonedArgs ? scrub({ ...e, args: clonedArgs }) : e;
+      }
     }
     throw new Error('cannot elaborate expression: ' + (e as { type?: string })?.type);
   }
 
-  function cloneLValue(lv: LValue, locals?: Locals): RtLValue {
+  function cloneLValueIn(curScope: LexScope, lv: LValue, locals?: Locals): RtLValue {
     if (lv.parts) {
-      return { name: '', sel: null, parts: lv.parts.map((p) => cloneLValue(p, locals)) };
+      return {
+        name: '',
+        sel: null,
+        parts: lv.parts.map((p) => cloneLValueIn(curScope, p, locals)),
+      };
     }
-    const r = resolve(lv, locals);
+    const r = resolveIn(curScope, lv, locals);
     if (r.kind === 'param') throw new Error('assignment to parameter: ' + lv.name);
     if (r.kind === 'fn' || r.kind === 'task') {
       throw new Error(`assignment to ${r.kind}: ${lv.name}`);
@@ -1261,7 +1882,7 @@ function elaboratePass2(scope: LexScope, rootScope: LexScope, out: Design): void
     if (r.kind === 'mem2d') {
       return {
         name: r.flat,
-        sel: { type: 'bit', idx: mem2dIndex(r, lv.sels, locals, lv.name) },
+        sel: { type: 'bit', idx: mem2dIndex(curScope, r, lv.sels, locals, lv.name) },
         mem: true,
       };
     }
@@ -1276,62 +1897,206 @@ function elaboratePass2(scope: LexScope, rootScope: LexScope, out: Design): void
         throw new Error('memory writes need a word index: ' + lv.name);
       return {
         name: r.flat,
-        sel: { type: 'bit', idx: cloneExpr(lv.sel.idx, locals) as Expr },
+        sel: { type: 'bit', idx: cloneExprIn(curScope, lv.sel.idx, locals) as Expr },
         mem: true,
       };
     }
     if (!lv.sel) return { name: r.flat, sel: null };
-    return { name: r.flat, sel: cloneSel(lv.sel, lsbOf(r), locals) };
+    return { name: r.flat, sel: cloneSelIn(curScope, lv.sel, lsbOf(r), locals) };
   }
 
-  function cloneStmt(s: Stmt, locals?: Locals): RtStmt {
+  function elaborateFnBlockDecls(
+    curScope: LexScope,
+    decls: BlockDeclItem[],
+    baseLocals: Locals,
+    fn: RtFunction,
+  ): { scope: LexScope; locals: Locals; initStmts: RtStmt[] } {
+    const fnBlkScope = createScope('gen', curScope.path, curScope);
+    const nextLocals: Locals = new Map(baseLocals);
+    const initStmts: RtStmt[] = [];
+    let counter = fn.locals?.length ?? 0;
+
+    const addLocalDecl = (d: Decl): void => {
+      if (d.kind === 'enum' && d.enum) {
+        const enumDefs: ParamDef[] = [];
+        collectEnumDefs(d.enum, enumDefs);
+        for (const ed of enumDefs) evalParamDefInScope(fnBlkScope, ed);
+      }
+      const info = resolveBaseInfoForDecl(
+        fnBlkScope,
+        {
+          kind: d.kind,
+          tname: d.tname,
+          signed: d.signed,
+          range: d.range,
+          enumSpec: d.enum,
+        },
+        d.names,
+      );
+      d.names.forEach((n, idx) => {
+        if (d.dims?.[idx] || d.mdims?.[idx]) {
+          throw new Error(`unpacked array '${n}' inside function is not supported`);
+        }
+        const taken = new Set<string>([
+          fn.name,
+          ...fn.inputs.map((i) => i.name),
+          ...(fn.locals?.map((l) => l.name) ?? []),
+        ]);
+        const slotName = taken.has(n) ? `${n}$${++counter}` : n;
+        nextLocals.set(n, {
+          ...(slotName !== n ? { slot: slotName } : {}),
+          width: info.width,
+          lsb: info.lsb,
+          ...(info.signed ? { signed: true } : {}),
+          ...(info.twoState ? { twoState: true } : {}),
+        });
+        if (!fn.locals) fn.locals = [];
+        fn.locals.push({
+          name: slotName,
+          width: info.width,
+          ...(info.signed ? { signed: true } : {}),
+          ...(info.twoState ? { twoState: true } : {}),
+          ...(!fn.automatic ? { static: true } : {}),
+        });
+        fnBlkScope.dims.set(n, { dims: info.dims, unpacked: 0 });
+      });
+      for (const di of d.inits ?? []) {
+        if (di.init) {
+          const initExpr = cloneExprIn(fnBlkScope, di.init, nextLocals) as Expr;
+          const slot = nextLocals.get(di.name)?.slot ?? di.name;
+          if (fn.automatic) {
+            initStmts.push({
+              type: 'ba',
+              lv: { name: slot, sel: null },
+              expr: initExpr,
+              loc: {
+                start: { offset: 0, line: 1, column: 1 },
+                end: { offset: 0, line: 1, column: 1 },
+              },
+            });
+          } else {
+            const targetMeta = fn.locals?.find((l) => l.name === slot);
+            if (targetMeta) targetMeta.init = initExpr;
+          }
+        }
+      }
+    };
+
+    for (const item of decls) {
+      switch (item.type) {
+        case 'paramdecl':
+          if (item.isType && item.typeParams) {
+            for (const tp of item.typeParams) fnBlkScope.typedefs.set(tp.name, tp.spec);
+          } else {
+            for (const p of item.params) {
+              evalParamDefInScope(fnBlkScope, {
+                name: p.name,
+                value: p.value,
+                overridable: false,
+                range: item.range,
+                signed: item.signed,
+                dataType: item.dataType,
+              });
+            }
+          }
+          break;
+        case 'typedef':
+          fnBlkScope.typedefs.set(item.name, item.base);
+          if (item.base.t === 'enum') {
+            const enumDefs: ParamDef[] = [];
+            collectEnumDefs(item.base, enumDefs);
+            for (const ed of enumDefs) evalParamDefInScope(fnBlkScope, ed);
+          }
+          break;
+        case 'typeddecl':
+          addLocalDecl({
+            type: 'decl',
+            dir: null,
+            kind: null,
+            tname: item.tname,
+            range: null,
+            names: item.names,
+            inits: item.inits,
+            dims: item.dims,
+            mdims: item.mdims,
+          });
+          break;
+        case 'decl':
+          addLocalDecl(item);
+          break;
+      }
+    }
+    return { scope: fnBlkScope, locals: nextLocals, initStmts };
+  }
+
+  function cloneStmtIn(
+    curScope: LexScope,
+    s: Stmt,
+    locals?: Locals,
+    activeFn?: RtFunction,
+  ): RtStmt {
     switch (s.type) {
-      case 'block':
-        return { ...s, stmts: s.stmts.map((st) => cloneStmt(st, locals)) };
+      case 'block': {
+        if (locals && activeFn && s.decls && s.decls.length > 0) {
+          const sub = elaborateFnBlockDecls(curScope, s.decls, locals, activeFn);
+          return {
+            type: 'block',
+            stmts: [
+              ...sub.initStmts,
+              ...s.stmts.map((st) => cloneStmtIn(sub.scope, st, sub.locals, activeFn)),
+            ],
+          };
+        }
+        const blkScope = !locals ? (procBlockScopes.get(s) ?? curScope) : curScope;
+        return {
+          type: 'block',
+          stmts: s.stmts.map((st) => cloneStmtIn(blkScope, st, locals, activeFn)),
+        };
+      }
       case 'if':
         return {
           ...s,
-          cond: cloneExpr(s.cond, locals) as Expr,
-          then: cloneStmt(s.then, locals),
-          else: s.else ? cloneStmt(s.else, locals) : null,
+          cond: cloneExprIn(curScope, s.cond, locals) as Expr,
+          then: cloneStmtIn(curScope, s.then, locals, activeFn),
+          else: s.else ? cloneStmtIn(curScope, s.else, locals, activeFn) : null,
         };
       case 'case':
         return {
           ...s,
-          subject: cloneExpr(s.subject, locals) as Expr,
+          subject: cloneExprIn(curScope, s.subject, locals) as Expr,
           items: s.items.map((it) => ({
-            exprs: it.exprs ? it.exprs.map((e) => cloneExpr(e, locals) as Expr) : null,
-            body: cloneStmt(it.body, locals),
+            exprs: it.exprs ? it.exprs.map((e) => cloneExprIn(curScope, e, locals) as Expr) : null,
+            body: cloneStmtIn(curScope, it.body, locals, activeFn),
           })),
         };
       case 'for':
         return {
           ...s,
           init: {
-            lv: cloneLValue(s.init.lv, locals) as never,
-            expr: cloneExpr(s.init.expr, locals) as Expr,
+            lv: cloneLValueIn(curScope, s.init.lv, locals) as never,
+            expr: cloneExprIn(curScope, s.init.expr, locals) as Expr,
           },
-          cond: cloneExpr(s.cond, locals) as Expr,
+          cond: cloneExprIn(curScope, s.cond, locals) as Expr,
           step: {
-            lv: cloneLValue(s.step.lv, locals) as never,
-            expr: cloneExpr(s.step.expr, locals) as Expr,
+            lv: cloneLValueIn(curScope, s.step.lv, locals) as never,
+            expr: cloneExprIn(curScope, s.step.expr, locals) as Expr,
           },
-          body: cloneStmt(s.body, locals),
+          body: cloneStmtIn(curScope, s.body, locals, activeFn),
         };
       case 'while':
         return {
           ...s,
-          cond: cloneExpr(s.cond, locals) as Expr,
-          body: cloneStmt(s.body, locals),
+          cond: cloneExprIn(curScope, s.cond, locals) as Expr,
+          body: cloneStmtIn(curScope, s.body, locals, activeFn),
         };
       case 'repeat':
         return {
           ...s,
-          count: cloneExpr(s.count, locals) as Expr,
-          body: cloneStmt(s.body, locals),
+          count: cloneExprIn(curScope, s.count, locals) as Expr,
+          body: cloneStmtIn(curScope, s.body, locals, activeFn),
         };
       case 'taskcall': {
-        const t = resolveTask({ name: s.name, path: s.path });
+        const t = resolveTask(curScope, { name: s.name, path: s.path });
         const task = out.tasks?.get(t.flat);
         if (!task) throw new Error('unknown task: ' + s.name);
         if (s.args.length !== task.ports.length) {
@@ -1345,15 +2110,15 @@ function elaboratePass2(scope: LexScope, rootScope: LexScope, out: Design): void
           const p = task.ports[i];
           const a = s.args[i];
           if (p.dir === 'input') {
-            args.push(cloneExpr(a, locals) as Expr);
+            args.push(cloneExprIn(curScope, a, locals) as Expr);
             outLvs.push(null);
           } else {
             const lv = exprToLValue(a);
             if (!lv) {
               throw new Error(`task ${s.name} ${p.dir} argument #${i + 1} must be an lvalue`);
             }
-            args.push(p.dir === 'inout' ? (cloneExpr(a, locals) as Expr) : numNode(0));
-            outLvs.push(cloneLValue(lv, locals));
+            args.push(p.dir === 'inout' ? (cloneExprIn(curScope, a, locals) as Expr) : numNode(0));
+            outLvs.push(cloneLValueIn(curScope, lv, locals));
           }
         }
         return { ...s, name: t.flat, path: undefined, args, outLvs } as TaskCall & {
@@ -1361,25 +2126,27 @@ function elaboratePass2(scope: LexScope, rootScope: LexScope, out: Design): void
         };
       }
       case 'delay':
-        return { ...s, stmt: s.stmt ? cloneStmt(s.stmt, locals) : null };
+        return { ...s, stmt: s.stmt ? cloneStmtIn(curScope, s.stmt, locals, activeFn) : null };
       case 'syscall':
         return {
           ...s,
           args: s.args.map((a) => {
-            if ((a as Str).type === 'str') return a;
+            if ((a as Str).type === 'str') {
+              return a;
+            }
             if ((s.name === 'readmemh' || s.name === 'readmemb') && (a as Expr).type === 'id') {
-              const r = resolve(a as Extract<Expr, { type: 'id' }>, locals);
+              const r = resolveIn(curScope, a as Extract<Expr, { type: 'id' }>, locals);
               if (r.kind === 'mem' || r.kind === 'mem2d') return { type: 'id', name: r.flat };
             }
-            return cloneExpr(a as Expr, locals) as Expr;
+            return cloneExprIn(curScope, a as Expr, locals) as Expr;
           }),
         };
       case 'nba':
       case 'ba':
         return {
           ...s,
-          lv: cloneLValue(s.lv, locals) as never,
-          expr: cloneExpr(s.expr, locals) as Expr,
+          lv: cloneLValueIn(curScope, s.lv, locals) as never,
+          expr: cloneExprIn(curScope, s.expr, locals) as Expr,
         };
     }
     throw new Error('cannot elaborate statement: ' + (s as { type?: string })?.type);
@@ -1390,7 +2157,7 @@ function elaboratePass2(scope: LexScope, rootScope: LexScope, out: Design): void
     sig: string;
     bit?: number;
   } {
-    const r = resolve({ name: s.sig, path: s.path });
+    const r = resolveIn(scope, { name: s.sig, path: s.path });
     if (
       r.kind === 'param' ||
       r.kind === 'mem' ||
@@ -1455,7 +2222,7 @@ function elaboratePass2(scope: LexScope, rootScope: LexScope, out: Design): void
     for (const { port, expr } of pairs) {
       if (!expr) continue;
       if (port.dir === 'inout') {
-        const cloned = cloneExpr(expr);
+        const cloned = cloneExprIn(scope, expr);
         if (cloned.type !== 'id')
           throw new Error(`inout port .${port.name} must connect to a plain signal`);
         const parent = out.signals.get(cloned.name)!;
@@ -1467,7 +2234,7 @@ function elaboratePass2(scope: LexScope, rootScope: LexScope, out: Design): void
         out.aliases.set(port.flat, parent.name);
         continue;
       }
-      const cloned = cloneExpr(expr);
+      const cloned = cloneExprIn(scope, expr);
       if (port.dir === 'input') {
         out.assigns.push({ lv: { name: port.flat, sel: null }, expr: cloned });
       } else {
@@ -1491,9 +2258,9 @@ function elaboratePass2(scope: LexScope, rootScope: LexScope, out: Design): void
   // Elaborate function and task bodies in this scope first, then remaining items and child scopes.
   for (const act of scope.actions) {
     if (act.kind === 'fnBody') {
-      act.fn.body = cloneStmt(act.body, act.locals);
+      act.fn.body = cloneStmtIn(scope, act.body, act.locals, act.fn);
     } else if (act.kind === 'taskBody') {
-      act.task.body = cloneStmt(act.body);
+      act.task.body = cloneStmtIn(scope, act.body);
     }
   }
 
@@ -1504,12 +2271,12 @@ function elaboratePass2(scope: LexScope, rootScope: LexScope, out: Design): void
         break;
       case 'gate': {
         const g = act.item;
-        const ins = g.ins.map((e) => cloneExpr(e));
+        const ins = g.ins.map((e) => cloneExprIn(scope, e));
         if (g.gate === 'buf' || g.gate === 'not') {
           const expr: RtExpr =
             g.gate === 'buf' ? ins[0] : ({ type: 'un', op: '~', e: ins[0] } as RtExpr);
           for (const outLv of g.outs) {
-            out.assigns.push({ lv: cloneLValue(outLv), expr });
+            out.assigns.push({ lv: cloneLValueIn(scope, outLv), expr });
           }
         } else {
           const op =
@@ -1525,22 +2292,22 @@ function elaboratePass2(scope: LexScope, rootScope: LexScope, out: Design): void
           if (g.gate === 'nand' || g.gate === 'nor' || g.gate === 'xnor') {
             expr = { type: 'un', op: '~', e: expr } as RtExpr;
           }
-          out.assigns.push({ lv: cloneLValue(g.outs[0]), expr });
+          out.assigns.push({ lv: cloneLValueIn(scope, g.outs[0]), expr });
         }
         break;
       }
       case 'declInit': {
         const ent = scope.names.get(act.name)!;
-        const a = { lv: { name: ent.flat, sel: null }, expr: cloneExpr(act.expr) };
-        (act.declKind === null || act.declKind === 'wire' ? out.assigns : out.inits).push(a);
+        const a = { lv: { name: ent.flat, sel: null }, expr: cloneExprIn(scope, act.expr) };
+        (act.isWire ? out.assigns : out.inits).push(a);
         break;
       }
       case 'assign':
-        out.assigns.push({ lv: cloneLValue(act.lv), expr: cloneExpr(act.expr) });
+        out.assigns.push({ lv: cloneLValueIn(scope, act.lv), expr: cloneExprIn(scope, act.expr) });
         break;
       case 'always': {
         const item = act.item;
-        const body = cloneStmt(item.body);
+        const body = cloneStmtIn(scope, item.body);
         if (item.sens === null) {
           if (!hasNonzeroDelay(body))
             throw new Error('free-running always must contain a nonzero # delay');
@@ -1562,13 +2329,13 @@ function elaboratePass2(scope: LexScope, rootScope: LexScope, out: Design): void
         break;
       }
       case 'initial':
-        out.processes.push({ kind: 'initial', sens: [], body: cloneStmt(act.item.body) });
+        out.processes.push({ kind: 'initial', sens: [], body: cloneStmtIn(scope, act.item.body) });
         break;
       case 'conn':
         connect(act.conns, act.ports, act.instName);
         break;
       case 'child':
-        elaboratePass2(act.scope, rootScope, out);
+        elaboratePass2(act.scope, rootScope, out, procBlockScopes);
         break;
     }
   }
@@ -1619,6 +2386,9 @@ export function collectReads(
         into.add(e.name);
         walkExpr((e as { idx: RtExpr }).idx, locals);
         return;
+      case 'cast':
+        walkExpr(e.expr, locals);
+        return;
       case 'un':
         walkExpr(e.e, locals);
         return;
@@ -1640,7 +2410,14 @@ export function collectReads(
           seenFns.add(e.name);
           const fn = design.functions.get(e.name);
           if (fn) {
-            const fnLocals = new Set([fn.name, ...fn.inputs.map((i) => i.name)]);
+            const fnLocals = new Set([
+              fn.name,
+              ...fn.inputs.map((i) => i.name),
+              ...(fn.locals?.map((l) => l.name) ?? []),
+            ]);
+            for (const l of fn.locals ?? []) {
+              if (l.init) walkExpr(l.init, fnLocals);
+            }
             walkStmt(fn.body, fnLocals);
           }
         }

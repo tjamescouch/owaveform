@@ -1,10 +1,10 @@
 /*
  * Single constant value representation and elaboration-time evaluator (D24,
- * Phase 1).
+ * Phase 1 + SystemVerilog extensions).
  *
  * Every constant carries `{ bits, width, signed, sized }` on BigInt throughout.
  * Sizing follows the five-level monotonic mode rule observed in Icarus Verilog
- * default mode (`-g2005-sv`):
+ * default mode (`-g2005-sv` / `-g2012`):
  *
  *   SIZED (0) < UNSIZED (1) < EXPAND (2) < LOSSLESS (3) < UPSIZE (4)
  *
@@ -12,7 +12,16 @@
  * expression types are switched exhaustively (`never`), and unsupported nodes
  * or operators throw by name.
  */
-import type { Expr, Num, Select } from '@owaveform/grammar';
+import type {
+  Cast,
+  CastTarget,
+  Expr,
+  IntKind,
+  NetKind,
+  Num,
+  Select,
+  TypeSpec,
+} from '@owaveform/grammar';
 import {
   evalArithBit2,
   evalCmp2,
@@ -54,12 +63,93 @@ export interface ParamEntry {
   lsb: number | null;
 }
 
-export type ConstEnv = ReadonlyMap<string, Constant | ParamEntry>;
+export interface DimBounds {
+  left: number;
+  right: number;
+}
+
+export interface ResolvedTypeInfo {
+  width: number;
+  lsb: number;
+  signed: boolean;
+  twoState: boolean;
+  dims: DimBounds[];
+}
+
+export interface ResolvedDimsInfo {
+  dims: DimBounds[];
+  unpacked: number;
+}
+
+export interface ConstEnvHooks {
+  resolveType?: (name: string) => ResolvedTypeInfo | undefined;
+  resolveDims?: (name: string) => ResolvedDimsInfo | undefined;
+}
+
+export type ConstEnv = ReadonlyMap<string, Constant | ParamEntry> & ConstEnvHooks;
 
 const MAX_CONST_WIDTH = 65_536;
 
 export function maskConst(w: number): bigint {
   return w <= 0 ? 0n : (1n << BigInt(w)) - 1n;
+}
+
+export function clog2BigInt(v: bigint): number {
+  if (v <= 1n) return 0;
+  return (v - 1n).toString(2).length;
+}
+
+export function intKindProps(kind: IntKind): { width: number; twoState: boolean } {
+  switch (kind) {
+    case 'byte':
+      return { width: 8, twoState: true };
+    case 'shortint':
+      return { width: 16, twoState: true };
+    case 'int':
+      return { width: 32, twoState: true };
+    case 'longint':
+      return { width: 64, twoState: true };
+    case 'integer':
+      return { width: 32, twoState: false };
+  }
+}
+
+export function builtinTypeInfo(name: string): ResolvedTypeInfo | undefined {
+  switch (name) {
+    case 'byte':
+      return { width: 8, lsb: 0, signed: true, twoState: true, dims: [{ left: 7, right: 0 }] };
+    case 'shortint':
+      return { width: 16, lsb: 0, signed: true, twoState: true, dims: [{ left: 15, right: 0 }] };
+    case 'int':
+      return { width: 32, lsb: 0, signed: true, twoState: true, dims: [{ left: 31, right: 0 }] };
+    case 'longint':
+      return { width: 64, lsb: 0, signed: true, twoState: true, dims: [{ left: 63, right: 0 }] };
+    case 'integer':
+      return { width: 32, lsb: 0, signed: true, twoState: false, dims: [{ left: 31, right: 0 }] };
+    case 'bit':
+      return { width: 1, lsb: 0, signed: false, twoState: true, dims: [{ left: 0, right: 0 }] };
+    case 'logic':
+    case 'reg':
+    case 'wire':
+      return { width: 1, lsb: 0, signed: false, twoState: false, dims: [{ left: 0, right: 0 }] };
+    default:
+      return undefined;
+  }
+}
+
+/** Materialize a Verilog string literal into an unsigned packed ASCII `Num` literal. */
+export function strToNum(value: string): Num {
+  const width = Math.max(8, value.length * 8);
+  let bits = 0n;
+  for (let i = 0; i < value.length; i++) {
+    bits = (bits << 8n) | BigInt(value.charCodeAt(i) & 0xff);
+  }
+  return {
+    type: 'num',
+    width,
+    value: Number(bits & 0xffffffffn) >>> 0,
+    ...(width > 32 ? { wideWords: bigIntToWords(bits, width) } : {}),
+  };
 }
 
 export function constSignedValue(c: Pick<Constant, 'bits' | 'width' | 'signed'>): bigint {
@@ -197,6 +287,16 @@ export function constToNum(c: Constant): Num {
 
 const REDUCTION_OR_NOT = new Set(['!', '&', '|', '^', '~&', '~|', '~^', '^~']);
 const CMP_OPS = new Set(['==', '!=', '===', '!==', '<', '>', '<=', '>=']);
+const ARRAY_QUERY_FNS = new Set([
+  'left',
+  'right',
+  'low',
+  'high',
+  'increment',
+  'size',
+  'dimensions',
+  'unpacked_dimensions',
+]);
 
 export interface ConstSize {
   width: number;
@@ -209,6 +309,210 @@ function checkWidth(w: number, desc: string): number {
     throw new Error(`constant width out of range (${w}) in ${desc}`);
   }
   return w;
+}
+
+export function resolveTypeSpecInEnv(spec: TypeSpec, env: ConstEnv): ResolvedTypeInfo {
+  if (spec.t === 'enum') {
+    if (!spec.base) {
+      return { width: 32, lsb: 0, signed: true, twoState: true, dims: [{ left: 31, right: 0 }] };
+    }
+    return resolveKindAndRange(spec.base.kind, spec.base.signed, spec.base.range, env);
+  }
+  if (spec.t === 'net') {
+    return resolveKindAndRange(spec.kind, spec.signed, spec.range, env);
+  }
+  const base = env.resolveType?.(spec.name) ?? builtinTypeInfo(spec.name);
+  if (!base) throw new Error(`unknown type '${spec.name}'`);
+  if (!spec.range) return base;
+  const msb = constPosition(evalConstant(spec.range.msb, env));
+  const lsb = constPosition(evalConstant(spec.range.lsb, env));
+  const count = checkWidth(msb - lsb + 1, `range on type ${spec.name}`);
+  return {
+    width: checkWidth(base.width * count, `packed range on type ${spec.name}`),
+    lsb: 0,
+    signed: false,
+    twoState: base.twoState,
+    dims: [{ left: msb, right: lsb }, ...base.dims],
+  };
+}
+
+function resolveKindAndRange(
+  kind: NetKind | IntKind,
+  signed: boolean,
+  range: { msb: Expr; lsb: Expr } | null,
+  env: ConstEnv,
+): ResolvedTypeInfo {
+  if (
+    kind === 'byte' ||
+    kind === 'shortint' ||
+    kind === 'int' ||
+    kind === 'longint' ||
+    kind === 'integer'
+  ) {
+    const p = intKindProps(kind);
+    return {
+      width: p.width,
+      lsb: 0,
+      signed,
+      twoState: p.twoState,
+      dims: [{ left: p.width - 1, right: 0 }],
+    };
+  }
+  const twoState = kind === 'bit';
+  if (!range) {
+    return { width: 1, lsb: 0, signed, twoState, dims: [{ left: 0, right: 0 }] };
+  }
+  const msb = constPosition(evalConstant(range.msb, env));
+  const lsb = constPosition(evalConstant(range.lsb, env));
+  const width = checkWidth(msb - lsb + 1, `type ${kind}`);
+  return {
+    width,
+    lsb,
+    signed,
+    twoState,
+    dims: [{ left: msb, right: lsb }],
+  };
+}
+
+export function resolveCastTargetInEnv(
+  target: CastTarget,
+  env: ConstEnv,
+): { width: number; signed: boolean; twoState: boolean; widthCast: boolean } {
+  switch (target.kind) {
+    case 'resolved':
+      return {
+        width: checkWidth(target.width, 'cast'),
+        signed: target.signed,
+        twoState: target.twoState,
+        widthCast: !!target.widthCast,
+      };
+    case 'type': {
+      const info = resolveTypeSpecInEnv(target.spec, env);
+      return { width: info.width, signed: info.signed, twoState: info.twoState, widthCast: false };
+    }
+    case 'id': {
+      const byScope = env.resolveType?.(target.name);
+      if (byScope) {
+        return {
+          width: byScope.width,
+          signed: byScope.signed,
+          twoState: byScope.twoState,
+          widthCast: false,
+        };
+      }
+      if (!env.has(target.name)) {
+        const builtin = builtinTypeInfo(target.name);
+        if (builtin) {
+          return {
+            width: builtin.width,
+            signed: builtin.signed,
+            twoState: builtin.twoState,
+            widthCast: false,
+          };
+        }
+      }
+      const w = constPosition(evalConstant({ type: 'id', name: target.name }, env));
+      return {
+        width: checkWidth(w, `width cast ${target.name}'`),
+        signed: false,
+        twoState: false,
+        widthCast: true,
+      };
+    }
+    case 'expr': {
+      const w = constPosition(evalConstant(target.expr, env));
+      return {
+        width: checkWidth(w, 'width cast'),
+        signed: false,
+        twoState: false,
+        widthCast: true,
+      };
+    }
+  }
+}
+
+function evalBitsSysInEnv(e: Extract<Expr, { type: 'sys' }>, env: ConstEnv): number {
+  if (e.typeArg) {
+    return resolveTypeSpecInEnv(e.typeArg, env).width;
+  }
+  if (!e.args || e.args.length !== 1) {
+    throw new Error('$bits expects exactly 1 argument');
+  }
+  const arg = e.args[0];
+  if (arg.type === 'id' && !arg.path && !arg.name.includes('.')) {
+    const dimsInfo = env.resolveDims?.(arg.name);
+    if (dimsInfo) {
+      return dimsInfo.dims.reduce((acc, d) => acc * (Math.abs(d.left - d.right) + 1), 1);
+    }
+    const tInfo = env.resolveType?.(arg.name);
+    if (tInfo) return tInfo.width;
+    if (!env.has(arg.name)) {
+      const bInfo = builtinTypeInfo(arg.name);
+      if (bInfo) return bInfo.width;
+    }
+  }
+  const sz = sizeConst(arg, SIZED, env);
+  return sz.mode === UPSIZE && !isOneBitBooleanConst(arg) ? Math.max(sz.width, 32) : sz.width;
+}
+
+export function evalArrayQueryFromDims(
+  fnName: string,
+  info: ResolvedDimsInfo,
+  dim1Based: number,
+): number {
+  if (fnName === 'dimensions') return info.dims.length;
+  if (fnName === 'unpacked_dimensions') return info.unpacked;
+  if (dim1Based < 1 || dim1Based > info.dims.length) {
+    throw new Error(`$${fnName} dimension ${dim1Based} out of range (1..${info.dims.length})`);
+  }
+  const d = info.dims[dim1Based - 1];
+  switch (fnName) {
+    case 'left':
+      return d.left;
+    case 'right':
+      return d.right;
+    case 'low':
+      return Math.min(d.left, d.right);
+    case 'high':
+      return Math.max(d.left, d.right);
+    case 'increment':
+      return d.left >= d.right ? 1 : -1;
+    case 'size':
+      return Math.abs(d.left - d.right) + 1;
+    default:
+      throw new Error(`unsupported array query function: $${fnName}`);
+  }
+}
+
+function evalArrayQueryInEnv(e: Extract<Expr, { type: 'sys' }>, env: ConstEnv): number {
+  if (!e.args || e.args.length < 1 || e.args.length > 2) {
+    throw new Error(`$${e.name} expects 1 or 2 arguments`);
+  }
+  const arg = e.args[0];
+  const dim = e.args.length === 2 ? constPosition(evalConstant(e.args[1], env)) : 1;
+  let info: ResolvedDimsInfo | undefined;
+  if (arg.type === 'id' && !arg.path && !arg.name.includes('.')) {
+    info = env.resolveDims?.(arg.name);
+    if (!info) {
+      const tInfo = env.resolveType?.(arg.name);
+      if (tInfo) info = { dims: tInfo.dims, unpacked: 0 };
+    }
+    if (!info && env.has(arg.name)) {
+      const p = lookupParam(arg.name, env);
+      const lsb = p.lsb ?? 0;
+      info = { dims: [{ left: lsb + p.c.width - 1, right: lsb }], unpacked: 0 };
+    }
+    if (!info) {
+      const bInfo = builtinTypeInfo(arg.name);
+      if (bInfo) info = { dims: bInfo.dims, unpacked: 0 };
+    }
+  }
+  if (!info) {
+    const sz = sizeConst(arg, SIZED, env);
+    const w = sz.mode === UPSIZE && !isOneBitBooleanConst(arg) ? Math.max(sz.width, 32) : sz.width;
+    info = { dims: [{ left: w - 1, right: 0 }], unpacked: 0 };
+  }
+  return evalArrayQueryFromDims(e.name, info, dim);
 }
 
 /** Trim an indefinite-width (`LOSSLESS`) result to its minimal signed/zero-sign width, padded to >= 32. */
@@ -261,6 +565,12 @@ function carriesLosslessValue(e: Expr, env: ConstEnv): boolean {
   if (hit !== undefined) return hit;
   let res: boolean;
   switch (e.type) {
+    case 'str':
+      res = false;
+      break;
+    case 'cast':
+      res = false;
+      break;
     case 'num': {
       if (e.fill) {
         res = false;
@@ -413,6 +723,18 @@ export function sizeConst(e: Expr, mode: ConstMode = SIZED, env: ConstEnv = new 
 
 function sizeConstUncached(e: Expr, mode: ConstMode, env: ConstEnv): ConstSize {
   switch (e.type) {
+    case 'str':
+      return {
+        width: checkWidth(Math.max(8, e.value.length * 8), 'string literal'),
+        signed: false,
+        mode,
+      };
+    case 'cast': {
+      const ct = resolveCastTargetInEnv(e.target, env);
+      const inner = sizeConst(e.expr, SIZED, env);
+      const outSigned = ct.widthCast ? inner.signed : ct.signed;
+      return { width: ct.width, signed: outSigned, mode };
+    }
     case 'num': {
       if (e.fill) return { width: 1, signed: false, mode };
       const signed = !!e.signed;
@@ -666,6 +988,18 @@ function sizeConstUncached(e: Expr, mode: ConstMode, env: ConstEnv): ConstSize {
         const nextMode = cast.lossless ? (Math.max(mode, LOSSLESS) as ConstMode) : mode;
         return { width: cast.castW, signed: cast.outSigned, mode: nextMode };
       }
+      if (e.name === 'clog2' && e.args?.length === 1) {
+        sizeConst(e.args[0], SIZED, env);
+        return { width: 32, signed: true, mode };
+      }
+      if (e.name === 'bits') {
+        evalBitsSysInEnv(e, env);
+        return { width: 32, signed: true, mode };
+      }
+      if (ARRAY_QUERY_FNS.has(e.name)) {
+        evalArrayQueryInEnv(e, env);
+        return { width: 32, signed: true, mode };
+      }
       throw new Error(`unsupported constant system function: $${e.name}`);
     }
     case 'call':
@@ -702,6 +1036,12 @@ function sizeComparison(
 
 function mayHaveUnknownConst(e: Expr, env: ConstEnv): boolean {
   switch (e.type) {
+    case 'str':
+      return false;
+    case 'cast': {
+      const ct = resolveCastTargetInEnv(e.target, env);
+      return ct.twoState ? false : mayHaveUnknownConst(e.expr, env);
+    }
     case 'num':
       return !!(e.fill === 'x' || e.fill === 'z' || e.xmask || e.zmask || e.wideX || e.wideZ);
     case 'id':
@@ -724,16 +1064,50 @@ function mayHaveUnknownConst(e: Expr, env: ConstEnv): boolean {
     case 'repl':
       return mayHaveUnknownConst(e.count, env) || e.parts.some((p) => mayHaveUnknownConst(p, env));
     case 'sys':
+      if (e.name === 'bits' || ARRAY_QUERY_FNS.has(e.name)) return false;
       return !!e.args?.some((a) => mayHaveUnknownConst(a, env));
     default:
       return false;
   }
 }
 
+function sizeCastEval(
+  e: Cast,
+  env: ConstEnv,
+): {
+  tw: number;
+  innerW: number;
+  innerS: boolean;
+  outSigned: boolean;
+  twoState: boolean;
+} {
+  const ct = resolveCastTargetInEnv(e.target, env);
+  const innerSz = sizeConst(e.expr, SIZED, env);
+  const exprW =
+    innerSz.mode === UPSIZE && !isOneBitBooleanConst(e.expr)
+      ? Math.max(innerSz.width, 32)
+      : innerSz.width;
+  return {
+    tw: ct.width,
+    innerW: Math.max(ct.width, exprW),
+    innerS: innerSz.signed,
+    outSigned: ct.widthCast ? innerSz.signed : ct.signed,
+    twoState: ct.twoState,
+  };
+}
+
 /** Combined x|z mask of an expression in context `(W, S)` for 4-state `===`/`!==` and parameter selects. */
 function evalUnknownMask(e: Expr, W: number, S: boolean, env: ConstEnv): bigint {
   const m = maskConst(W);
   switch (e.type) {
+    case 'str':
+      return 0n;
+    case 'cast': {
+      const c = sizeCastEval(e, env);
+      if (c.twoState) return 0n;
+      const ux = evalUnknownMask(e.expr, c.innerW, c.innerS, env) & maskConst(c.tw);
+      return extendConst(ux, c.tw, W, c.outSigned && S);
+    }
     case 'num': {
       const u = numUnknownBits(e, Math.max(W, e.uwidth ?? e.width));
       if (u === 0n) return 0n;
@@ -803,6 +1177,10 @@ function evalUnknownMask(e: Expr, W: number, S: boolean, env: ConstEnv): bigint 
         const ux = evalUnknownMask(e.args[0], c.castW, c.innerS, env);
         return extendConst(ux, c.castW, W, c.outSigned && S);
       }
+      if (e.name === 'clog2' && e.args?.length === 1) {
+        const sub = evalConstant(e.args[0], env, SIZED);
+        return sub.xbits ? m : 0n;
+      }
       return 0n;
     }
     default:
@@ -813,6 +1191,17 @@ function evalUnknownMask(e: Expr, W: number, S: boolean, env: ConstEnv): bigint 
 export function evalInContext(e: Expr, W: number, S: boolean, env: ConstEnv): bigint {
   const m = maskConst(W);
   switch (e.type) {
+    case 'str':
+      return evalInContext(strToNum(e.value), W, S, env);
+    case 'cast': {
+      const c = sizeCastEval(e, env);
+      const raw = evalInContext(e.expr, c.innerW, c.innerS, env) & maskConst(c.tw);
+      const ux =
+        !c.twoState && mayHaveUnknownConst(e.expr, env)
+          ? evalUnknownMask(e.expr, c.innerW, c.innerS, env) & maskConst(c.tw)
+          : 0n;
+      return extendConst(raw & ~ux, c.tw, W, c.outSigned && S);
+    }
     case 'num': {
       if (e.fill) return e.fill === '1' ? m : 0n; // '0, 'x, 'z value bits are 0 in 2-state constants
       const raw = numValueBits(e);
@@ -914,6 +1303,20 @@ export function evalInContext(e: Expr, W: number, S: boolean, env: ConstEnv): bi
         const cast = evalSysCast(e.name, e.args[0], env);
         return extendConst(cast.bits, cast.width, W, cast.signed && S);
       }
+      if (e.name === 'clog2' && e.args?.length === 1) {
+        const sub = evalConstant(e.args[0], env, SIZED);
+        if (sub.xbits) return 0n;
+        const n = BigInt.asUintN(32, BigInt(clog2BigInt(sub.bits & maskConst(sub.width))));
+        return extendConst(n, 32, W, S);
+      }
+      if (e.name === 'bits') {
+        const n = BigInt.asUintN(32, BigInt(evalBitsSysInEnv(e, env)));
+        return extendConst(n, 32, W, S);
+      }
+      if (ARRAY_QUERY_FNS.has(e.name)) {
+        const n = BigInt.asUintN(32, BigInt(evalArrayQueryInEnv(e, env)));
+        return extendConst(n, 32, W, S);
+      }
       throw new Error(`unsupported constant system function: $${e.name}`);
     }
     case 'call':
@@ -961,9 +1364,10 @@ export function evalConstant(
 /**
  * Evaluate and store a parameter (or enum constant) according to its declaration:
  *
- * - Ranged (`rangeWidth !== null`): start at `SIZED`, evaluate at
- *   `max(rangeWidth, expr.width)` using the expression's own signedness, cut
+ * - Ranged or explicitly typed (`rangeWidth !== null`): start at `SIZED`, evaluate
+ *   at `max(rangeWidth, expr.width)` using the expression's own signedness, cut
  *   to `rangeWidth`, take `signed` from the declaration, mark `sized = true`.
+ *   If `twoState` is true, unknown `x`/`z` bits fold to 0.
  * - Unranged (`rangeWidth === null`): start at `EXPAND`. If the final mode is
  *   `LOSSLESS` or `UPSIZE`, trim to the fewest bits that hold the value with a
  *   sign bit (never exceeding the computed width), pad to at least 32 bits,
@@ -974,18 +1378,20 @@ export function evalConstant(
 export function storeParam(
   e: Expr,
   env: ConstEnv = new Map(),
-  opts: { rangeWidth?: number | null; declSigned?: boolean } = {},
+  opts: { rangeWidth?: number | null; declSigned?: boolean; twoState?: boolean } = {},
 ): Constant {
   const rangeWidth = opts.rangeWidth ?? null;
   const declSigned = !!opts.declSigned;
+  const twoState = !!opts.twoState;
   if (rangeWidth !== null) {
     checkWidth(rangeWidth, 'parameter range');
     const sz = sizeConst(e, SIZED, env);
     const exprW = sz.mode === UPSIZE ? Math.max(sz.width, 32) : sz.width;
     const evalW = Math.max(rangeWidth, exprW);
     const m = maskConst(rangeWidth);
-    const xbits = mayHaveUnknownConst(e, env) ? evalUnknownMask(e, evalW, sz.signed, env) & m : 0n;
-    const bits = evalInContext(e, evalW, sz.signed, env) & m & ~xbits;
+    const rawX = mayHaveUnknownConst(e, env) ? evalUnknownMask(e, evalW, sz.signed, env) & m : 0n;
+    const xbits = twoState ? 0n : rawX;
+    const bits = evalInContext(e, evalW, sz.signed, env) & m & ~rawX;
     return {
       bits,
       ...(xbits ? { xbits } : {}),
@@ -997,7 +1403,7 @@ export function storeParam(
   const r = evalConstant(e, env, EXPAND);
   let width = r.width;
   let bits = r.bits;
-  let xbits = r.xbits ?? 0n;
+  let xbits = twoState ? 0n : (r.xbits ?? 0n);
   let sized = true;
   const finalSigned = declSigned ? true : r.signed;
   if (r.mode >= LOSSLESS) {
@@ -1022,6 +1428,70 @@ export function storeParam(
   };
 }
 
+export function substConstTypeSpec(spec: TypeSpec, env: ConstEnv): TypeSpec {
+  if (env.size === 0 && !env.resolveType) return spec;
+  if (spec.t === 'net') {
+    return spec.range
+      ? {
+          ...spec,
+          range: {
+            msb: substConstExpr(spec.range.msb, env),
+            lsb: substConstExpr(spec.range.lsb, env),
+          },
+        }
+      : spec;
+  }
+  if (spec.t === 'enum') {
+    return {
+      t: 'enum',
+      base: spec.base
+        ? {
+            ...spec.base,
+            range: spec.base.range
+              ? {
+                  msb: substConstExpr(spec.base.range.msb, env),
+                  lsb: substConstExpr(spec.base.range.lsb, env),
+                }
+              : null,
+          }
+        : null,
+      members: spec.members.map((m) => ({
+        name: m.name,
+        value: m.value ? substConstExpr(m.value, env) : null,
+      })),
+    };
+  }
+  const resolved = env.resolveType?.(spec.name);
+  const range = spec.range
+    ? {
+        msb: substConstExpr(spec.range.msb, env),
+        lsb: substConstExpr(spec.range.lsb, env),
+      }
+    : undefined;
+  if (resolved && !range) {
+    return {
+      t: 'net',
+      kind: resolved.twoState ? 'bit' : 'logic',
+      signed: resolved.signed,
+      range: {
+        msb: constToNum({
+          bits: BigInt.asUintN(32, BigInt(resolved.lsb + resolved.width - 1)),
+          width: 32,
+          signed: true,
+          sized: true,
+        }),
+        lsb: constToNum({
+          bits: BigInt.asUintN(32, BigInt(resolved.lsb)),
+          width: 32,
+          signed: true,
+          sized: true,
+        }),
+      },
+    };
+  }
+  return range ? { ...spec, range } : spec;
+}
+
 /**
  * Substitute known constant parameters from `env` into an expression AST as
  * typed `Num` nodes preserving `{ bits, width, signed, sized }` (used when
@@ -1029,8 +1499,24 @@ export function storeParam(
  * module's declaration context).
  */
 export function substConstExpr(e: Expr, env: ConstEnv): Expr {
-  if (env.size === 0) return e;
+  if (env.size === 0 && !env.resolveType && !env.resolveDims) return e;
   switch (e.type) {
+    case 'str':
+      return strToNum(e.value);
+    case 'cast': {
+      const ct = resolveCastTargetInEnv(e.target, env);
+      return {
+        type: 'cast',
+        target: {
+          kind: 'resolved',
+          width: ct.width,
+          signed: ct.signed,
+          twoState: ct.twoState,
+          ...(ct.widthCast ? { widthCast: true } : {}),
+        },
+        expr: substConstExpr(e.expr, env),
+      };
+    }
     case 'num':
       return { ...e };
     case 'id':
@@ -1069,8 +1555,12 @@ export function substConstExpr(e: Expr, env: ConstEnv): Expr {
         count: substConstExpr(e.count, env),
         parts: e.parts.map((p) => substConstExpr(p, env)),
       };
-    case 'sys':
+    case 'sys': {
+      if (e.name === 'bits' || ARRAY_QUERY_FNS.has(e.name)) {
+        return constToNum(evalConstant(e, env, SIZED));
+      }
       return e.args ? { ...e, args: e.args.map((a) => substConstExpr(a, env)) } : e;
+    }
     case 'call':
       return { ...e, args: e.args.map((a) => substConstExpr(a, env)) };
     default: {
@@ -1090,6 +1580,10 @@ export function constPosition(c: Pick<Constant, 'bits' | 'xbits' | 'width' | 'si
 
 export function isPure2StateConst(e: Expr): boolean {
   switch (e.type) {
+    case 'str':
+      return true;
+    case 'cast':
+      return e.target.kind === 'resolved' && isPure2StateConst(e.expr);
     case 'num':
       if (e.fill === 'x' || e.fill === 'z') return false;
       return !e.xmask && !e.zmask && !e.wideX && !e.wideZ;
@@ -1108,7 +1602,7 @@ export function isPure2StateConst(e: Expr): boolean {
       return isPure2StateConst(e.count) && e.parts.every(isPure2StateConst);
     case 'sys':
       return (
-        (e.name === 'signed' || e.name === 'unsigned') &&
+        (e.name === 'signed' || e.name === 'unsigned' || e.name === 'clog2') &&
         e.args?.length === 1 &&
         isPure2StateConst(e.args[0])
       );
@@ -1119,6 +1613,10 @@ export function isPure2StateConst(e: Expr): boolean {
 
 function isPureConstAllowXZ(e: Expr): boolean {
   switch (e.type) {
+    case 'str':
+      return true;
+    case 'cast':
+      return e.target.kind === 'resolved' && isPureConstAllowXZ(e.expr);
     case 'num':
       return true;
     case 'un':
@@ -1133,7 +1631,7 @@ function isPureConstAllowXZ(e: Expr): boolean {
       return isPure2StateConst(e.count) && e.parts.every(isPureConstAllowXZ);
     case 'sys':
       return (
-        (e.name === 'signed' || e.name === 'unsigned') &&
+        (e.name === 'signed' || e.name === 'unsigned' || e.name === 'clog2') &&
         e.args?.length === 1 &&
         isPureConstAllowXZ(e.args[0])
       );
@@ -1149,6 +1647,10 @@ function isPureConstAllowXZ(e: Expr): boolean {
  */
 function foldConstConds(e: Expr): Expr {
   switch (e.type) {
+    case 'cast': {
+      const sub = foldConstConds(e.expr);
+      return sub === e.expr ? e : { ...e, expr: sub };
+    }
     case 'un': {
       const sub = foldConstConds(e.e);
       return sub === e.e ? e : { ...e, e: sub };
@@ -1180,7 +1682,10 @@ function foldConstConds(e: Expr): Expr {
         : { ...e, count, parts };
     }
     case 'sys':
-      if ((e.name === 'signed' || e.name === 'unsigned') && e.args?.length === 1) {
+      if (
+        (e.name === 'signed' || e.name === 'unsigned' || e.name === 'clog2') &&
+        e.args?.length === 1
+      ) {
         const arg = foldConstConds(e.args[0]);
         return arg === e.args[0] ? e : { ...e, args: [arg] };
       }
@@ -1240,7 +1745,7 @@ export function evalDisplayConstant(e: Expr): Constant | null {
     const bits = r.signed
       ? BigInt.asUintN(fit, BigInt.asIntN(r.width, r.bits))
       : r.bits & maskConst(fit);
-    return { bits, width: fit, signed: r.signed, sized: r.sized };
+    return { bits: r.bits === bits ? bits : bits, width: fit, signed: r.signed, sized: r.sized };
   }
   return { bits: r.bits, width: r.width, signed: r.signed, sized: r.sized };
 }

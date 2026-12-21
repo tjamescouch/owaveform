@@ -121,6 +121,7 @@ export class Kernel {
         this.recordChange(s.name, s.value, s.xmask);
       }
     }
+    this.K.sformatf = (args) => this.strToPlanes(this.formatArgs(args));
     this.ctx = { S: this.S, M: this.M, K: this.K, design };
     for (const [n, fn] of design.functions) {
       if (fn.width > 32 || fn.inputs.some((i) => i.width > 32))
@@ -709,6 +710,15 @@ export class Kernel {
     }
   }
 
+  private strToPlanes(str: string): { v: bigint; w: number } {
+    const w = Math.max(8, str.length * 8);
+    let v = 0n;
+    for (let i = 0; i < str.length; i++) {
+      v = (v << 8n) | BigInt(str.charCodeAt(i) & 0xff);
+    }
+    return { v, w };
+  }
+
   handleSyscall(name: string, args: (RtExpr | Str)[]): void {
     switch (name) {
       case 'display':
@@ -721,6 +731,22 @@ export class Kernel {
         const exprs = (fmt ? args.slice(1) : args) as RtExpr[];
         this.monitors.push({ fmt, args: exprs, lastVals: null });
         break;
+      }
+      case 'info':
+      case 'warning':
+      case 'error': {
+        const msg = args.length ? this.formatArgs(args) : '';
+        this.warnings.push(`$${name}: ${msg}`);
+        break;
+      }
+      case 'fatal': {
+        let msgArgs = args;
+        if (args.length > 0 && (args[0] as Str).type !== 'str') {
+          msgArgs = args.slice(1);
+        }
+        if (msgArgs.length) this.warnings.push(`$fatal: ${this.formatArgs(msgArgs)}`);
+        this.finished = true;
+        throw FINISH;
       }
       case 'finish':
       case 'stop':
@@ -740,7 +766,27 @@ export class Kernel {
   }
 
   /** evaluate a $display/$monitor argument with x plane and static width */
-  private dispArg(e: RtExpr): DisplayArg {
+  private dispArg(e: RtExpr | Str): DisplayArg {
+    if (e.type === 'str') {
+      const p = this.strToPlanes(e.value);
+      return {
+        v: low32(p.v),
+        x: 0,
+        w: p.w,
+        s: false,
+        ...(p.w > 32 ? { big: p.v } : {}),
+      };
+    }
+    if (e.type === 'sys' && e.name === 'sformatf') {
+      const p = this.strToPlanes(this.formatArgs((e.args ?? []) as (RtExpr | Str)[]));
+      return {
+        v: low32(p.v),
+        x: 0,
+        w: p.w,
+        s: false,
+        ...(p.w > 32 ? { big: p.v } : {}),
+      };
+    }
     const folded = evalDisplayConstant(e as Expr);
     if (folded) {
       return {
@@ -1106,7 +1152,7 @@ class ContAssignProc implements Wakeable {
 function hasZLiteral(e: RtExpr, zOnly = false): boolean {
   if (!e || typeof e !== 'object') return false;
   if (e.type === 'num') return !!(e.zmask || e.wideZ) || (!zOnly && !!(e.xmask || e.wideX));
-  for (const k of ['l', 'r', 'e', 'c', 't', 'f', 'idx'] as const) {
+  for (const k of ['l', 'r', 'e', 'c', 't', 'f', 'idx', 'expr'] as const) {
     const sub = (e as unknown as Record<string, RtExpr>)[k];
     if (sub && hasZLiteral(sub, zOnly)) return true;
   }

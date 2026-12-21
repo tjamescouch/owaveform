@@ -1,4 +1,4 @@
-import type { Case, Expr, Num } from '@owaveform/grammar';
+import type { Case, Cast, Expr, Num } from '@owaveform/grammar';
 import type {
   Design,
   KernelApi,
@@ -11,13 +11,16 @@ import type {
 } from './types.js';
 import { evalPow2, evalPow4 } from './ops.js';
 import {
+  clog2BigInt,
   constSignedValue,
   evalConstant,
   EXPAND,
   isPure2StateConst,
   LOSSLESS,
+  resolveCastTargetInEnv,
   SIZED,
   sizeConst,
+  strToNum,
   UNSIZED,
   UPSIZE,
   type ConstMode,
@@ -140,12 +143,35 @@ export function partOf(sel: { msb: RtExpr; lsb: RtExpr }): [number, number] {
 const REDUCTION_OR_NOT = new Set(['!', '&', '|', '^', '~&', '~|', '~^', '^~']);
 export const CMP_OPS = new Set(['<', '>', '<=', '>=', '==', '!=', '===', '!==']);
 
+export function resolvedCastInfo(
+  e: Cast,
+  ctx: { design: Design; LW?: Record<string, number>; LS?: Record<string, boolean> },
+): { tw: number; outS: boolean; twoState: boolean } {
+  if (e.target.kind === 'resolved') {
+    return {
+      tw: e.target.width,
+      outS: e.target.widthCast ? exprSigned(e.expr, ctx) : e.target.signed,
+      twoState: e.target.twoState,
+    };
+  }
+  const ct = resolveCastTargetInEnv(e.target, new Map());
+  return {
+    tw: ct.width,
+    outS: ct.widthCast ? exprSigned(e.expr, ctx) : ct.signed,
+    twoState: ct.twoState,
+  };
+}
+
 /** static signedness of an expression (LRM-lite: signed only if all operands signed) */
 export function exprSigned(
   e: RtExpr,
   ctx: { design: Design; LW?: Record<string, number>; LS?: Record<string, boolean> },
 ): boolean {
   switch (e.type) {
+    case 'str':
+      return false;
+    case 'cast':
+      return resolvedCastInfo(e, ctx).outS;
     case 'num':
       return !!e.signed;
     case 'id': {
@@ -167,7 +193,7 @@ export function exprSigned(
     case 'call':
       return !!ctx.design.functions.get(e.name)?.signed;
     case 'sys':
-      if (e.name === 'signed') return true;
+      if (e.name === 'signed' || e.name === 'clog2') return true;
       if (e.name === 'unsigned') return false;
       return false;
     default:
@@ -340,6 +366,12 @@ export function exprSize(e: RtExpr, mode: ConstMode, ctx: WidthCtx): ConstSize {
 
 function exprSizeUncached(e: RtExpr, mode: ConstMode, ctx: WidthCtx): ConstSize {
   switch (e.type) {
+    case 'str':
+      return { width: Math.max(8, e.value.length * 8), signed: false, mode };
+    case 'cast': {
+      const c = resolvedCastInfo(e, ctx);
+      return { width: c.tw, signed: c.outS, mode };
+    }
     case 'num': {
       // Fast paths for sized literals and small unsized plain decimals (< 2^30)
       if (!e.unsized && !e.fill) {
@@ -387,6 +419,13 @@ function exprSizeUncached(e: RtExpr, mode: ConstMode, ctx: WidthCtx): ConstSize 
         const c = exprSysCastSize(e.name, e.args[0], ctx);
         const nextMode = c.lossless ? (Math.max(mode, LOSSLESS) as ConstMode) : mode;
         return { width: c.castW, signed: c.outS, mode: nextMode };
+      }
+      if (e.name === 'clog2') {
+        return { width: 32, signed: true, mode };
+      }
+      if (e.name === 'sformatf') {
+        const fmt = e.args?.[0]?.type === 'str' ? e.args[0].value : '';
+        return { width: Math.max(64, fmt.length * 16), signed: false, mode };
       }
       return { width: 32, signed: false, mode };
     }
@@ -694,6 +733,10 @@ function ext4(r: VX, fromW: number, W: number, S: boolean): VX {
 /** limited z/x-mask of an expression: only z-transparent shapes carry masks */
 export function zmaskOf(e: RtExpr, ctx: EvalCtx): number {
   switch (e.type) {
+    case 'cast': {
+      const c = resolvedCastInfo(e, ctx);
+      return c.twoState ? 0 : (zmaskOf(e.expr, ctx) & maskOf(c.tw)) >>> 0;
+    }
     case 'num': {
       const f = e.fill;
       if (f === 'x' || f === 'z') return 0xffffffff;
@@ -769,6 +812,15 @@ export function evalExpr(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): numb
   const sx = S === true;
   const m = maskOf(W);
   switch (e.type) {
+    case 'str':
+      return evalExpr(strToNum(e.value), ctx, W, S);
+    case 'cast': {
+      const c = resolvedCastInfo(e, ctx);
+      const aw = Math.max(c.tw, selfWidth(e.expr, ctx));
+      const as_ = selfSigned(e.expr, ctx);
+      const raw = aw > 32 ? low32(evalBig(e.expr, ctx, aw, as_).v) : evalExpr(e.expr, ctx, aw, as_);
+      return ext((raw & maskOf(c.tw)) >>> 0, c.tw, W, c.outS && sx);
+    }
     case 'num': {
       const f = e.fill;
       if (f) return f === '1' ? m : 0;
@@ -942,6 +994,14 @@ export function evalExpr(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): numb
         const v = evalExpr(e.args[0], ctx, c.castW, c.innerS);
         return ext(v, c.castW, W, c.outS && sx);
       }
+      if (e.name === 'clog2' && e.args?.length === 1) {
+        const r = evalBig(e.args[0], ctx);
+        return ext(clog2BigInt(r.v) >>> 0, 32, W, sx);
+      }
+      if (e.name === 'sformatf' && ctx.K.sformatf) {
+        const r = ctx.K.sformatf((e.args ?? []) as never);
+        return ext(low32(r.v), Math.min(r.w, 32), W, false);
+      }
       if (e.name === 'time') return ctx.K.time >>> 0;
       throw new Error('unsupported system function: $' + e.name);
   }
@@ -976,7 +1036,39 @@ export function makeInterpretedFn(fn: RtFunction, ctx: EvalCtx): (...args: numbe
 
 /** the same, with arguments and result at their full widths */
 export function makeWideFn(fn: RtFunction, ctx: EvalCtx): (...args: bigint[]) => bigint {
+  const staticLocals = (fn.locals ?? []).filter((l) => l.static);
+  let SL: Record<string, bigint> | null = null;
+  const initStatic = (): Record<string, bigint> => {
+    const sl: Record<string, bigint> = Object.create(null);
+    const ictx: EvalCtx = {
+      ...ctx,
+      L: Object.create(null),
+      LW: Object.create(null),
+      LS: Object.create(null),
+      LBIG: Object.create(null),
+    };
+    for (const inp of fn.inputs) {
+      ictx.LW![inp.name] = inp.width;
+      ictx.LS![inp.name] = !!inp.signed;
+      setLocal(ictx, inp.name, 0n);
+    }
+    for (const loc of fn.locals ?? []) {
+      ictx.LW![loc.name] = loc.width;
+      ictx.LS![loc.name] = !!loc.signed;
+      setLocal(ictx, loc.name, 0n);
+    }
+    ictx.LW![fn.name] = fn.width;
+    ictx.LS![fn.name] = !!fn.signed;
+    setLocal(ictx, fn.name, 0n);
+    for (const loc of staticLocals) {
+      if (loc.init) execFnAssign({ name: loc.name, sel: null }, loc.init, ictx);
+      sl[loc.name] = ictx.LBIG![loc.name] ?? BigInt(ictx.L![loc.name]);
+    }
+    SL = sl;
+    return sl;
+  };
   return (...args) => {
+    const sl = SL ?? (staticLocals.length > 0 ? initStatic() : null);
     const fctx: EvalCtx = {
       ...ctx,
       L: Object.create(null),
@@ -989,10 +1081,20 @@ export function makeWideFn(fn: RtFunction, ctx: EvalCtx): (...args: bigint[]) =>
       fctx.LS![inp.name] = !!inp.signed;
       setLocal(fctx, inp.name, args[i] ?? 0n);
     });
+    for (const loc of fn.locals ?? []) {
+      fctx.LW![loc.name] = loc.width;
+      fctx.LS![loc.name] = !!loc.signed;
+      setLocal(fctx, loc.name, sl && loc.static ? sl[loc.name] : 0n);
+    }
     fctx.LW![fn.name] = fn.width;
     fctx.LS![fn.name] = !!fn.signed;
     setLocal(fctx, fn.name, 0n);
     execFnStmt(fn.body, fctx);
+    if (sl) {
+      for (const loc of staticLocals) {
+        sl[loc.name] = fctx.LBIG![loc.name] ?? BigInt(fctx.L![loc.name]);
+      }
+    }
     return fctx.LBIG![fn.name] ?? BigInt(fctx.L![fn.name]);
   };
 }
@@ -1200,6 +1302,25 @@ export function eval4(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): VX {
   const sx = S === true;
   const m = maskOf(W);
   switch (e.type) {
+    case 'str':
+      return eval4(strToNum(e.value), ctx, W, S);
+    case 'cast': {
+      const c = resolvedCastInfo(e, ctx);
+      const aw = Math.max(c.tw, selfWidth(e.expr, ctx));
+      const as_ = selfSigned(e.expr, ctx);
+      if (aw > 32) {
+        const rb = evalBig(e.expr, ctx, aw, as_);
+        const tm = maskB(c.tw);
+        const xb = c.twoState ? 0n : rb.x & tm;
+        const vb = rb.v & tm & ~xb;
+        return ext4({ v: low32(vb), x: low32(xb) }, c.tw, W, c.outS && sx);
+      }
+      const r = eval4(e.expr, ctx, aw, as_);
+      const tm = maskOf(c.tw);
+      const x = c.twoState ? 0 : (r.x & tm) >>> 0;
+      const v = (r.v & tm & ~x) >>> 0;
+      return ext4({ v, x }, c.tw, W, c.outS && sx);
+    }
     case 'num': {
       const mw = maskOf(e.width);
       const f = e.fill;
@@ -1483,6 +1604,15 @@ export function eval4(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): VX {
         const c = exprSysCastSize(e.name, e.args[0], ctx);
         const r = eval4(e.args[0], ctx, c.castW, c.innerS);
         return ext4(r, c.castW, W, c.outS && sx);
+      }
+      if (e.name === 'clog2' && e.args?.length === 1) {
+        const r = evalBig(e.args[0], ctx);
+        if (r.x !== 0n) return { v: 0, x: m };
+        return ext4({ v: clog2BigInt(r.v) >>> 0, x: 0 }, 32, W, sx);
+      }
+      if (e.name === 'sformatf' && ctx.K.sformatf) {
+        const r = ctx.K.sformatf((e.args ?? []) as never);
+        return ext4({ v: low32(r.v), x: 0 }, Math.min(r.w, 32), W, false);
       }
       return { v: evalExpr(e, ctx), x: 0 };
   }

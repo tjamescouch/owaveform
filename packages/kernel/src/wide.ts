@@ -8,6 +8,7 @@
  * narrow throughout goes straight back to eval4, so the two cannot drift on it.
  */
 import type { MemoryTable, RtExpr, Signal } from './types.js';
+import { clog2BigInt, strToNum } from './constant.js';
 import {
   caseCtx,
   CMP_OPS,
@@ -17,6 +18,7 @@ import {
   constPos,
   maskOf,
   numSignExtends,
+  resolvedCastInfo,
   selfSigned,
   selfWidth,
   type EvalCtx,
@@ -71,7 +73,7 @@ function extB(r: VXB, from: number, W: number, S: boolean): VXB {
   return r;
 }
 
-const CHILDREN = ['l', 'r', 'e', 'c', 't', 'f', 'idx'] as const;
+const CHILDREN = ['l', 'r', 'e', 'c', 't', 'f', 'idx', 'expr'] as const;
 
 /**
  * Does any operand group inside the expression run wider than 32 bits?
@@ -84,6 +86,7 @@ export function hasWide(e: RtExpr, ctx: EvalCtx): boolean {
   const n = e as unknown as Record<string, RtExpr | undefined>;
   let wide = selfWidth(e, ctx) > 32;
   if (!wide && e.type === 'bin' && CMP_OPS.has(e.op)) wide = cmpCtx(e, ctx)[0] > 32;
+  if (!wide && e.type === 'sys' && e.name === 'sformatf') wide = true;
   for (const k of CHILDREN) {
     const sub = n[k];
     if (!wide && sub && typeof sub === 'object') wide = hasWide(sub, ctx);
@@ -167,6 +170,18 @@ export function evalBig(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): VXB {
   const m = maskB(W);
   const allX: VXB = { v: 0n, x: m };
   switch (e.type) {
+    case 'str':
+      return evalBig(strToNum(e.value), ctx, W, S);
+    case 'cast': {
+      const c = resolvedCastInfo(e, ctx);
+      const aw = Math.max(c.tw, selfWidth(e.expr, ctx));
+      const as_ = selfSigned(e.expr, ctx);
+      const r = evalBig(e.expr, ctx, aw, as_);
+      const tm = maskB(c.tw);
+      const x = c.twoState ? 0n : r.x & tm;
+      const v = r.v & tm & ~x;
+      return extB({ v, x }, c.tw, W, c.outS && sx);
+    }
     case 'num': {
       if (e.fill) return e.fill === '1' ? { v: m, x: 0n } : e.fill === '0' ? ZERO : allX;
       const w =
@@ -266,6 +281,15 @@ export function evalBig(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): VXB {
         const c = exprSysCastSize(e.name, e.args[0], ctx);
         const r = evalBig(e.args[0], ctx, c.castW, c.innerS);
         return extB(r, c.castW, W, c.outS && sx);
+      }
+      if (e.name === 'clog2' && e.args?.length === 1) {
+        const r = evalBig(e.args[0], ctx);
+        if (r.x !== 0n) return allX;
+        return extB({ v: BigInt(clog2BigInt(r.v)), x: 0n }, 32, W, sx);
+      }
+      if (e.name === 'sformatf' && ctx.K.sformatf) {
+        const r = ctx.K.sformatf((e.args ?? []) as never);
+        return extB({ v: r.v, x: 0n }, r.w, W, false);
       }
       const r = eval4(e, ctx);
       return { v: BigInt(r.v >>> 0), x: BigInt(r.x >>> 0) };

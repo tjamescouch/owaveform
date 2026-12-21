@@ -20,8 +20,10 @@ import {
   maskOf,
   numValueBits,
   partOf,
+  resolveCastTargetInEnv,
   selfSigned,
   selfWidth,
+  strToNum,
 } from '@owaveform/kernel';
 import type { Cell, Dff, Edge, MemWrite, Net, Netlist } from './ir.js';
 import { SynthError } from './ir.js';
@@ -135,6 +137,26 @@ class Builder {
     }
     const sx = S === true;
     switch (e.type) {
+      case 'str':
+        return this.expr(strToNum(e.value), W, S);
+      case 'cast': {
+        const ct =
+          e.target.kind === 'resolved'
+            ? {
+                width: e.target.width,
+                signed: e.target.signed,
+                widthCast: !!e.target.widthCast,
+              }
+            : resolveCastTargetInEnv(e.target, new Map());
+        const tw = ct.width;
+        const ts = ct.widthCast ? selfSigned(e.expr, ctx) : ct.signed;
+        const aw = Math.max(tw, selfWidth(e.expr, ctx));
+        const as_ = selfSigned(e.expr, ctx);
+        const inner = this.expr(e.expr, aw, as_);
+        const out = this.net(tw, ts);
+        this.cells.push({ kind: 'cast', a: inner, out });
+        return this.ext(out, W, sx);
+      }
       case 'num': {
         const f = (e as { fill?: string }).fill;
         if (f === '0' || f === '1') {
@@ -294,6 +316,18 @@ class Builder {
           const out = this.net(aw, e.name === 'signed');
           this.cells.push({ kind: 'cast', a: inner, out });
           return this.ext(out, W, sx);
+        }
+        if (e.name === 'clog2' && e.args?.length === 1) {
+          const aw = selfWidth(e.args[0], ctx);
+          const xNet = this.expr(e.args[0], aw, false);
+          let acc = this.constN(0, 32, true);
+          for (let k = 1; k <= aw; k++) {
+            const thresh = this.constBig(1n << BigInt(k - 1), aw, false);
+            const gt = this.net(1, false);
+            this.cells.push({ kind: 'bin', op: '>', a: xNet, b: thresh, out: gt });
+            acc = this.mux(gt, this.constN(k, 32, true), acc, 32, true);
+          }
+          return this.ext(acc, W, sx);
         }
         throw new SynthError(`system function '$${e.name}' is not synthesizable`);
       }
@@ -562,7 +596,7 @@ function hasXZ(e: RtExpr): boolean {
       f === 'z'
     );
   }
-  for (const k of ['l', 'r', 'e', 'c', 't', 'f'] as const) {
+  for (const k of ['l', 'r', 'e', 'c', 't', 'f', 'expr'] as const) {
     const sub = (e as unknown as Record<string, RtExpr>)[k];
     if (sub && hasXZ(sub)) return true;
   }

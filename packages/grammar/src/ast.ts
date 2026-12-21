@@ -17,6 +17,7 @@ export interface Module {
   params: HeaderParam[];
   ports: PortItem[];
   items: Item[];
+  endLabel?: string | null;
   loc?: Loc;
 }
 
@@ -26,6 +27,11 @@ export interface HeaderParam {
   signed?: boolean;
   /** a ranged parameter is unsigned and masked to its range (F13) */
   range: Range | null;
+  /** explicit SV data type (`parameter int W = 8`, `parameter byte unsigned B = 250`, `parameter state_t S = IDLE`) */
+  dataType?: TypeSpec;
+  /** `parameter type T = shortint` */
+  isType?: boolean;
+  defaultType?: TypeSpec;
 }
 
 export type PortItem = AnsiPort | PlainPort;
@@ -33,7 +39,9 @@ export type PortItem = AnsiPort | PlainPort;
 export interface AnsiPort {
   type: 'ansi';
   dir: Direction;
-  kind: NetKind | null;
+  kind: NetKind | IntKind | null;
+  /** user-defined typedef or type parameter name (`input byte_t x`, `output T y`) */
+  tname?: string;
   signed?: boolean;
   range: Range | null;
   name: string;
@@ -48,6 +56,7 @@ export interface PlainPort {
 
 export type Direction = 'input' | 'output' | 'inout';
 export type NetKind = 'wire' | 'reg' | 'logic' | 'bit';
+export type IntKind = 'integer' | 'byte' | 'shortint' | 'int' | 'longint';
 
 export type Item =
   | ParamDecl
@@ -64,18 +73,18 @@ export type Item =
   | Typedef
   | TypedDecl;
 
-/** SystemVerilog typedef: names a packed base type or an enum. */
+/** SystemVerilog typedef: names a packed base type, an enum, or an existing typedef. */
 export interface Typedef {
   type: 'typedef';
   name: string;
   base: TypeSpec;
 }
 
-export type TypeSpec = NetTypeSpec | EnumTypeSpec;
+export type TypeSpec = NetTypeSpec | EnumTypeSpec | RefTypeSpec;
 
 export interface NetTypeSpec {
   t: 'net';
-  kind: NetKind | 'integer' | 'int';
+  kind: NetKind | IntKind;
   signed: boolean;
   range: Range | null;
 }
@@ -83,16 +92,24 @@ export interface NetTypeSpec {
 export interface EnumTypeSpec {
   t: 'enum';
   /** null = SV default base, int (32-bit signed 2-state). */
-  base: { kind: NetKind | 'int'; signed: boolean; range: Range | null } | null;
+  base: { kind: NetKind | IntKind; signed: boolean; range: Range | null } | null;
   members: { name: string; value: Expr | null }[];
 }
 
-/** A declaration whose type is a typedef name: `state_t s, t;`. */
+export interface RefTypeSpec {
+  t: 'ref';
+  name: string;
+  range?: Range | null;
+}
+
+/** A declaration whose type is a typedef name: `state_t s, t;` or `word_t mem [0:7];`. */
 export interface TypedDecl {
   type: 'typeddecl';
   tname: string;
   names: string[];
   inits?: Decl['inits'];
+  dims?: (Range | null)[];
+  mdims?: (Range[] | null)[];
 }
 
 export type GenItem = GenFor | GenIf | Item;
@@ -136,18 +153,24 @@ export interface ParamDecl {
   params: { name: string; value: Expr }[];
   /** parameter signed [7:0] P = ... */
   signed?: boolean;
+  /** explicit SV data type (`localparam int W = 8`, `parameter logic [7:0] M = 1`) */
+  dataType?: TypeSpec;
+  /** `parameter type T = ...` / `localparam type T = ...` */
+  isType?: boolean;
+  typeParams?: { name: string; spec: TypeSpec }[];
 }
 
 export interface Decl {
   type: 'decl';
   dir: Direction | null;
-  kind: NetKind | 'integer' | 'int' | 'enum' | null;
+  kind: NetKind | IntKind | 'enum' | null;
+  tname?: string;
   signed?: boolean;
   range: Range | null;
   names: string[];
   /** Inline enum variable declaration: the spec whose members become constants. */
   enum?: EnumTypeSpec;
-  inits?: { name: string; init: Expr | null; dim?: Range | null }[];
+  inits?: { name: string; init: Expr | null; dim?: Range | null; dims?: Range[] | null }[];
   /** Memory dimension per name (e.g. reg [7:0] mem [0:255]), null for scalars. */
   dims?: (Range | null)[];
   mdims?: (Range[] | null)[];
@@ -191,10 +214,13 @@ export interface SensItem {
 export interface FunctionDecl {
   type: 'function';
   name: string;
+  automatic?: boolean;
   signed?: boolean;
   range: Range | null;
-  inputs: { name: string; range: Range | null; signed?: boolean }[];
+  retType?: TypeSpec;
+  inputs: { name: string; range: Range | null; signed?: boolean; dataType?: TypeSpec }[];
   body: Stmt;
+  endLabel?: string | null;
   loc: Loc;
 }
 
@@ -203,15 +229,19 @@ export interface TaskPort {
   name: string;
   range: Range | null;
   signed?: boolean;
+  dataType?: TypeSpec;
 }
+
+export type BlockDeclItem = ParamDecl | Typedef | Decl | TypedDecl;
 
 export interface TaskDecl {
   type: 'task';
   name: string;
   automatic?: boolean;
   ports: TaskPort[];
-  decls: Decl[];
+  decls: BlockDeclItem[];
   body: Stmt;
+  endLabel?: string | null;
   loc: Loc;
 }
 
@@ -239,6 +269,8 @@ export interface Conn {
   /** null for positional connections. */
   name: string | null;
   expr: Expr | null;
+  /** present when a parameter override explicitly passes a TypeSpec (`#(.T(int unsigned))`) */
+  typeArg?: TypeSpec;
 }
 
 export type Stmt = Block | If | Case | For | While | Repeat | Delay | SysCall | TaskCall | Nba | Ba;
@@ -276,6 +308,9 @@ export interface TaskCall {
 
 export interface Block {
   type: 'block';
+  label?: string | null;
+  endLabel?: string | null;
+  decls?: BlockDeclItem[];
   stmts: Stmt[];
 }
 
@@ -376,7 +411,26 @@ export interface Range {
   lsb: Expr;
 }
 
-export type Expr = Num | Id | Sel | Unary | Binary | Cond | Concat | Repl | Call | Sys;
+export type CastTarget =
+  | { kind: 'type'; spec: TypeSpec }
+  | { kind: 'id'; name: string }
+  | { kind: 'expr'; expr: Expr }
+  | {
+      kind: 'resolved';
+      width: number;
+      signed: boolean;
+      twoState: boolean;
+      /** true for width casts `W'(e)`: preserves operand signedness */
+      widthCast?: boolean;
+    };
+
+export interface Cast {
+  type: 'cast';
+  target: CastTarget;
+  expr: Expr;
+}
+
+export type Expr = Num | Id | Sel | Unary | Binary | Cond | Concat | Repl | Call | Sys | Cast | Str;
 
 /** replication {count{parts}} — count must be elaboration-constant */
 export interface Repl {
@@ -460,11 +514,13 @@ export interface Call {
   args: Expr[];
 }
 
-/** $time and friends used inside expressions. */
+/** $time, $clog2, $bits, $sformatf, and friends used inside expressions. */
 export interface Sys {
   type: 'sys';
   name: string;
   args?: Expr[];
+  /** present for `$bits(TypeSpec)` when the argument is a non-identifier type spec */
+  typeArg?: TypeSpec;
 }
 
 export interface Str {

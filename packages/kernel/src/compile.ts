@@ -7,6 +7,7 @@
  */
 import type { Case, Num } from '@owaveform/grammar';
 import type { CompiledExpr, Design, RtExpr, RtFunction, RtStmt } from './types.js';
+import { strToNum } from './constant.js';
 import {
   caseCtx,
   cmpCtx,
@@ -18,6 +19,7 @@ import {
   maskOf,
   numSignExtends,
   partOf,
+  resolvedCastInfo,
   selfSigned,
   selfWidth,
 } from './eval.js';
@@ -84,6 +86,16 @@ function exprSrc(e: RtExpr, sc: CompileScope, W?: number, S?: boolean): string {
   const sx = S === true;
   const m = lit(maskOf(W));
   switch (e.type) {
+    case 'str':
+      return exprSrc(strToNum(e.value), sc, W, S);
+    case 'cast': {
+      const c = resolvedCastInfo(e, { design: sc.design, LW: sc.locals, LS: sc.localSigned });
+      const aw = Math.max(c.tw, widthOf(e.expr, sc));
+      if (c.tw > 32 || aw > 32) throw new Error('not compilable: wider than 32 bits');
+      const as_ = signedOf(e.expr, sc);
+      const inner = `(((${exprSrc(e.expr, sc, aw, as_)}) & ${lit(maskOf(c.tw))}) >>> 0)`;
+      return `(${extSrc(inner, c.tw, W, c.outS && sx)})`;
+    }
     case 'num': {
       const f = (e as { fill?: string }).fill;
       if (f === 'x' || f === 'z') throw new Error('not compilable: x/z fill literal');
@@ -247,6 +259,11 @@ function exprSrc(e: RtExpr, sc: CompileScope, W?: number, S?: boolean): string {
         const inner = `(${exprSrc(e.args[0], sc, c.castW, c.innerS)})`;
         return `(${extSrc(inner, c.castW, W, c.outS && sx)})`;
       }
+      if (e.name === 'clog2' && e.args?.length === 1) {
+        if (widthOf(e.args[0], sc) > 32) throw new Error('not compilable: wide clog2');
+        const inner = `(((_v)=>{_v>>>=0;return _v<=1?0:32-Math.clz32((_v-1)>>>0);})(${exprSrc(e.args[0], sc)}))`;
+        return `(${extSrc(inner, 32, W, sx)})`;
+      }
       if (e.name === 'time') return `(K.time >>> 0)`;
       throw new Error('unsupported system function: $' + e.name);
   }
@@ -348,7 +365,7 @@ export function compileFunction(
   fn: RtFunction,
   design: Design,
 ): (S: unknown, M: unknown, K: unknown) => (...args: number[]) => number {
-  if (fn.width > 32 || fn.inputs.some((i) => i.width > 32))
+  if (fn.width > 32 || fn.inputs.some((i) => i.width > 32) || fn.locals?.some((l) => l.width > 32))
     throw new Error('not compilable: wider than 32 bits');
   const locals: Record<string, number> = Object.create(null);
   const localSigned: Record<string, boolean> = Object.create(null);
@@ -356,22 +373,65 @@ export function compileFunction(
     locals[inp.name] = inp.width;
     localSigned[inp.name] = !!inp.signed;
   }
+  for (const loc of fn.locals ?? []) {
+    locals[loc.name] = loc.width;
+    localSigned[loc.name] = !!loc.signed;
+  }
   locals[fn.name] = fn.width;
   localSigned[fn.name] = !!fn.signed;
   const sc: CompileScope = { design, locals, localSigned };
   const bindArgs = fn.inputs
     .map(
       (inp, i) =>
-        `L[${JSON.stringify(inp.name)}] = ((A[${i}] ?? 0) & ${lit(maskOf(inp.width))}) >>> 0;`,
+        `  L[${JSON.stringify(inp.name)}] = ((A[${i}] ?? 0) & ${lit(maskOf(inp.width))}) >>> 0;`,
+    )
+    .join('\n');
+  const staticLocals = (fn.locals ?? []).filter((l) => l.static);
+  let staticDecl = '';
+  let staticInitGuard = '';
+  let staticSave = '';
+  if (staticLocals.length > 0) {
+    const slZero = staticLocals.map((loc) => `SL[${JSON.stringify(loc.name)}] = 0;`).join('\n');
+    const slInits: string[] = [];
+    for (const loc of staticLocals) {
+      if (loc.init) {
+        const aw = Math.max(widthOf(loc.init, sc), loc.width);
+        const v = `(${exprSrc(loc.init, sc, aw, signedOf(loc.init, sc))})`;
+        slInits.push(
+          `    L[${JSON.stringify(loc.name)}] = ((${v}) & ${lit(maskOf(loc.width))}) >>> 0;`,
+          `    SL[${JSON.stringify(loc.name)}] = L[${JSON.stringify(loc.name)}];`,
+        );
+      }
+    }
+    const zeroFrame = [
+      ...fn.inputs.map((inp) => `    L[${JSON.stringify(inp.name)}] = 0;`),
+      ...(fn.locals ?? []).map((loc) => `    L[${JSON.stringify(loc.name)}] = 0;`),
+      `    L[${JSON.stringify(fn.name)}] = 0;`,
+    ].join('\n');
+    staticDecl = `let _slInit = false;\nconst SL = Object.create(null);\n${slZero}\n`;
+    if (slInits.length > 0) {
+      staticInitGuard = `  if (!_slInit) {\n    _slInit = true;\n    const L = Object.create(null);\n${zeroFrame}\n${slInits.join('\n')}\n  }\n`;
+    }
+    staticSave =
+      '\n' +
+      staticLocals
+        .map((loc) => `  SL[${JSON.stringify(loc.name)}] = L[${JSON.stringify(loc.name)}];`)
+        .join('\n');
+  }
+  const initLocals = (fn.locals ?? [])
+    .map((loc) =>
+      loc.static
+        ? `  L[${JSON.stringify(loc.name)}] = SL[${JSON.stringify(loc.name)}];`
+        : `  L[${JSON.stringify(loc.name)}] = 0;`,
     )
     .join('\n');
   const body = fnStmtSrc(fn.body, sc, fn.name);
   const src = `"use strict";
-return function (...A) {
-  const L = Object.create(null);
+${staticDecl}return function (...A) {
+${staticInitGuard}  const L = Object.create(null);
 ${bindArgs}
-  L[${JSON.stringify(fn.name)}] = 0;
-${body}
+${initLocals ? initLocals + '\n' : ''}  L[${JSON.stringify(fn.name)}] = 0;
+${body}${staticSave}
   return L[${JSON.stringify(fn.name)}];
 };`;
   // eslint-disable-next-line no-new-func
