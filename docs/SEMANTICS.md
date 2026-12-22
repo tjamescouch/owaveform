@@ -174,6 +174,10 @@ settle…`) and moves on instead of hanging.
   One active monitor set per `$monitor` call; `$monitoron/off` are not implemented.
 - `$dumpfile`/`$dumpvars`/`$timeformat` are accepted and ignored. Unknown `$tasks`
   warn once and are ignored. `$display` inside functions is ignored.
+- An unknown system **function** (one whose value is used: `fd = $fopen("out.txt")`,
+  `$countones(v)`) is refused by name, `unsupported system function: $fopen`, in
+  both evaluators and whatever the width of its arguments. There is no file
+  system here, so `$fopen` is refused and not faked.
 
 ## SystemVerilog (stage 1, 2026-12-18)
 
