@@ -418,7 +418,10 @@ function fnStmtSrc(s: RtStmt, sc: CompileScope, fname: string, fwidth: number): 
     case 'for': {
       const g = `_g${genSym++}`;
       const initSrc = fnAssignSrc(s.init.lv as RtLValue, s.init.expr, sc);
-      const stepSrc = fnAssignSrc(s.step.lv as RtLValue, s.step.expr, sc);
+      const stepPreSrc = s.stepPre
+        ? s.stepPre.map((sp) => fnStmtSrc(sp, sc, fname, fwidth)).join(' ') + ' '
+        : '';
+      const stepSrc = stepPreSrc + fnAssignSrc(s.step.lv as RtLValue, s.step.expr, sc);
       const bodySrc = fnStmtSrc(s.body, sc, fname, fwidth);
       return `{ ${initSrc}\nfor (let ${g} = 0; (${exprSrc(s.cond, sc)}) !== 0; (() => { ${stepSrc} })()) {\nif (++${g} > 1000000) throw new Error("for loop exceeded 1M iterations");\n${bodySrc}\n} }`;
     }

@@ -25,6 +25,7 @@ import {
 import {
   assignCtx,
   caseCtx,
+  computeFnNeeds4,
   eval4,
   evalConst,
   evalExpr,
@@ -33,6 +34,7 @@ import {
   exprCarriesLossless,
   exprDisplaySize,
   lvalueWidth,
+  make4StateFn,
   makeInterpretedFn,
   maskOf,
   parity,
@@ -81,6 +83,8 @@ export class Kernel {
     time: 0,
     fn: Object.create(null),
     fnBig: Object.create(null),
+    fn4: Object.create(null),
+    fnNeeds4: Object.create(null),
     par: parity,
     rd: readBits,
     wr: writeBits,
@@ -122,21 +126,23 @@ export class Kernel {
       }
     }
     this.K.sformatf = (args) => this.strToPlanes(this.formatArgs(args));
-    this.K.writeSig = (name, val) => {
+    this.K.writeSig = (name, val, x = 0n) => {
       const sig = this.sigOrThrow(name);
-      if (sig.wide) this.writePlanes(sig, { v: val, x: 0n });
-      else this.writeSignal(sig, low32(val), 0);
+      if (sig.wide) this.writePlanes(sig, { v: val & ~x, x });
+      else this.writeSignal(sig, low32(val), low32(x));
     };
-    this.K.writeSigSlice = (name, lo, w, val) => {
+    this.K.writeSigSlice = (name, lo, w, val, x = 0n) => {
       const sig = this.sigOrThrow(name);
-      this.writeSlice(sig, lo, w, { v: val, x: 0n });
+      this.writeSlice(sig, lo, w, { v: val & ~x, x });
     };
     this.K.writeMem = (name, idx, val) => {
       const mem = this.M[name];
       if (mem) this.writeMemory(mem, idx, val);
     };
     this.ctx = { S: this.S, M: this.M, K: this.K, design };
+    this.K.fnNeeds4 = computeFnNeeds4(design);
     for (const [n, fn] of design.functions) {
+      this.K.fn4![n] = make4StateFn(fn, this.ctx);
       if (fn.width > 32 || fn.inputs.some((i) => i.width > 32))
         this.K.fnBig![n] = makeWideFn(fn, this.ctx);
       if (opts.interpret) {
@@ -978,6 +984,9 @@ export class Kernel {
           const flow = yield* this.exec(s.body);
           if (flow === 'break') break;
           if (flow === 'return') return 'return';
+          if (s.stepPre) {
+            for (const sp of s.stepPre) yield* this.exec(sp);
+          }
           this.assign(s.step.lv as RtLValue, s.step.expr);
           if (++guard > 1_000_000) throw new Error('for loop exceeded 1M iterations');
         }

@@ -40,6 +40,7 @@ import {
   signalPlanes,
   slicePlanes,
   wordsToBig,
+  type VXB,
 } from './wide.js';
 
 export function maskOf(w: number): number {
@@ -791,6 +792,9 @@ export interface EvalCtx {
   LS?: Record<string, boolean>;
   /** full values of function locals wider than 32 bits (L holds the low word) */
   LBIG?: Record<string, bigint>;
+  /** 4-state function-local planes and 2-state flags (F273) */
+  LVX?: Record<string, VXB>;
+  L2S?: Record<string, boolean>;
 }
 
 /** Post-elaboration constant evaluation for parameter-free expressions
@@ -1175,6 +1179,9 @@ function execFnStmt(s: RtStmt, ctx: EvalCtx, fnName: string): FnFlow {
         const flow = execFnStmt(s.body, ctx, fnName);
         if (flow === 'break') break;
         if (flow === 'return') return 'return';
+        if (s.stepPre) {
+          for (const sp of s.stepPre) execFnStmt(sp, ctx, fnName);
+        }
         execFnAssign(s.step.lv, s.step.expr, ctx);
         if (++guard > 1_000_000) throw new Error('for loop exceeded 1M iterations');
       }
@@ -1242,7 +1249,9 @@ function execFnStmt(s: RtStmt, ctx: EvalCtx, fnName: string): FnFlow {
           );
           return inp?.twoState ? { v: r.v & ~r.x, x: 0n } : r;
         });
-        if (!args.some((a) => a.x !== 0n)) {
+        if (ctx.K.fnNeeds4?.[s.name] || args.some((a) => a.x !== 0n)) {
+          ctx.K.fn4?.[s.name]?.(...args);
+        } else {
           const big = ctx.K.fnBig?.[s.name];
           if (big) big(...args.map((a) => a.v));
           else {
@@ -1382,6 +1391,478 @@ function execFnAssign(lv: RtLValue, expr: RtExpr, ctx: EvalCtx): void {
   L[name] = writeBits(L[name], w, lo, sw, v);
 }
 
+function initVXB(w: number, twoState?: boolean): VXB {
+  return { v: 0n, x: twoState ? 0n : maskB(w) };
+}
+
+function setLocal4(ctx: EvalCtx, name: string, r: VXB): void {
+  const w = ctx.LW![name];
+  const m = maskB(w);
+  const x = ctx.L2S?.[name] ? 0n : r.x & m;
+  const v = r.v & m & ~x;
+  ctx.LVX![name] = { v, x };
+  ctx.L![name] = low32(v);
+  if (w > 32) ctx.LBIG![name] = v;
+}
+
+function writeFnLValue4(lv: RtLValue, r: VXB, ctx: EvalCtx): void {
+  if (lv.parts) {
+    let shift = 0n;
+    for (let i = lv.parts.length - 1; i >= 0; i--) {
+      const part = lv.parts[i];
+      const pw = lvalueWidth(part, ctx);
+      const pm = maskB(pw);
+      writeFnLValue4(part, { v: (r.v >> shift) & pm, x: (r.x >> shift) & pm }, ctx);
+      shift += BigInt(pw);
+    }
+    return;
+  }
+  const LVX = ctx.LVX!,
+    LW = ctx.LW!;
+  const name = lv.name;
+  if (!(name in LVX)) {
+    if (lv.mem) {
+      const idx = indexOf((lv.sel as { idx: RtExpr }).idx, ctx);
+      if (idx !== null) ctx.K.writeMem?.(name, Number(idx), r.v & ~r.x);
+      return;
+    }
+    if (lv.sel) {
+      const at = selBounds(lv.sel as FnSel, ctx);
+      if (at) ctx.K.writeSigSlice?.(name, at[0], at[1], r.v, r.x);
+      return;
+    }
+    ctx.K.writeSig?.(name, r.v, r.x);
+    return;
+  }
+  const w = LW[name];
+  const sel = lv.sel as FnSel | null;
+  const at: [bigint, number] | null = sel ? selBounds(sel, ctx) : [0n, w];
+  if (!at) return;
+  setLocal4(ctx, name, insertPlanes(LVX[name], w, at[0], at[1], r));
+}
+
+function execFnAssign4(lv: RtLValue, expr: RtExpr, ctx: EvalCtx): void {
+  const [aw, as_] = assignCtx(lv, expr, ctx);
+  const r = evalBig(expr, ctx, aw, as_);
+  writeFnLValue4(lv, r, ctx);
+}
+
+function execFnStmt4(s: RtStmt, ctx: EvalCtx, fnName: string): FnFlow {
+  switch (s.type) {
+    case 'block':
+      for (const st of s.stmts) {
+        const flow = execFnStmt4(st, ctx, fnName);
+        if (flow !== 'normal') return flow;
+      }
+      return 'normal';
+    case 'if':
+      if (isTrue(s.cond, ctx)) return execFnStmt4(s.then, ctx, fnName);
+      if (s.else) return execFnStmt4(s.else, ctx, fnName);
+      return 'normal';
+    case 'case': {
+      const [cw, cs] = caseCtx(s, ctx);
+      const subj = evalBig(s.subject, ctx, cw, cs);
+      const hit = (e: RtExpr): boolean => caseMatchBig(s.kind, subj, e, ctx, cw, cs);
+      let dflt: RtStmt | null = null;
+      for (const item of s.items) {
+        if (item.exprs === null) {
+          dflt = item.body;
+          continue;
+        }
+        if (item.exprs.some(hit)) {
+          return execFnStmt4(item.body, ctx, fnName);
+        }
+      }
+      if (dflt) return execFnStmt4(dflt, ctx, fnName);
+      return 'normal';
+    }
+    case 'ba':
+      execFnAssign4(s.lv, s.expr, ctx);
+      return 'normal';
+    case 'for': {
+      execFnAssign4(s.init.lv, s.init.expr, ctx);
+      let guard = 0;
+      while (isTrue(s.cond, ctx)) {
+        const flow = execFnStmt4(s.body, ctx, fnName);
+        if (flow === 'break') break;
+        if (flow === 'return') return 'return';
+        if (s.stepPre) {
+          for (const sp of s.stepPre) execFnStmt4(sp, ctx, fnName);
+        }
+        execFnAssign4(s.step.lv, s.step.expr, ctx);
+        if (++guard > 1_000_000) throw new Error('for loop exceeded 1M iterations');
+      }
+      return 'normal';
+    }
+    case 'while': {
+      let guard = 0;
+      while (isTrue(s.cond, ctx)) {
+        const flow = execFnStmt4(s.body, ctx, fnName);
+        if (flow === 'break') break;
+        if (flow === 'return') return 'return';
+        if (++guard > 1_000_000) throw new Error('while loop exceeded 1M iterations');
+      }
+      return 'normal';
+    }
+    case 'dowhile': {
+      let guard = 0;
+      do {
+        const flow = execFnStmt4(s.body, ctx, fnName);
+        if (flow === 'break') break;
+        if (flow === 'return') return 'return';
+        if (++guard > 1_000_000) throw new Error('do-while loop exceeded 1M iterations');
+      } while (isTrue(s.cond, ctx));
+      return 'normal';
+    }
+    case 'repeat': {
+      const n = evalRepeatCount(s.count, ctx);
+      if (n > 1_000_000) throw new Error('repeat loop exceeded 1M iterations');
+      for (let i = 0; i < n; i++) {
+        const flow = execFnStmt4(s.body, ctx, fnName);
+        if (flow === 'break') break;
+        if (flow === 'return') return 'return';
+      }
+      return 'normal';
+    }
+    case 'forever': {
+      let guard = 0;
+      for (;;) {
+        const flow = execFnStmt4(s.body, ctx, fnName);
+        if (flow === 'break') break;
+        if (flow === 'return') return 'return';
+        if (++guard > 1_000_000) throw new Error('forever loop exceeded 1M iterations');
+      }
+      return 'normal';
+    }
+    case 'break':
+      return 'break';
+    case 'continue':
+      return 'continue';
+    case 'return':
+      if (s.expr !== null) {
+        execFnAssign4({ name: fnName, sel: null }, s.expr, ctx);
+      }
+      return 'return';
+    case 'taskcall': {
+      if (s.isFnCall) {
+        const fd = ctx.design.functions.get(s.name);
+        const args = s.args.map((a, i) => {
+          const inp = fd?.inputs[i];
+          const r = evalBig(
+            a,
+            ctx,
+            Math.max(inp?.width ?? 32, selfWidth(a, ctx)),
+            selfSigned(a, ctx),
+          );
+          return inp?.twoState ? { v: r.v & ~r.x, x: 0n } : r;
+        });
+        ctx.K.fn4?.[s.name]?.(...args);
+        return 'normal';
+      }
+      throw new Error('task call inside function');
+    }
+    case 'nba':
+      throw new Error('non-blocking assignment inside function');
+    case 'delay':
+      throw new Error('delay inside function');
+    case 'event':
+      throw new Error('event control inside function');
+    case 'wait':
+      throw new Error('wait statement inside function');
+    case 'syscall':
+      return 'normal';
+    default:
+      throw new Error('unsupported statement in function: ' + (s as { type?: string }).type);
+  }
+}
+
+/** 4-state function evaluator supporting unknown arguments and module-variable x writes (F273). */
+export function make4StateFn(fn: RtFunction, ctx: EvalCtx): (...args: VXB[]) => VXB {
+  const staticLocals = (fn.locals ?? []).filter((l) => l.static);
+  const retIsStatic = !fn.automatic && !fn.isVoid;
+  let SL4: Record<string, VXB> | null = null;
+  const initStatic4 = (): Record<string, VXB> => {
+    const sl: Record<string, VXB> = Object.create(null);
+    const ictx: EvalCtx = {
+      ...ctx,
+      L: Object.create(null),
+      LW: Object.create(null),
+      LS: Object.create(null),
+      LBIG: Object.create(null),
+      LVX: Object.create(null),
+      L2S: Object.create(null),
+    };
+    for (const inp of fn.inputs) {
+      ictx.LW![inp.name] = inp.width;
+      ictx.LS![inp.name] = !!inp.signed;
+      ictx.L2S![inp.name] = !!inp.twoState;
+      setLocal4(ictx, inp.name, initVXB(inp.width, inp.twoState));
+    }
+    for (const loc of fn.locals ?? []) {
+      ictx.LW![loc.name] = loc.width;
+      ictx.LS![loc.name] = !!loc.signed;
+      ictx.L2S![loc.name] = !!loc.twoState;
+      setLocal4(ictx, loc.name, initVXB(loc.width, loc.twoState));
+    }
+    if (!fn.isVoid) {
+      ictx.LW![fn.name] = fn.width;
+      ictx.LS![fn.name] = !!fn.signed;
+      ictx.L2S![fn.name] = !!fn.twoState;
+      setLocal4(ictx, fn.name, initVXB(fn.width, fn.twoState));
+    }
+    for (const loc of staticLocals) {
+      if (loc.init) execFnAssign4({ name: loc.name, sel: null }, loc.init, ictx);
+      sl[loc.name] = ictx.LVX![loc.name];
+    }
+    if (retIsStatic) {
+      sl[fn.name] = ictx.LVX![fn.name];
+    }
+    SL4 = sl;
+    return sl;
+  };
+  return (...args) => {
+    const sl = SL4 ?? (staticLocals.length > 0 || retIsStatic ? initStatic4() : null);
+    const fctx: EvalCtx = {
+      ...ctx,
+      L: Object.create(null),
+      LW: Object.create(null),
+      LS: Object.create(null),
+      LBIG: Object.create(null),
+      LVX: Object.create(null),
+      L2S: Object.create(null),
+    };
+    fn.inputs.forEach((inp, i) => {
+      fctx.LW![inp.name] = inp.width;
+      fctx.LS![inp.name] = !!inp.signed;
+      fctx.L2S![inp.name] = !!inp.twoState;
+      setLocal4(fctx, inp.name, args[i] ?? { v: 0n, x: 0n });
+    });
+    for (const loc of fn.locals ?? []) {
+      fctx.LW![loc.name] = loc.width;
+      fctx.LS![loc.name] = !!loc.signed;
+      fctx.L2S![loc.name] = !!loc.twoState;
+      setLocal4(fctx, loc.name, sl && loc.static ? sl[loc.name] : initVXB(loc.width, loc.twoState));
+    }
+    if (!fn.isVoid) {
+      fctx.LW![fn.name] = fn.width;
+      fctx.LS![fn.name] = !!fn.signed;
+      fctx.L2S![fn.name] = !!fn.twoState;
+      setLocal4(fctx, fn.name, sl && retIsStatic ? sl[fn.name] : initVXB(fn.width, fn.twoState));
+    }
+    try {
+      execFnStmt4(fn.body, fctx, fn.name);
+    } finally {
+      if (sl) {
+        for (const loc of staticLocals) {
+          sl[loc.name] = fctx.LVX![loc.name];
+        }
+        if (retIsStatic) {
+          sl[fn.name] = fctx.LVX![fn.name];
+        }
+      }
+    }
+    return fn.isVoid ? { v: 0n, x: 0n } : fctx.LVX![fn.name];
+  };
+}
+
+function definitelyAssignsVar(s: RtStmt | null, target: string, fnName: string): boolean {
+  if (!s) return false;
+  switch (s.type) {
+    case 'ba':
+      return !s.lv.parts && !(s.lv as RtLValue).mem && !s.lv.sel && s.lv.name === target;
+    case 'return':
+      return s.expr !== null && target === fnName;
+    case 'block': {
+      for (const st of s.stmts) {
+        if (definitelyAssignsVar(st, target, fnName)) return true;
+        if (st.type === 'return' || st.type === 'break' || st.type === 'continue') break;
+      }
+      return false;
+    }
+    case 'if':
+      return (
+        s.else !== null &&
+        definitelyAssignsVar(s.then, target, fnName) &&
+        definitelyAssignsVar(s.else, target, fnName)
+      );
+    case 'case':
+      return (
+        s.items.some((it) => it.exprs === null) &&
+        s.items.every((it) => definitelyAssignsVar(it.body, target, fnName))
+      );
+    default:
+      return false;
+  }
+}
+
+/** Determine which functions require 4-state execution even when called with 2-state arguments. */
+export function computeFnNeeds4(design: Design): Record<string, boolean> {
+  const needs: Record<string, boolean> = Object.create(null);
+  const callees = new Map<string, Set<string>>();
+
+  for (const [flat, fn] of design.functions) {
+    const fnLocals = new Set<string>([
+      ...(fn.isVoid ? [] : [fn.name]),
+      ...fn.inputs.map((i) => i.name),
+      ...(fn.locals?.map((l) => l.name) ?? []),
+    ]);
+    const calls = new Set<string>();
+    callees.set(flat, calls);
+    let direct = !!fn.isVoid;
+    if (!direct && !fn.isVoid && !fn.twoState && !definitelyAssignsVar(fn.body, fn.name, fn.name)) {
+      direct = true;
+    }
+    if (!direct && (fn.locals ?? []).some((l) => !l.twoState)) {
+      direct = true;
+    }
+
+    const scanLv = (lv: RtLValue): void => {
+      if (lv.parts) {
+        for (const p of lv.parts) scanLv(p);
+        return;
+      }
+      if (!fnLocals.has(lv.name)) direct = true;
+      if (lv.sel) {
+        const sel = lv.sel as FnSel;
+        if (sel.idx) scanExpr(sel.idx);
+        if (sel.msb) scanExpr(sel.msb);
+        if (sel.lsb) scanExpr(sel.lsb);
+        if (sel.base) scanExpr(sel.base);
+      }
+    };
+    const scanExpr = (e: RtExpr | null | undefined): void => {
+      if (!e || typeof e !== 'object') return;
+      switch (e.type) {
+        case 'num':
+          if (e.fill === 'x' || e.fill === 'z' || e.xmask || e.zmask || e.wideX || e.wideZ) {
+            direct = true;
+          }
+          return;
+        case 'id':
+          if (!fnLocals.has(e.name)) direct = true;
+          return;
+        case 'sel': {
+          if (!fnLocals.has(e.name)) direct = true;
+          const sel = e.sel as FnSel;
+          if (sel.idx) scanExpr(sel.idx);
+          if (sel.msb) scanExpr(sel.msb);
+          if (sel.lsb) scanExpr(sel.lsb);
+          if (sel.base) scanExpr(sel.base);
+          return;
+        }
+        case 'memread':
+          direct = true;
+          scanExpr(e.idx);
+          return;
+        case 'cast':
+          scanExpr(e.expr);
+          return;
+        case 'un':
+          scanExpr(e.e);
+          return;
+        case 'bin':
+          if (e.op === '===' || e.op === '!==' || e.op === '==?' || e.op === '!=?') direct = true;
+          scanExpr(e.l);
+          scanExpr(e.r);
+          return;
+        case 'cond':
+          scanExpr(e.c);
+          scanExpr(e.t);
+          scanExpr(e.f);
+          return;
+        case 'concat':
+        case 'repl':
+          e.parts.forEach(scanExpr);
+          return;
+        case 'call':
+          calls.add(e.name);
+          e.args.forEach(scanExpr);
+          return;
+        case 'sys':
+          if (e.name === 'clog2') direct = true;
+          e.args?.forEach(scanExpr);
+          return;
+      }
+    };
+    const scanStmt = (s: RtStmt | null): void => {
+      if (!s) return;
+      switch (s.type) {
+        case 'block':
+          s.stmts.forEach(scanStmt);
+          return;
+        case 'if':
+          scanExpr(s.cond);
+          scanStmt(s.then);
+          scanStmt(s.else);
+          return;
+        case 'case':
+          if (s.kind !== 'case') direct = true;
+          scanExpr(s.subject);
+          s.items.forEach((it) => {
+            it.exprs?.forEach(scanExpr);
+            scanStmt(it.body);
+          });
+          return;
+        case 'ba':
+        case 'nba':
+          scanLv(s.lv as RtLValue);
+          scanExpr(s.expr);
+          return;
+        case 'for':
+          scanLv(s.init.lv as RtLValue);
+          scanExpr(s.init.expr);
+          scanExpr(s.cond);
+          s.stepPre?.forEach(scanStmt);
+          scanLv(s.step.lv as RtLValue);
+          scanExpr(s.step.expr);
+          scanStmt(s.body);
+          return;
+        case 'while':
+        case 'dowhile':
+          scanExpr(s.cond);
+          scanStmt(s.body);
+          return;
+        case 'repeat':
+          scanExpr(s.count);
+          scanStmt(s.body);
+          return;
+        case 'forever':
+          scanStmt(s.body);
+          return;
+        case 'return':
+          if (s.expr) scanExpr(s.expr);
+          return;
+        case 'taskcall':
+          s.args.forEach(scanExpr);
+          if (s.isFnCall) calls.add(s.name);
+          return;
+      }
+    };
+
+    for (const l of fn.locals ?? []) {
+      if (l.init) scanExpr(l.init);
+    }
+    scanStmt(fn.body);
+    needs[flat] = direct;
+  }
+
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const [flat, calls] of callees) {
+      if (needs[flat]) continue;
+      for (const c of calls) {
+        if (needs[c]) {
+          needs[flat] = true;
+          changed = true;
+          break;
+        }
+      }
+    }
+  }
+  return needs;
+}
+
 /** an evaluated index as a signed position, as indexOf in wide.ts */
 function position(e: RtExpr, v: number, ctx: EvalCtx): number {
   const w = selfWidth(e, ctx);
@@ -1435,6 +1916,10 @@ export function eval4(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): VX {
       return ext4({ v: (e.value & mw & ~x) >>> 0, x }, e.width, W, numSignExtends(e, sx));
     }
     case 'id': {
+      if (ctx.LVX && e.name in ctx.LVX) {
+        const r = ctx.LVX[e.name];
+        return ext4({ v: low32(r.v), x: low32(r.x) }, ctx.LW?.[e.name] ?? 32, W, sx);
+      }
       if (ctx.L && e.name in ctx.L)
         return ext4({ v: ctx.L[e.name], x: 0 }, ctx.LW?.[e.name] ?? 32, W, sx);
       const s = ctx.S[e.name];
@@ -1442,7 +1927,8 @@ export function eval4(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): VX {
       return ext4({ v: s.value, x: ((s.xmask | s.zmask) & maskOf(s.width)) >>> 0 }, s.width, W, sx);
     }
     case 'sel': {
-      const sig = !(ctx.L && e.name in ctx.L) ? ctx.S[e.name] : undefined;
+      const isLocal = !!((ctx.LVX && e.name in ctx.LVX) || (ctx.L && e.name in ctx.L));
+      const sig = !isLocal ? ctx.S[e.name] : undefined;
       const wide = sig?.wide ?? null;
       const base4 = wide ? { v: 0, x: 0 } : eval4({ type: 'id', name: e.name }, ctx);
       const slice = (lo: VX, w: number): VX => {
@@ -1714,7 +2200,12 @@ export function eval4(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): VX {
         const r = eval4(a, ctx, Math.max(iw, selfWidth(a, ctx)), selfSigned(a, ctx));
         return inp?.twoState ? { v: (r.v & ~r.x) >>> 0, x: 0 } : r;
       });
-      if (args.some((a) => a.x !== 0)) return ALLX;
+      if (ctx.K.fnNeeds4?.[e.name] || args.some((a) => a.x !== 0)) {
+        const f4 = ctx.K.fn4?.[e.name];
+        if (!f4) return ALLX;
+        const r = f4(...args.map((a) => ({ v: BigInt(a.v >>> 0), x: BigInt(a.x >>> 0) })));
+        return ext4({ v: low32(r.v), x: low32(r.x) }, fw, W, sx);
+      }
       const f = ctx.K.fn[e.name];
       if (!f) throw new Error('unknown function: ' + e.name);
       return ext4({ v: f(...args.map((a) => a.v)), x: 0 }, fw, W, sx);

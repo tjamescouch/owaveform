@@ -270,8 +270,11 @@ export function evalBig(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): VXB {
         );
         return inp?.twoState ? { v: r.v & ~r.x, x: 0n } : r;
       });
-      // function bodies are 2-state: any x argument yields all-x
-      if (args.some((a) => a.x)) return { v: 0n, x: maskB(W) };
+      if (ctx.K.fnNeeds4?.[e.name] || args.some((a) => a.x !== 0n)) {
+        const f4 = ctx.K.fn4?.[e.name];
+        if (!f4) return { v: 0n, x: maskB(W) };
+        return extB(f4(...args), fw, W, sx);
+      }
       const big = ctx.K.fnBig?.[e.name];
       if (big) return extB({ v: big(...args.map((a) => a.v)), x: 0n }, fw, W, sx);
       const f = ctx.K.fn[e.name];
@@ -301,6 +304,7 @@ export function evalBig(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): VXB {
 }
 
 function readId(name: string, ctx: EvalCtx): VXB {
+  if (ctx.LVX && name in ctx.LVX) return ctx.LVX[name];
   if (ctx.L && name in ctx.L) return { v: ctx.LBIG?.[name] ?? BigInt(ctx.L[name] >>> 0), x: 0n };
   const s = ctx.S[name];
   if (!s) throw new Error('unknown identifier: ' + name);

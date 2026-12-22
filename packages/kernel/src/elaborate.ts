@@ -470,7 +470,7 @@ export function elaborate(ast: AstDesign, topName?: string): Design {
     tasks: new Map(),
   };
 
-  const procBlockScopes = new WeakMap<Block, LexScope>();
+  const procBlockScopes: ProcBlockScopes = new WeakMap();
   const packages = new Map<string, LexScope>();
   const modUnitScopes = new Map<Module, LexScope | null>();
   const runningUnit = createScope('unit', '', null, undefined, packages);
@@ -1045,7 +1045,7 @@ function instantiatePass1(
   modules: Map<string, Module>,
   out: Design,
   stack: Set<string>,
-  procBlockScopes: WeakMap<Block, LexScope>,
+  procBlockScopes: ProcBlockScopes,
   packages: Map<string, LexScope>,
   modUnitScopes: Map<Module, LexScope | null>,
   instLoc?: Loc,
@@ -1376,11 +1376,94 @@ function elaborateBlockLocalItemPass1(item: BlockDeclItem, scope: LexScope, out:
   }
 }
 
+type ProcBlockScopes = WeakMap<LexScope, WeakMap<Block, LexScope>>;
+
+function setProcBlockScope(
+  map: ProcBlockScopes,
+  parent: LexScope,
+  blk: Block,
+  child: LexScope,
+): void {
+  let sub = map.get(parent);
+  if (!sub) map.set(parent, (sub = new WeakMap()));
+  sub.set(blk, child);
+}
+
+function getProcBlockScope(
+  map: ProcBlockScopes,
+  parent: LexScope,
+  blk: Block,
+): LexScope | undefined {
+  return map.get(parent)?.get(blk);
+}
+
+function astExprHasCall(e: Expr | null | undefined): boolean {
+  if (!e || typeof e !== 'object') return false;
+  switch (e.type) {
+    case 'call':
+      return true;
+    case 'sel':
+      if (e.steps && e.steps.some((st) => st.sels.some(astSelectHasCall))) return true;
+      if (e.path && e.path.some((seg) => astExprHasCall(seg.idx))) return true;
+      if (e.sels && e.sels.some(astSelectHasCall)) return true;
+      return astSelectHasCall(e.sel);
+    case 'id':
+      if (e.steps && e.steps.some((st) => st.sels.some(astSelectHasCall))) return true;
+      if (e.path && e.path.some((seg) => astExprHasCall(seg.idx))) return true;
+      return false;
+    case 'cast':
+      return astExprHasCall(e.expr);
+    case 'un':
+      return astExprHasCall(e.e);
+    case 'bin':
+      return astExprHasCall(e.l) || astExprHasCall(e.r);
+    case 'cond':
+      return astExprHasCall(e.c) || astExprHasCall(e.t) || astExprHasCall(e.f);
+    case 'concat':
+      return e.parts.some(astExprHasCall);
+    case 'repl':
+      return astExprHasCall(e.count) || e.parts.some(astExprHasCall);
+    case 'pattern':
+      return astExprHasCall(e.repeat) || e.items.some(astExprHasCall);
+    case 'sys':
+      return (e.args ?? []).some(astExprHasCall);
+    default:
+      return false;
+  }
+}
+
+function astSelectHasCall(sel: Select): boolean {
+  if (sel.type === 'bit') return astExprHasCall(sel.idx);
+  if (sel.type === 'part') return astExprHasCall(sel.msb) || astExprHasCall(sel.lsb);
+  return astExprHasCall(sel.base);
+}
+
+function astLValueHasCall(lv: LValue): boolean {
+  if (lv.parts) return lv.parts.some(astLValueHasCall);
+  if (lv.steps && lv.steps.length > 0) return lv.steps.some((st) => st.sels.some(astSelectHasCall));
+  if (lv.sels) return lv.sels.some(astSelectHasCall);
+  if (lv.sel) return astSelectHasCall(lv.sel);
+  return false;
+}
+
+function astLValueToExpr(lv: LValue): Expr {
+  if (lv.parts) {
+    return { type: 'concat', parts: lv.parts.map(astLValueToExpr) };
+  }
+  const p = {
+    ...(lv.path ? { path: lv.path } : {}),
+    ...(lv.steps ? { steps: lv.steps } : {}),
+  };
+  if (lv.sels) return { type: 'sel', name: lv.name, ...p, sel: lv.sels[0], sels: lv.sels };
+  if (lv.sel) return { type: 'sel', name: lv.name, ...p, sel: lv.sel };
+  return { type: 'id', name: lv.name, ...p };
+}
+
 function scanProcStmtPass1(
   stmt: Stmt | null,
   scope: LexScope,
   out: Design,
-  procBlockScopes: WeakMap<Block, LexScope>,
+  procBlockScopes: ProcBlockScopes,
 ): void {
   if (!stmt) return;
   switch (stmt.type) {
@@ -1396,7 +1479,7 @@ function scanProcStmtPass1(
           scope.children.set(seg, blkScope);
         }
         scope.actions.push({ kind: 'child', scope: blkScope });
-        procBlockScopes.set(stmt, blkScope);
+        setProcBlockScope(procBlockScopes, scope, stmt, blkScope);
         for (const d of stmt.decls ?? []) {
           elaborateBlockLocalItemPass1(d, blkScope, out);
         }
@@ -1474,7 +1557,7 @@ function elaborateItemsPass1(
   modules: Map<string, Module>,
   out: Design,
   stack: Set<string>,
-  procBlockScopes: WeakMap<Block, LexScope>,
+  procBlockScopes: ProcBlockScopes,
   skipModuleTopParams: boolean,
   packages: Map<string, LexScope>,
   modUnitScopes: Map<Module, LexScope | null>,
@@ -2197,7 +2280,7 @@ function elaboratePass2(
   scope: LexScope,
   rootScope: LexScope,
   out: Design,
-  procBlockScopes: WeakMap<Block, LexScope>,
+  procBlockScopes: ProcBlockScopes,
   defaultsOnly = false,
 ): void {
   let synthSeq = 0;
@@ -3707,9 +3790,14 @@ function elaboratePass2(
           ...fn.inputs.map((i) => i.name),
           ...(fn.locals?.map((l) => l.name) ?? []),
         ]);
-        const slotName = taken.has(n) ? `${n}$${++counter}` : n;
+        // Always allocate a distinct $-qualified slot name so block-scoped locals
+        // cannot collide in `L` with top-module signals read/written outside the block (F272).
+        let slotName = `${n}$${++counter}`;
+        while (taken.has(slotName) || out.signals.has(slotName) || out.memories.has(slotName)) {
+          slotName = `${n}$${++counter}`;
+        }
         nextLocals.set(n, {
-          ...(slotName !== n ? { slot: slotName } : {}),
+          slot: slotName,
           width: info.width,
           lsb: info.lsb,
           ...(info.signed ? { signed: true } : {}),
@@ -3861,6 +3949,97 @@ function elaboratePass2(
     return { lv: elv.lv, expr: clonedRhs };
   }
 
+  /** Lower an assignment, hoisting call-bearing LHS indices on compound assignments and ++/--
+   * into single-evaluation temporaries (F278). */
+  function lowerAssignWithHoist(
+    curScope: LexScope,
+    item: { lv: LValue; expr: Expr; compoundOp?: string; compoundRhs?: Expr },
+    loc: Loc,
+    locals?: Locals,
+    activeFn?: RtFunction,
+  ): { pre: RtStmt[]; lv: RtLValue; expr: Expr } {
+    if (!item.compoundOp || !item.compoundRhs || !astLValueHasCall(item.lv)) {
+      const pair = lowerAssignPair(curScope, item.lv, item.expr, locals);
+      return { pre: [], lv: pair.lv, expr: pair.expr };
+    }
+    const pre: RtStmt[] = [];
+    const hoistLocals: Locals | undefined = locals ? new Map(locals) : undefined;
+    const hoistScope = !locals ? createScope('gen', curScope.path, curScope) : curScope;
+
+    const hoistExpr = (idxExpr: Expr): Expr => {
+      if (!astExprHasCall(idxExpr)) return idxExpr;
+      const clonedIdx = cloneExprIn(curScope, idxExpr, locals) as Expr;
+      const wctx = widthCtxFor(locals);
+      const iw = exprWidth(clonedIdx, wctx);
+      const is_ = exprSigned(clonedIdx, wctx);
+      if (hoistLocals && activeFn) {
+        let slot = `__owf_cidx$${++synthSeq}`;
+        while (out.signals.has(slot) || out.memories.has(slot)) {
+          slot = `__owf_cidx$${++synthSeq}`;
+        }
+        if (!activeFn.locals) activeFn.locals = [];
+        activeFn.locals.push({ name: slot, width: iw, ...(is_ ? { signed: true } : {}) });
+        hoistLocals.set(slot, { slot, width: iw, lsb: 0, ...(is_ ? { signed: true } : {}) });
+        pre.push({ type: 'ba', lv: { name: slot, sel: null }, expr: clonedIdx, loc });
+        return { type: 'id', name: slot };
+      }
+      let tmpFlat: string;
+      do {
+        tmpFlat = `__owf_cidx_${synthSeq++}`;
+      } while (out.signals.has(tmpFlat));
+      const refName = `__owf_cref_${synthSeq}`;
+      declareSignal(out, tmpFlat, null, 'reg', iw, is_, false);
+      hoistScope.names.set(refName, { kind: 'sig', flat: tmpFlat });
+      hoistScope.types.set(refName, {
+        width: iw,
+        lsb: 0,
+        signed: is_,
+        twoState: false,
+        dims: [{ left: iw - 1, right: 0 }],
+      });
+      pre.push({ type: 'ba', lv: { name: tmpFlat, sel: null }, expr: clonedIdx, loc });
+      return { type: 'id', name: refName };
+    };
+
+    const hoistSel = (sel: Select): Select => {
+      if (sel.type === 'bit') return { type: 'bit', idx: hoistExpr(sel.idx) };
+      if (sel.type === 'part') {
+        return { type: 'part', msb: hoistExpr(sel.msb), lsb: hoistExpr(sel.lsb) };
+      }
+      return { type: sel.type, base: hoistExpr(sel.base), width: sel.width };
+    };
+
+    const hoistLv = (lv: LValue): LValue => {
+      if (lv.parts) return { ...lv, parts: lv.parts.map(hoistLv) };
+      if (lv.steps && lv.steps.length > 0) {
+        const steps = lv.steps.map((st) => ({ name: st.name, sels: st.sels.map(hoistSel) }));
+        const leafSels = steps[steps.length - 1].sels;
+        return {
+          ...lv,
+          steps,
+          sel: leafSels.length === 1 ? leafSels[0] : null,
+          sels: leafSels.length > 1 ? leafSels : null,
+        };
+      }
+      if (lv.sels) {
+        const sels = lv.sels.map(hoistSel);
+        return { ...lv, sel: sels[0], sels };
+      }
+      if (lv.sel) return { ...lv, sel: hoistSel(lv.sel) };
+      return lv;
+    };
+
+    const cleanLv = hoistLv(item.lv);
+    const cleanExpr: Expr = {
+      type: 'bin',
+      op: item.compoundOp,
+      l: astLValueToExpr(cleanLv),
+      r: item.compoundRhs,
+    };
+    const pair = lowerAssignPair(hoistScope, cleanLv, cleanExpr, hoistLocals);
+    return { pre, lv: pair.lv, expr: pair.expr };
+  }
+
   type RoutineKind = 'none' | 'fn' | 'voidFn' | 'task';
 
   function cloneStmtIn(
@@ -3885,7 +4064,9 @@ function elaboratePass2(
             ],
           };
         }
-        const blkScope = !locals ? (procBlockScopes.get(s) ?? curScope) : curScope;
+        const blkScope = !locals
+          ? (getProcBlockScope(procBlockScopes, curScope, s) ?? curScope)
+          : curScope;
         return {
           type: 'block',
           stmts: s.stmts.map((st) =>
@@ -3916,21 +4097,26 @@ function elaboratePass2(
         };
       }
       case 'for': {
-        const initPair = lowerAssignPair(curScope, s.init.lv, s.init.expr, locals);
-        const stepPair = lowerAssignPair(curScope, s.step.lv, s.step.expr, locals);
-        return {
-          ...s,
+        const initRes = lowerAssignWithHoist(curScope, s.init, s.loc, locals, activeFn);
+        const stepRes = lowerAssignWithHoist(curScope, s.step, s.loc, locals, activeFn);
+        const forNode: RtStmt = {
+          type: 'for',
           init: {
-            lv: initPair.lv as never,
-            expr: initPair.expr,
+            lv: initRes.lv as never,
+            expr: initRes.expr,
           },
           cond: cloneExprIn(curScope, s.cond, locals) as Expr,
           step: {
-            lv: stepPair.lv as never,
-            expr: stepPair.expr,
+            lv: stepRes.lv as never,
+            expr: stepRes.expr,
           },
+          ...(stepRes.pre.length > 0 ? { stepPre: stepRes.pre } : {}),
           body: cloneStmtIn(curScope, s.body, locals, activeFn, loopDepth + 1, routineKind),
+          loc: s.loc,
         };
+        return initRes.pre.length > 0
+          ? { type: 'block', stmts: [...initRes.pre, forNode] }
+          : forNode;
       }
       case 'while':
         return {
@@ -4150,6 +4336,18 @@ function elaboratePass2(
           locals,
         );
         if (unpackedStmt) return unpackedStmt;
+        if (s.type === 'ba') {
+          const lowered = lowerAssignWithHoist(curScope, s, s.loc, locals, activeFn);
+          const baNode: RtStmt = {
+            type: 'ba',
+            lv: lowered.lv as never,
+            expr: lowered.expr,
+            loc: s.loc,
+          };
+          return lowered.pre.length > 0
+            ? { type: 'block', stmts: [...lowered.pre, baNode] }
+            : baNode;
+        }
         const pair = lowerAssignPair(curScope, s.lv, s.expr, locals);
         return {
           ...s,
@@ -4528,8 +4726,11 @@ export function collectReads(
         });
         return;
       case 'for':
+        walkLValueReads(s.init.lv as RtLValue, locals);
         walkExpr(s.init.expr, locals);
         walkExpr(s.cond, locals);
+        s.stepPre?.forEach((sp) => walkStmt(sp, locals));
+        walkLValueReads(s.step.lv as RtLValue, locals);
         walkExpr(s.step.expr, locals);
         walkStmt(s.body, locals);
         return;
@@ -4674,6 +4875,7 @@ export function collectWrites(
       break;
     case 'for':
       collectLValueWrites(s.init.lv as RtLValue, into, skipLocals);
+      s.stepPre?.forEach((sp) => collectWrites(sp, into, design, seenTasks, skipLocals));
       collectLValueWrites(s.step.lv as RtLValue, into, skipLocals);
       collectWrites(s.body, into, design, seenTasks, skipLocals);
       break;
