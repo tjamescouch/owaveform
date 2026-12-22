@@ -696,8 +696,68 @@ body.focus #timingBar {
 }
 /* ---------- phase 3: gutter tree, filter, markers ---------- */
 #gutterHead {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   padding: 4px 8px;
   border-bottom: 1px solid var(--line);
+}
+#sigFilter {
+  flex: 1;
+  min-width: 0;
+}
+/* how many signals are hidden; pressing it lists them so they can be shown */
+#hiddenChip {
+  flex: none;
+  padding: 2px 8px;
+  background: transparent;
+  color: var(--dim);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0;
+}
+#hiddenChip:hover,
+#hiddenChip[aria-pressed='true'] {
+  color: var(--ink);
+  border-color: var(--faint);
+  background: var(--panel2);
+  filter: none;
+}
+.sigRow .hide {
+  flex: none;
+  margin-left: -2px;
+  padding: 0 5px;
+  min-height: 0;
+  background: transparent;
+  color: var(--dim);
+  border-radius: 3px;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
+  line-height: 18px;
+  opacity: 0;
+}
+.sigRow:hover .hide,
+.sigRow.sel .hide,
+.sigRow.isHidden .hide,
+.sigRow .hide:focus-visible {
+  opacity: 1;
+}
+.sigRow .hide:hover {
+  background: var(--panel2);
+  color: var(--ink);
+  filter: none;
+}
+.sigRow.isHidden .nm,
+.sigRow.isHidden .dot,
+.sigRow.isHidden .val {
+  opacity: 0.4;
+}
+.sigRow.isHidden .hide {
+  font-size: 10.5px;
+  color: var(--blue);
 }
 #sigFilter {
   width: 100%;

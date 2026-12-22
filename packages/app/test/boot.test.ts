@@ -216,6 +216,34 @@ b101 "
     expect(menuBtn.getAttribute('aria-expanded')).toBe('false');
   });
 
+  it('hides a signal, counts it, lists it again on request, and brings it back', () => {
+    const rowNames = () =>
+      [...document.querySelectorAll<HTMLElement>('.sigRow[data-sig]')].map((r) => r.dataset.sig);
+    const chip = document.getElementById('hiddenChip') as HTMLButtonElement;
+    const all = rowNames();
+    expect(all.length).toBeGreaterThan(1);
+    expect(chip.hidden).toBe(true);
+
+    const victim = all[1]!;
+    document.querySelector<HTMLElement>(`.sigRow[data-sig="${victim}"] .hide`)!.click();
+    expect(rowNames()).toEqual(all.filter((n) => n !== victim));
+    expect(chip.hidden).toBe(false);
+    expect(chip.textContent).toBe('1 hidden');
+
+    // a new run of the same design keeps it hidden
+    document.getElementById('run')!.click();
+    expect(rowNames()).toEqual(all.filter((n) => n !== victim));
+
+    chip.click(); // list hidden ones, marked
+    expect(rowNames()).toEqual(all);
+    const row = document.querySelector<HTMLElement>(`.sigRow[data-sig="${victim}"]`)!;
+    expect(row.classList.contains('isHidden')).toBe(true);
+    row.querySelector<HTMLElement>('.hide')!.click(); // show it again
+    expect(rowNames()).toEqual(all);
+    expect(document.querySelector('.sigRow.isHidden')).toBeNull();
+    expect(chip.hidden).toBe(true);
+  });
+
   it('runs past the old 4,000-cycle limit, and clamps at the new one', () => {
     const cycles = document.getElementById('cycles') as HTMLInputElement;
     const status = document.getElementById('status')!;

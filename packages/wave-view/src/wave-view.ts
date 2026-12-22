@@ -8,7 +8,7 @@
  * Navigation: hierarchy tree from dotted names (tree.ts) with collapse and
  * search, drag-reorder, per-signal radix/color, selection, named markers with
  * a Δ table, and keyboard: ←/→ pan, +/- zoom, n/p transition jump on the
- * selected signal, m marker, f fit.
+ * selected signal, m marker, f fit, h hide the selected signal.
  *
  * Touch: a tap reads the values there and selects the lane, the cursor drags,
  * one finger pans and two zoom; the buttons in #measure stand in for the keys.
@@ -57,6 +57,8 @@ export interface WaveSession {
   /** fit: the view shows the whole run, and keeps doing so when resized */
   view: { x0: number; pps: number; yOff: number; fit?: boolean };
   selected: string | null;
+  /** signals hidden from the list, by full name (absent in older sessions) */
+  hidden?: string[];
 }
 
 const COLORS = {
@@ -89,6 +91,8 @@ export class WaveView {
   // display model
   private collapsed = new Set<string>();
   private filter = '';
+  private hidden = new Set<string>();
+  private showHidden = false;
   private orderMap = new Map<string, number>();
   private rows: Row[] = [];
   private radix: Record<string, Radix> = {};
@@ -113,6 +117,7 @@ export class WaveView {
   private tMarkerEl!: HTMLElement;
   private tDeltaEl!: HTMLElement;
   private filterEl!: HTMLInputElement;
+  private hiddenChip!: HTMLButtonElement;
   private markerPanel!: HTMLElement;
   private dragSel!: HTMLElement;
   private dragMode: 'pan' | 'zoom' = 'zoom';
@@ -171,7 +176,7 @@ export class WaveView {
       </div>
       <div id="waveBody">
         <div id="gutter">
-          <div id="gutterHead"><input id="sigFilter" type="search" placeholder="filter signals" aria-label="Filter signals" /></div>
+          <div id="gutterHead"><input id="sigFilter" type="search" placeholder="filter signals" aria-label="Filter signals" /><button id="hiddenChip" type="button" aria-pressed="false" hidden></button></div>
           <div id="gutterScroll"></div>
         </div>
         <div id="canvasWrap" tabindex="0" role="application" aria-label="Waveform. Arrow keys pan, plus and minus zoom, n and p jump transitions.">
@@ -192,6 +197,7 @@ export class WaveView {
     this.tMarkerEl = q('#tMarker');
     this.tDeltaEl = q('#tDelta');
     this.filterEl = q('#sigFilter') as HTMLInputElement;
+    this.hiddenChip = q('#hiddenChip') as HTMLButtonElement;
     this.markerPanel = q('#markerPanel');
     this.dragSel = q('#dragSel');
     container.querySelectorAll('#dragMode button').forEach((btn) =>
@@ -222,6 +228,10 @@ export class WaveView {
 
     this.filterEl.addEventListener('input', () => {
       this.filter = this.filterEl.value;
+      this.refreshRows();
+    });
+    this.hiddenChip.addEventListener('click', () => {
+      this.showHidden = !this.showHidden;
       this.refreshRows();
     });
     this.bindMouse();
@@ -309,6 +319,7 @@ export class WaveView {
       markers: this.markers.map((m) => ({ ...m })),
       view: { ...this.view },
       selected: this.selected,
+      hidden: [...this.hidden],
     };
   }
 
@@ -319,6 +330,7 @@ export class WaveView {
     if (s.order) this.orderMap = new Map(Object.entries(s.order));
     if (s.markers) this.markers = s.markers.map((m) => ({ ...m }));
     if (s.selected !== undefined) this.selected = s.selected;
+    if (s.hidden) this.hidden = new Set(s.hidden);
     if (s.view) this.view = { ...s.view };
     this.refreshRows(false);
     this.applyView();
@@ -333,10 +345,34 @@ export class WaveView {
       collapsed: this.collapsed,
       filter: this.filter,
       order: this.orderMap.size ? this.orderMap : undefined,
+      hidden: this.hidden,
+      showHidden: this.showHidden,
     });
     this.rev++;
+    this.refreshHiddenChip();
     this.buildGutter();
     if (keepView) this.applyView();
+  }
+
+  /** How many of this design's signals are hidden, and the way back to them. */
+  private refreshHiddenChip(): void {
+    const n = this.allSigs.filter((sg) => this.hidden.has(sg.name)).length;
+    if (n === 0) this.showHidden = false;
+    this.hiddenChip.hidden = n === 0;
+    this.hiddenChip.textContent = this.showHidden ? 'done' : `${n} hidden`;
+    this.hiddenChip.setAttribute('aria-pressed', String(this.showHidden));
+    this.hiddenChip.title = this.showHidden
+      ? 'Stop listing hidden signals'
+      : `List the ${n} hidden signal${n === 1 ? '' : 's'}, to show ${n === 1 ? 'it' : 'them'} again`;
+  }
+
+  /** Hide a signal from the list, or bring a hidden one back. */
+  private setHidden(name: string, hide: boolean): void {
+    if (hide) this.hidden.add(name);
+    else this.hidden.delete(name);
+    if (hide && this.selected === name) this.selected = null;
+    this.refreshRows();
+    this.notify();
   }
 
   private laneSignals(): (SignalDef | null)[] {
@@ -638,7 +674,10 @@ export class WaveView {
       const sig = row.sig;
       const el = document.createElement('div');
       el.className =
-        'sigRow ' + (sig.width === 1 ? 'bit' : 'bus') + (this.selected === sig.name ? ' sel' : '');
+        'sigRow ' +
+        (sig.width === 1 ? 'bit' : 'bus') +
+        (this.selected === sig.name ? ' sel' : '') +
+        (row.hidden ? ' isHidden' : '');
       el.style.paddingLeft = 10 + row.depth * 14 + 'px';
       el.draggable = true;
       el.dataset.sig = sig.name;
@@ -646,7 +685,10 @@ export class WaveView {
       el.innerHTML =
         `<span class="dot" title="click: color"></span><span class="nm"></span>` +
         `<span class="w">${sig.width > 1 ? `[${(sig.lsb ?? 0) + sig.width - 1}:${sig.lsb ?? 0}]` : ''}</span>` +
-        `<span class="val" title="click: radix (hex/dec/bin/signed/ascii)">—</span>`;
+        `<span class="val" title="click: radix (hex/dec/bin/signed/ascii)">—</span>` +
+        (row.hidden
+          ? `<button type="button" class="hide" title="show this signal again" aria-label="Show signal">show</button>`
+          : `<button type="button" class="hide" title="hide this signal (h)" aria-label="Hide signal">&times;</button>`);
       el.querySelector('.nm')!.textContent = leaf;
       el.title = sig.name;
       (el.querySelector('.dot') as HTMLElement).style.background =
@@ -663,6 +705,10 @@ export class WaveView {
           '#' + this.sigColor(sig).toString(16).padStart(6, '0');
         this.applyView();
         this.notify();
+      });
+      el.querySelector('.hide')!.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.setHidden(sig.name, !row.hidden);
       });
       el.querySelector('.val')!.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -1075,6 +1121,9 @@ export class WaveView {
           break;
         case 'm':
           if (this.cursorStep != null) this.addMarkerAt(this.cursorStep);
+          break;
+        case 'h':
+          if (this.selected) this.setHidden(this.selected, true);
           break;
         case 'n':
         case 'p':

@@ -26,6 +26,8 @@ export interface SignalRow {
   kind: 'signal';
   sig: SignalDef;
   depth: number;
+  /** a hidden signal, listed only because hidden ones are being shown */
+  hidden?: boolean;
 }
 
 interface Node {
@@ -62,10 +64,14 @@ export interface RowsOptions {
   filter: string;
   /** manual ordering: signal name -> sort key (stable within scope) */
   order?: Map<string, number>;
+  /** signals the user hid, by full dotted name; they get no row ... */
+  hidden?: Set<string>;
+  /** ... unless this is set: then they are listed, marked `hidden` */
+  showHidden?: boolean;
 }
 
 export function rows(sigs: SignalDef[], opts: RowsOptions): Row[] {
-  const { collapsed, filter, order } = opts;
+  const { collapsed, filter, order, hidden, showHidden } = opts;
   const q = filter.trim().toLowerCase();
   const match = (s: SignalDef) => q === '' || s.name.toLowerCase().includes(q);
 
@@ -76,7 +82,12 @@ export function rows(sigs: SignalDef[], opts: RowsOptions): Row[] {
       : node.signals;
     for (const sig of sigs) {
       if (!match(sig)) continue;
-      target.push({ kind: 'signal', sig, depth });
+      if (hidden?.has(sig.name)) {
+        if (!showHidden) continue;
+        target.push({ kind: 'signal', sig, depth, hidden: true });
+      } else {
+        target.push({ kind: 'signal', sig, depth });
+      }
       any = true;
     }
     for (const child of node.scopes.values()) {
