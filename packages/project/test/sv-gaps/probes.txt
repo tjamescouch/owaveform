@@ -1,0 +1,965 @@
+One small self-checking program per SystemVerilog feature; see docs/SV-GAPS.md.
+A probe starts at '### name | area'. '//EXPECT:' gives what it must print, lines joined by '|';
+'(n/a)' means only that it must run. What owaveform does with each today is in status.json.
+
+### logic-and-bit | types
+//EXPECT: 5 1 0
+module tb; logic [3:0] a; bit b; bit c;
+initial begin a = 5; b = 1'b1; c = 1'bx; $display("%0d %0d %0d", a, b, c); $finish; end endmodule
+### int-types | types
+//EXPECT: -1 127 -32768 4294967295 -1
+module tb; byte a; shortint s; int unsigned u; longint l; int i;
+initial begin i = -1; a = 127; s = 16'h8000; u = -1; l = -1; $display("%0d %0d %0d %0d %0d", i, a, s, u, l); $finish; end endmodule
+### integer-time-types | types
+//EXPECT: 7 42
+module tb; integer i; time t;
+initial begin i = 7; t = 42; $display("%0d %0d", i, t); $finish; end endmodule
+### real | types
+//EXPECT: 3.500000 7
+module tb; real r; int i;
+initial begin r = 1.5 + 2.0; i = int'(r * 2.0); $display("%f %0d", r, i); $finish; end endmodule
+### shortreal-realtime | types
+//EXPECT: 2.5
+module tb; shortreal r; realtime t;
+initial begin r = 2.5; t = 1.0; $display("%g", r); $finish; end endmodule
+### real-system-functions | types
+//EXPECT: 3 4.000000 2.000000
+module tb; real r;
+initial begin r = 3.7; $display("%0d %f %f", $rtoi(r), $itor(4), $sqrt(4.0)); $finish; end endmodule
+### string-basic | types
+//EXPECT: hello world 11
+module tb; string s;
+initial begin s = "hello"; s = {s, " world"}; $display("%s %0d", s, s.len()); $finish; end endmodule
+### string-methods | types
+//EXPECT: ELL 42 1
+module tb; string s; string n; int v;
+initial begin s = "hello"; n = "42"; v = n.atoi(); $display("%s %0d %0d", s.substr(1,3).toupper(), v, s == "hello"); $finish; end endmodule
+### sformatf | types
+//EXPECT: v=0a!
+module tb; string s;
+initial begin s = $sformatf("v=%02h!", 8'd10); $display("%s", s); $finish; end endmodule
+### enum-basic | types
+//EXPECT: 1 2
+module tb; typedef enum logic [1:0] {IDLE, RUN, DONE} st_t; st_t s;
+initial begin s = RUN; $display("%0d %0d", s, DONE); $finish; end endmodule
+### enum-methods | types
+//EXPECT: RUN 2 0 3
+module tb; typedef enum {IDLE, RUN, DONE} st_t; st_t s;
+initial begin s = RUN; $display("%s %0d %0d %0d", s.name(), s.next(), s.first(), s.num()); $finish; end endmodule
+### enum-explicit-values | types
+//EXPECT: 4 9 10
+module tb; typedef enum int {A = 4, B = 9, C} e_t; e_t e;
+initial begin e = C; $display("%0d %0d %0d", A, B, e); $finish; end endmodule
+### enum-range | types
+//EXPECT: 0 1 2
+module tb; typedef enum {S[3]} e_t;
+initial begin $display("%0d %0d %0d", S0, S1, S2); $finish; end endmodule
+### typedef-vector | types
+//EXPECT: 255
+module tb; typedef logic [7:0] byte_t; byte_t b;
+initial begin b = '1; $display("%0d", b); $finish; end endmodule
+### struct-packed | types
+//EXPECT: a5 a 5
+module tb; typedef struct packed { logic [3:0] hi; logic [3:0] lo; } p_t; p_t p;
+initial begin p = 8'ha5; $display("%h %h %0d", p, p.hi, p.lo); $finish; end endmodule
+### struct-pattern | types
+//EXPECT: 3 4 34
+module tb; typedef struct packed { logic [3:0] hi; logic [3:0] lo; } p_t; p_t p;
+initial begin p = '{hi: 3, lo: 4}; $display("%0d %0d %h", p.hi, p.lo, p); $finish; end endmodule
+### struct-unpacked | types
+//EXPECT: 7 9
+module tb; typedef struct { int a; logic [7:0] b; } u_t; u_t u;
+initial begin u.a = 7; u.b = 9; $display("%0d %0d", u.a, u.b); $finish; end endmodule
+### struct-unpacked-pattern | types
+//EXPECT: 1 2
+module tb; typedef struct { int a; int b; } u_t; u_t u;
+initial begin u = '{a: 1, b: 2}; $display("%0d %0d", u.a, u.b); $finish; end endmodule
+### struct-nested-packed | types
+//EXPECT: 2 c
+module tb; typedef struct packed { logic [1:0] k; logic [1:0] v; } in_t;
+typedef struct packed { in_t x; logic [3:0] y; } out_t; out_t o;
+initial begin o = 8'b10_01_1100; $display("%0d %h", o.x.k, o.y); $finish; end endmodule
+### union-packed | types
+//EXPECT: 12 34
+module tb; typedef union packed { logic [15:0] w; logic [1:0][7:0] b; } u_t; u_t u;
+initial begin u.w = 16'h1234; $display("%h %h", u.b[1], u.b[0]); $finish; end endmodule
+### union-tagged | types
+//EXPECT: 5
+module tb; typedef union tagged { int A; logic [7:0] B; } t_t; t_t t;
+initial begin t = tagged A 5; $display("%0d", t.A); $finish; end endmodule
+### packed-multidim | types
+//EXPECT: 3c c 3
+module tb; logic [1:0][3:0] m;
+initial begin m = 8'h3c; $display("%h %h %h", m, m[0], m[1]); $finish; end endmodule
+### unpacked-array | types
+//EXPECT: 10 30 4
+module tb; int a [4];
+initial begin a[0] = 10; a[3] = 30; $display("%0d %0d %0d", a[0], a[3], $size(a)); $finish; end endmodule
+### unpacked-array-pattern | types
+//EXPECT: 1 2 3
+module tb; int a [3] = '{1, 2, 3};
+initial begin $display("%0d %0d %0d", a[0], a[1], a[2]); $finish; end endmodule
+### unpacked-array-default | types
+//EXPECT: 9 9
+module tb; logic [7:0] a [0:3];
+initial begin a = '{default: 9}; $display("%0d %0d", a[0], a[3]); $finish; end endmodule
+### unpacked-multidim | types
+//EXPECT: 5 6
+module tb; logic [7:0] m [2][3];
+initial begin m[1][2] = 5; m[0][0] = 6; $display("%0d %0d", m[1][2], m[0][0]); $finish; end endmodule
+### array-copy-compare | types
+//EXPECT: 1 7
+module tb; int a [3]; int b [3];
+initial begin a = '{7, 8, 9}; b = a; $display("%0d %0d", a == b, b[0]); $finish; end endmodule
+### array-slice | types
+//EXPECT: 8 9
+module tb; int a [4]; int b [2];
+initial begin a = '{7, 8, 9, 10}; b = a[1:2]; $display("%0d %0d", b[0], b[1]); $finish; end endmodule
+### dynamic-array | types
+//EXPECT: 4 3
+module tb; int d [];
+initial begin d = new[4]; d[3] = 3; $display("%0d %0d", d.size(), d[3]); $finish; end endmodule
+### queue | types
+//EXPECT: 3 1 3
+module tb; int q [$]; int f;
+initial begin q.push_back(1); q.push_back(2); q.push_back(3); $display("%0d %0d %0d", q.size(), q[0], q[$]); $finish; end endmodule
+### queue-pop | types
+//EXPECT: 1 2
+module tb; int q [$]; int f;
+initial begin q = {1, 2, 3}; f = q.pop_front(); $display("%0d %0d", f, q.size()); $finish; end endmodule
+### assoc-array | types
+//EXPECT: 2 20 1
+module tb; int m [string];
+initial begin m["a"] = 10; m["b"] = 20; $display("%0d %0d %0d", m.num(), m["b"], m.exists("a")); $finish; end endmodule
+### assoc-array-int-key | types
+//EXPECT: 77
+module tb; logic [7:0] m [int];
+initial begin m[1000] = 77; $display("%0d", m[1000]); $finish; end endmodule
+### array-reduction-methods | types
+//EXPECT: 6 3
+module tb; int a [3] = '{1, 2, 3}; int q [$];
+initial begin q = a.find with (item > 1); $display("%0d %0d", a.sum(), a.max()[0]); $finish; end endmodule
+### array-query-functions | types
+//EXPECT: 8 7 0 2
+module tb; logic [7:0] a [0:3];
+initial begin $display("%0d %0d %0d %0d", $bits(a[0]), $left(a[0]), $right(a[0]), $dimensions(a)); $finish; end endmodule
+### const-var | types
+//EXPECT: 5 6
+module tb; const int K = 5; var logic [3:0] v;
+initial begin v = 6; $display("%0d %0d", K, v); $finish; end endmodule
+### parameter-type | types
+//EXPECT: 16
+module sub #(parameter type T = logic [7:0]) (); T x; initial $display("%0d", $bits(x)); endmodule
+module tb; sub #(.T(logic [15:0])) u(); initial #1 $finish; endmodule
+### localparam-typed | types
+//EXPECT: 12 4
+module tb; localparam int unsigned N = 12; localparam logic [3:0] M = 4'd4;
+initial begin $display("%0d %0d", N, M); $finish; end endmodule
+### two-state-x | types
+//EXPECT: 0 X
+module tb; int i; integer j; logic [3:0] u;
+initial begin i = u; j = u; $display("%0d %0d", i, j); $finish; end endmodule
+### type-operator | types
+//EXPECT: 8
+module tb; logic [7:0] a; var type(a) b;
+initial begin b = '1; $display("%0d", $bits(b)); $finish; end endmodule
+### forward-typedef-class | types
+//EXPECT: 1
+module tb; typedef class C; class C; int x = 1; endclass C c;
+initial begin c = new; $display("%0d", c.x); $finish; end endmodule
+### casts | expr
+//EXPECT: -1 15 3 -1
+module tb; logic [3:0] a; logic [7:0] w;
+initial begin a = 4'hf; w = 8'(a + 4'd240); $display("%0d %0d %0d %0d", signed'(a), unsigned'(a), 2'(a), 8'(signed'(a))); $finish; end endmodule
+### cast-to-enum-typedef | expr
+//EXPECT: 2 5
+module tb; typedef enum logic [1:0] {A, B, C} e_t; typedef logic [3:0] n_t; e_t e;
+initial begin e = e_t'(2); $display("%0d %0d", e, n_t'(21)); $finish; end endmodule
+### dollar-cast | expr
+//EXPECT: 1 2 0
+module tb; typedef enum {A, B, C} e_t; e_t e; int ok1, ok2;
+initial begin ok1 = $cast(e, 2); ok2 = $cast(e, 7); $display("%0d %0d %0d", ok1, e, ok2); $finish; end endmodule
+### inside | expr
+//EXPECT: 1 0 1
+module tb; int a;
+initial begin a = 5; $display("%0d %0d %0d", a inside {1, 5, 9}, a inside {[6:9]}, a inside {[1:3], [5:5]}); $finish; end endmodule
+### wildcard-equality | expr
+//EXPECT: 1 0
+module tb; logic [3:0] a;
+initial begin a = 4'b1010; $display("%0d %0d", a ==? 4'b1x1x, a !=? 4'b10xx); $finish; end endmodule
+### incr-and-compound | expr
+//EXPECT: 6 12 3 13
+module tb; int a, b, c, d;
+initial begin a = 5; a++; b = 10; b += 2; c = 12; c >>= 2; d = 1; d |= 12; $display("%0d %0d %0d %0d", a, b, c, d); $finish; end endmodule
+### pre-post-incr-in-expr | expr
+//EXPECT: 5 7 7
+module tb; int a, b, c;
+initial begin a = 5; b = a++; c = ++a; $display("%0d %0d %0d", b, c, a); $finish; end endmodule
+### implication-equivalence | expr
+//EXPECT: 1 0 1
+module tb; logic a, b;
+initial begin a = 0; b = 1; $display("%0d %0d %0d", a -> b, b -> a, a <-> !b); $finish; end endmodule
+### streaming | expr
+//EXPECT: 78563412 2c
+module tb; logic [31:0] a; logic [7:0] b;
+initial begin a = {<<8{32'h12345678}}; b = {<<{8'h34}}; $display("%h %h", a, b); $finish; end endmodule
+### fill-literals | expr
+//EXPECT: ff 00 1
+module tb; logic [7:0] a, b;
+initial begin a = '1; b = '0; $display("%h %h %0d", a, b, a == '1); $finish; end endmodule
+### power-shift-signed | expr
+//EXPECT: 81 -2 -8
+module tb; int a;
+initial begin a = -4; $display("%0d %0d %0d", 3 ** 4, a >>> 1, a <<< 1); $finish; end endmodule
+### bit-counting-functions | expr
+//EXPECT: 3 1 0 1 4
+module tb; logic [7:0] a;
+initial begin a = 8'b0010_1100; $display("%0d %0d %0d %0d %0d", $countones(a), $onehot(8'h10), $onehot0(a), $isunknown(8'bx), $clog2(9)); $finish; end endmodule
+### conditional-and-concat | expr
+//EXPECT: abab 3
+module tb; logic [7:0] a;
+initial begin a = 8'hab; $display("%h %0d", {2{a}}, a[1:0] == 2'b11 ? 3 : 4); $finish; end endmodule
+### indexed-part-select | expr
+//EXPECT: 34 12
+module tb; logic [15:0] a; int i;
+initial begin a = 16'h1234; i = 0; $display("%h %h", a[i +: 8], a[15 -: 8]); $finish; end endmodule
+### signed-arith | expr
+//EXPECT: -3 -1 1
+module tb; logic signed [7:0] a; logic signed [7:0] b;
+initial begin a = -7; b = 2; $display("%0d %0d %0d", a / b, a % b, a < b); $finish; end endmodule
+### wide-arith | expr
+//EXPECT: 00010000000000000000 ffffffffffffffffffff
+module tb; logic [79:0] a;
+initial begin a = 80'd1 << 64; $display("%h %h", a, ~80'd0); $finish; end endmodule
+### set-membership-case | stmt
+//EXPECT: mid
+module tb; int a;
+initial begin a = 5; case (a) inside [0:3]: $display("low"); [4:6]: $display("mid"); default: $display("hi"); endcase $finish; end endmodule
+### unique-priority-case | stmt
+//EXPECT: 2
+module tb; logic [1:0] s; int r;
+initial begin s = 2'd1; unique case (s) 2'd0: r = 1; 2'd1: r = 2; default: r = 3; endcase $display("%0d", r); $finish; end endmodule
+### unique-if | stmt
+//EXPECT: 2
+module tb; int a, r;
+initial begin a = 5; unique if (a < 3) r = 1; else if (a < 9) r = 2; else r = 3; $display("%0d", r); $finish; end endmodule
+### casez-casex | stmt
+//EXPECT: 2 1
+module tb; logic [3:0] a; int r, q;
+initial begin a = 4'b0110; casez (a) 4'b1???: r = 1; 4'b01??: r = 2; default: r = 0; endcase casex (a) 4'bx11x: q = 1; default: q = 0; endcase $display("%0d %0d", r, q); $finish; end endmodule
+### for-local-decl | stmt
+//EXPECT: 10
+module tb; int s;
+initial begin s = 0; for (int i = 0; i < 5; i++) s += i; $display("%0d", s); $finish; end endmodule
+### foreach | stmt
+//EXPECT: 6
+module tb; int a [3] = '{1, 2, 3}; int s;
+initial begin s = 0; foreach (a[i]) s += a[i]; $display("%0d", s); $finish; end endmodule
+### foreach-multidim | stmt
+//EXPECT: 6
+module tb; logic [7:0] m [2][3]; int n;
+initial begin n = 0; foreach (m[i, j]) n++; $display("%0d", n); $finish; end endmodule
+### do-while | stmt
+//EXPECT: 3
+module tb; int i;
+initial begin i = 0; do i++; while (i < 3); $display("%0d", i); $finish; end endmodule
+### break-continue | stmt
+//EXPECT: 4
+module tb; int s;
+initial begin s = 0; for (int i = 0; i < 10; i++) begin if (i == 2) continue; if (i == 4) break; s += i; end $display("%0d", s); $finish; end endmodule
+### while-repeat-forever | stmt
+//EXPECT: 3 4
+module tb; int i, j;
+initial begin i = 0; while (i < 3) i++; j = 0; repeat (4) j++; $display("%0d %0d", i, j); forever begin #1 $finish; end end endmodule
+### named-block-end-label | stmt
+//EXPECT: 1
+module tb; initial begin : blk int x; x = 1; $display("%0d", x); $finish; end : blk endmodule : tb
+### block-local-decl | stmt
+//EXPECT: 3
+module tb; initial begin int x = 3; $display("%0d", x); $finish; end endmodule
+### disable-named-block | stmt
+//EXPECT: 2
+module tb; int i;
+initial begin i = 0; begin : loop forever begin i++; if (i == 2) disable loop; end end $display("%0d", i); $finish; end endmodule
+### return-in-loop | subprog
+//EXPECT: 3
+module tb; function int first_ge(input int v); for (int i = 0; i < 10; i++) if (i * i >= v) return i; return -1; endfunction
+initial begin $display("%0d", first_ge(7)); $finish; end endmodule
+### function-automatic-recursion | subprog
+//EXPECT: 120
+module tb; function automatic int fact(input int n); return n <= 1 ? 1 : n * fact(n - 1); endfunction
+initial begin $display("%0d", fact(5)); $finish; end endmodule
+### function-void-output | subprog
+//EXPECT: 9
+module tb; int r; function void sq(input int a, output int o); o = a * a; endfunction
+initial begin sq(3, r); $display("%0d", r); $finish; end endmodule
+### function-default-named-args | subprog
+//EXPECT: 12 25
+module tb; function int f(int a, int b = 10); return a + b; endfunction
+initial begin $display("%0d %0d", f(2), f(.b(20), .a(5))); $finish; end endmodule
+### function-ref-arg | subprog
+//EXPECT: 6
+module tb; int x; function automatic void bump(ref int v); v++; endfunction
+initial begin x = 5; bump(x); $display("%0d", x); $finish; end endmodule
+### function-returns-struct | subprog
+//EXPECT: 3 4
+module tb; typedef struct packed { logic [3:0] a; logic [3:0] b; } p_t;
+function p_t mk(input logic [3:0] x); p_t r; r.a = x; r.b = x + 1; return r; endfunction
+p_t p; initial begin p = mk(3); $display("%0d %0d", p.a, p.b); $finish; end endmodule
+### function-array-arg | subprog
+//EXPECT: 6
+module tb; function automatic int total(input int a [3]); int s = 0; foreach (a[i]) s += a[i]; return s; endfunction
+int v [3] = '{1, 2, 3}; initial begin $display("%0d", total(v)); $finish; end endmodule
+### task-static-delay | subprog
+//EXPECT: 5 3
+module tb; int r; task t(input int a, output int o); #5 o = a; endtask
+initial begin t(3, r); $display("%0d %0d", $time, r); $finish; end endmodule
+### task-automatic | subprog
+//EXPECT: 4
+module tb; int r; task automatic t(input int a, output int o); int tmp; tmp = a + 1; o = tmp; endtask
+initial begin t(3, r); $display("%0d", r); $finish; end endmodule
+### task-in-function-void | subprog
+//EXPECT: 7
+module tb; int g; function void setg(int v); g = v; endfunction function int f(); setg(7); return g; endfunction
+initial begin $display("%0d", f()); $finish; end endmodule
+### dpi-import | subprog
+//EXPECT: (n/a)
+module tb; import "DPI-C" function int c_add(input int a, input int b);
+initial begin $display("%0d", c_add(1, 2)); $finish; end endmodule
+### let-declaration | subprog
+//EXPECT: 7
+module tb; let mx(a, b) = (a > b) ? a : b;
+initial begin $display("%0d", mx(3, 7)); $finish; end endmodule
+### always-ff-comb | process
+//EXPECT: 3 6
+module tb; logic clk = 0; logic [3:0] q = 0, d; always #1 clk = ~clk;
+always_ff @(posedge clk) q <= q + 1; always_comb d = q * 2;
+initial begin #6 $display("%0d %0d", q, d); $finish; end endmodule
+### always-latch | process
+//EXPECT: 5
+module tb; logic en; logic [3:0] d, q; always_latch if (en) q = d;
+initial begin en = 1; d = 5; #1 en = 0; d = 9; #1 $display("%0d", q); $finish; end endmodule
+### always-ff-async-reset | process
+//EXPECT: 0|2
+module tb; logic clk = 0, rst_n = 0; logic [3:0] q; always #1 clk = ~clk;
+always_ff @(posedge clk or negedge rst_n) if (!rst_n) q <= '0; else q <= q + 1;
+initial begin #2 $display("%0d", q); rst_n = 1; #4 $display("%0d", q); $finish; end endmodule
+### always-comb-at-time-zero | process
+//EXPECT: 7
+module tb; logic [3:0] y; always_comb y = 4'd7;
+initial begin #1 $display("%0d", y); $finish; end endmodule
+### final-block | process
+//EXPECT: bye
+module tb; initial #1 $finish; final $display("bye"); endmodule
+### fork-join | process
+//EXPECT: 5 12
+module tb; int a, b;
+initial begin fork #5 a = 5; #3 b = 12; join $display("%0d %0d", $time, b); $finish; end endmodule
+### fork-join-any-none | process
+//EXPECT: 2 2|9
+module tb; int a;
+initial begin fork #2 a = 2; #9 a = 9; join_any $display("%0d %0d", $time, a); fork #1 a = 7; join_none wait fork; $display("%0d", $time); $finish; end endmodule
+### disable-fork | process
+//EXPECT: 1 0
+module tb; int a = 0;
+initial begin fork #5 a = 5; #1; join_any disable fork; #10 $display("%0d %0d", 1, a); $finish; end endmodule
+### named-event | process
+//EXPECT: got 3
+module tb; event e;
+initial begin #3 -> e; end initial begin @(e) $display("got %0d", $time); $finish; end endmodule
+### event-triggered-wait | process
+//EXPECT: 4
+module tb; event e; initial #4 -> e;
+initial begin wait (e.triggered); $display("%0d", $time); $finish; end endmodule
+### wait-statement | process
+//EXPECT: 6
+module tb; logic r = 0; initial #6 r = 1;
+initial begin wait (r); $display("%0d", $time); $finish; end endmodule
+### edge-event | process
+//EXPECT: 2
+module tb; logic c = 0; int n = 0; initial begin #1 c = 1; #1 c = 0; end always @(edge c) n++;
+initial begin #5 $display("%0d", n); $finish; end endmodule
+### event-or-comma-iff | process
+//EXPECT: 1
+module tb; logic clk = 0, en = 0; int n = 0; always #1 clk = ~clk; always @(posedge clk iff en) n++;
+initial begin #4 en = 1; #2 $display("%0d", n); $finish; end endmodule
+### intra-assignment-delay | process
+//EXPECT: 1 2
+module tb; logic [3:0] a, b;
+initial begin a = 1; b = #2 a; a <= #1 4'd2; #2 $display("%0d %0d", b, a); $finish; end endmodule
+### nonblocking-swap | process
+//EXPECT: 2 1
+module tb; logic [3:0] a = 1, b = 2; logic clk = 0;
+always @(posedge clk) begin a <= b; b <= a; end
+initial begin #1 clk = 1; #1 $display("%0d %0d", a, b); $finish; end endmodule
+### mailbox | process
+//EXPECT: 42
+module tb; mailbox #(int) mb = new; int v;
+initial begin fork mb.put(42); mb.get(v); join $display("%0d", v); $finish; end endmodule
+### semaphore | process
+//EXPECT: 1
+module tb; semaphore s = new(1);
+initial begin s.get(1); $display("%0d", s.try_get(1) == 0); $finish; end endmodule
+### process-class | process
+//EXPECT: 1
+module tb; process p;
+initial begin p = process::self(); $display("%0d", p != null); $finish; end endmodule
+### clocking-block | process
+//EXPECT: 3
+module tb; logic clk = 0; logic [3:0] d = 3; always #1 clk = ~clk;
+clocking cb @(posedge clk); input d; endclocking
+initial begin @(cb); $display("%0d", cb.d); $finish; end endmodule
+### program-block | process
+//EXPECT: prog
+program p; initial begin $display("prog"); $finish; end endprogram
+module tb; p u(); endmodule
+### hierarchy-params | hier
+//EXPECT: 12
+module add #(parameter int W = 4, parameter int K = 1) (input logic [W-1:0] a, output logic [W-1:0] y); assign y = a + K; endmodule
+module tb; logic [7:0] a = 10, y; add #(.W(8), .K(2)) u(.a(a), .y(y));
+initial begin #1 $display("%0d", y); $finish; end endmodule
+### implicit-port-connections | hier
+//EXPECT: 11 11
+module inc (input logic [7:0] a, output logic [7:0] y); assign y = a + 1; endmodule
+module tb; logic [7:0] a = 10, y; wire [7:0] y2; inc u1(.a, .y); inc u2(.*, .y(y2));
+initial begin #1 $display("%0d %0d", y, y2); $finish; end endmodule
+### generate-for-if | hier
+//EXPECT: 0e
+module tb; logic [7:0] a = 8'h07, y;
+for (genvar i = 0; i < 8; i++) begin : g if (i == 0) assign y[i] = 1'b0; else assign y[i] = a[i-1]; end
+initial begin #1 $display("%h", y); $finish; end endmodule
+### generate-case | hier
+//EXPECT: 2
+module tb; localparam int M = 1; int r;
+generate case (M) 0: initial r = 1; 1: initial r = 2; default: initial r = 3; endcase endgenerate
+initial begin #1 $display("%0d", r); $finish; end endmodule
+### hierarchical-reference | hier
+//EXPECT: 9
+module sub; logic [3:0] v = 9; endmodule
+module tb; sub u(); initial begin #1 $display("%0d", u.v); $finish; end endmodule
+### hierarchical-write | hier
+//EXPECT: 4
+module sub; logic [3:0] v; endmodule
+module tb; sub u(); initial begin u.v = 4; #1 $display("%0d", tb.u.v); $finish; end endmodule
+### instance-array | hier
+//EXPECT: f0
+module inv (input logic a, output logic y); assign y = ~a; endmodule
+module tb; logic [7:0] a = 8'h0f, y; inv u [7:0] (.a(a), .y(y));
+initial begin #1 $display("%h", y); $finish; end endmodule
+### defparam | hier
+//EXPECT: 5
+module sub; parameter P = 1; initial $display("%0d", P); endmodule
+module tb; sub u(); defparam u.P = 5; initial #1 $finish; endmodule
+### package-import | hier
+//EXPECT: 8 3 5
+package pk; localparam int W = 8; typedef enum {A, B, C, D} e_t; function int inc(int x); return x + 1; endfunction endpackage
+module tb; import pk::*; e_t e = D;
+initial begin $display("%0d %0d %0d", W, e, pk::inc(4)); $finish; end endmodule
+### package-explicit-import-in-header | hier
+//EXPECT: 8
+package pk; localparam int W = 8; endpackage
+module sub import pk::W; (output logic [W-1:0] y); assign y = '0; endmodule
+module tb; logic [7:0] y; sub u(.y); initial begin #1 $display("%0d", $bits(y)); $finish; end endmodule
+### compilation-unit-scope | hier
+//EXPECT: 5
+typedef logic [4:0] five_t; function int two(); return 2; endfunction
+module tb; five_t f; initial begin $display("%0d", $bits(f)); $finish; end endmodule
+### interface-basic | hier
+//EXPECT: 5
+interface bus_if; logic [7:0] data; logic valid; endinterface
+module src (bus_if b); assign b.data = 8'd5; assign b.valid = 1'b1; endmodule
+module tb; bus_if b(); src u(b); initial begin #1 $display("%0d", b.data); $finish; end endmodule
+### interface-modport | hier
+//EXPECT: 6
+interface bus_if (input logic clk); logic [7:0] data; modport m (output data); modport s (input data); endinterface
+module src (bus_if.m b); assign b.data = 8'd6; endmodule
+module snk (bus_if.s b, output logic [7:0] y); assign y = b.data; endmodule
+module tb; logic clk = 0; logic [7:0] y; bus_if b(clk); src u(b); snk v(b, y); initial begin #1 $display("%0d", y); $finish; end endmodule
+### interface-task | hier
+//EXPECT: 3
+interface bus_if; logic [7:0] data; task send(input logic [7:0] d); data = d; endtask endinterface
+module tb; bus_if b(); initial begin b.send(3); #1 $display("%0d", b.data); $finish; end endmodule
+### virtual-interface | hier
+//EXPECT: 4
+interface bus_if; logic [7:0] data; endinterface
+module tb; bus_if b(); virtual bus_if vi; initial begin vi = b; vi.data = 4; #1 $display("%0d", b.data); $finish; end endmodule
+### struct-port | hier
+//EXPECT: 9
+typedef struct packed { logic [3:0] a; logic [3:0] b; } p_t;
+module sub (input p_t p, output logic [3:0] y); assign y = p.a + p.b; endmodule
+module tb; p_t p; logic [3:0] y; sub u(.p, .y); initial begin p = 8'h45; #1 $display("%0d", y); $finish; end endmodule
+### unpacked-array-port | hier
+//EXPECT: 5
+module sub (input logic [7:0] a [2], output logic [7:0] y); assign y = a[0] + a[1]; endmodule
+module tb; logic [7:0] a [2]; logic [7:0] y; sub u(.a, .y); initial begin a[0] = 2; a[1] = 3; #1 $display("%0d", y); $finish; end endmodule
+### bind | hier
+//EXPECT: bound
+module chk; initial $display("bound"); endmodule
+module dut; endmodule
+module tb; dut d(); bind dut chk c(); initial #1 $finish; endmodule
+### net-types-tristate | nets
+//EXPECT: 1 z 0
+module tb; wire a; tri t; wand w; logic e = 1; assign a = e ? 1'b1 : 1'bz; assign t = 1'bz; assign w = 1'b1; assign w = 1'b0;
+initial begin #1 $display("%b %b %b", a, t, w); $finish; end endmodule
+### multiple-drivers-x | nets
+//EXPECT: x
+module tb; wire a; assign a = 1'b1; assign a = 1'b0;
+initial begin #1 $display("%b", a); $finish; end endmodule
+### drive-strength-pull | nets
+//EXPECT: 1 0
+module tb; wire a, b; pullup (a); assign (weak0, weak1) b = 1'b1; assign b = 1'b0;
+initial begin #1 $display("%b %b", a, b); $finish; end endmodule
+### tri0-tri1-supply | nets
+//EXPECT: 0 1 1 0
+module tb; tri0 a; tri1 b; supply1 v; supply0 g;
+initial begin #1 $display("%b %b %b %b", a, b, v, g); $finish; end endmodule
+### assign-delay | nets
+//EXPECT: x|1
+module tb; logic a = 1; wire y; assign #3 y = a;
+initial begin #1 $display("%b", y); #3 $display("%b", y); $finish; end endmodule
+### net-decl-assign-uwire | nets
+//EXPECT: 5
+module tb; uwire [3:0] y = 4'd5; initial begin #1 $display("%0d", y); $finish; end endmodule
+### gate-primitives | nets
+//EXPECT: 0 1 1
+module tb; logic a = 1, b = 0; wire y, n, t; and g1(y, a, b); nor g2(n, b, b); bufif1 g3(t, a, a);
+initial begin #1 $display("%b %b %b", y, n, t); $finish; end endmodule
+### udp | nets
+//EXPECT: 1
+primitive mux (output y, input s, a, b); table 0 1 ? : 1; 0 0 ? : 0; 1 ? 1 : 1; 1 ? 0 : 0; endtable endprimitive
+module tb; logic s = 0, a = 1, b = 0; wire y; mux m(y, s, a, b); initial begin #1 $display("%b", y); $finish; end endmodule
+### alias | nets
+//EXPECT: 1
+module tb; wire a, b; alias a = b; assign a = 1'b1; initial begin #1 $display("%b", b); $finish; end endmodule
+### specify-block | nets
+//EXPECT: 1
+module buf1 (input a, output y); assign y = a; specify (a => y) = 2; endspecify endmodule
+module tb; logic a = 1; wire y; buf1 u(a, y); initial begin #5 $display("%b", y); $finish; end endmodule
+### inout-port | nets
+//EXPECT: 1|z
+module pad (inout wire p, input logic oe, input logic d); assign p = oe ? d : 1'bz; endmodule
+module tb; wire p; logic oe = 1, d = 1; pad u(p, oe, d); initial begin #1 $display("%b", p); oe = 0; #1 $display("%b", p); $finish; end endmodule
+### class-basic | class
+//EXPECT: 7
+module tb; class C; int x; function new(int v); x = v; endfunction function int get(); return x; endfunction endclass
+C c; initial begin c = new(7); $display("%0d", c.get()); $finish; end endmodule
+### class-inheritance-virtual | class
+//EXPECT: 2
+module tb; class B; virtual function int f(); return 1; endfunction endclass
+class D extends B; virtual function int f(); return 2; endfunction endclass
+B b; D d; initial begin d = new; b = d; $display("%0d", b.f()); $finish; end endmodule
+### class-static-param | class
+//EXPECT: 2 16
+module tb; class C #(int W = 8); static int n = 0; function new(); n++; endfunction function int w(); return W; endfunction endclass
+C #(16) a, b; initial begin a = new; b = new; $display("%0d %0d", C#(16)::n, a.w()); $finish; end endmodule
+### class-randomize | class
+//EXPECT: 1 1
+module tb; class P; rand bit [7:0] v; constraint c { v inside {[10:20]}; } endclass
+P p; int ok; initial begin p = new; ok = p.randomize(); $display("%0d %0d", ok, p.v >= 10 && p.v <= 20); $finish; end endmodule
+### std-randomize-with | class
+//EXPECT: 1
+module tb; int v; int ok;
+initial begin ok = std::randomize(v) with { v > 0; v < 5; }; $display("%0d", ok && v > 0 && v < 5); $finish; end endmodule
+### covergroup | class
+//EXPECT: 1
+module tb; logic [1:0] a; covergroup cg; coverpoint a; endgroup cg c = new;
+initial begin a = 1; c.sample(); $display("%0d", c.get_coverage() > 0); $finish; end endmodule
+### immediate-assert | assert
+//EXPECT: ok
+module tb; int a = 1;
+initial begin assert (a == 1) $display("ok"); else $error("bad"); $finish; end endmodule
+### immediate-assert-fails | assert
+//EXPECT: caught
+module tb; int a = 2;
+initial begin assert (a == 1) else $display("caught"); $finish; end endmodule
+### deferred-assert | assert
+//EXPECT: done
+module tb; logic a = 1; always_comb assert #0 (a) else $error("bad");
+initial begin #1 $display("done"); $finish; end endmodule
+### assume-cover-immediate | assert
+//EXPECT: c
+module tb; int a = 1;
+initial begin assume (a == 1); cover (a == 1) $display("c"); $finish; end endmodule
+### concurrent-assert | assert
+//EXPECT: fail 3
+module tb; logic clk = 0, a = 1, b = 0; always #1 clk = ~clk;
+assert property (@(posedge clk) a |-> b) else begin $display("fail %0d", $time); $finish; end
+initial #20 $finish; endmodule
+### sequence-property-decl | assert
+//EXPECT: pass
+module tb; logic clk = 0, a = 0, b = 0; always #1 clk = ~clk;
+sequence s; a ##1 b; endsequence property p; @(posedge clk) s; endproperty
+cover property (p) begin $display("pass"); $finish; end
+initial begin #2 a = 1; #2 a = 0; b = 1; #10 $finish; end endmodule
+### sampled-value-functions | assert
+//EXPECT: 1
+module tb; logic clk = 0, a = 0; int n = 0; always #1 clk = ~clk;
+always @(posedge clk) if ($rose(a)) n++;
+initial begin #4 a = 1; #6 $display("%0d", n); $finish; end endmodule
+### display-formats | systf
+//EXPECT: 0a 10 1010 012 A   5|tb
+module tb; logic [7:0] a = 10;
+initial begin $display("%h %0d %b %o %c %3d|%m", a, a, a[3:0], a, 8'h41, 5); $finish; end endmodule
+### display-pattern-p | systf
+//EXPECT: '{a:1, b:2}
+module tb; typedef struct { int a; int b; } u_t; u_t u = '{1, 2};
+initial begin $display("%p", u); $finish; end endmodule
+### time-functions | systf
+//EXPECT: 5 5 5
+module tb; initial begin #5 $display("%0d %0t %0d", $time, $realtime, $stime); $finish; end endmodule
+### timescale-timeunit | systf
+//EXPECT: 20
+`timescale 1ns/1ps
+module tb; timeunit 1ns; timeprecision 1ps; initial begin #1.5 #18.5 $display("%0d", $time); $finish; end endmodule
+### random-urandom | systf
+//EXPECT: 1 1
+module tb; int a, b;
+initial begin a = $urandom_range(5, 2); b = $urandom() % 4; $display("%0d %0d", a >= 2 && a <= 5, b < 4 && $random != 3); $finish; end endmodule
+### readmemh | systf
+//EXPECT: (n/a)
+module tb; logic [7:0] m [0:3];
+initial begin $readmemh("nofile.hex", m); $display("%h", m[0]); $finish; end endmodule
+### fopen-fdisplay | systf
+//EXPECT: 1
+module tb; int fd;
+initial begin fd = $fopen("out.txt", "w"); $fdisplay(fd, "x"); $fclose(fd); $display("%0d", fd != 0); $finish; end endmodule
+### plusargs | systf
+//EXPECT: 0 0
+module tb; int v;
+initial begin $display("%0d %0d", $test$plusargs("foo"), $value$plusargs("n=%d", v)); $finish; end endmodule
+### dumpvars | systf
+//EXPECT: ok
+module tb; logic a = 0;
+initial begin $dumpfile("x.vcd"); $dumpvars(0, tb); #1 $display("ok"); $finish; end endmodule
+### sformat-sscanf | systf
+//EXPECT: 12 34
+module tb; string s; int a, b, n;
+initial begin n = $sscanf("12 34", "%d %d", a, b); $display("%0d %0d", a, b); $finish; end endmodule
+### stop-and-finish-arg | systf
+//EXPECT: a
+module tb; initial begin $display("a"); $finish(0); end endmodule
+### signed-unsigned-functions | systf
+//EXPECT: -1 255
+module tb; logic [7:0] a = 8'hff;
+initial begin $display("%0d %0d", $signed(a), $unsigned(-8'sd1)); $finish; end endmodule
+### macros | preproc
+//EXPECT: 9 1
+`define SQ(x) ((x) * (x))
+`define W 8
+module tb; `ifdef W localparam int HAS = 1; `else localparam int HAS = 0; `endif
+initial begin $display("%0d %0d", `SQ(3), HAS); $finish; end endmodule
+### macro-stringify-concat | preproc
+//EXPECT: sig_a 4
+`define NAME(x) sig_``x
+`define STR(x) `"x`"
+module tb; int `NAME(a) = 4;
+initial begin $display("%s %0d", `STR(sig_a), sig_a); $finish; end endmodule
+### attributes | preproc
+//EXPECT: 1
+module tb; (* keep = "true" *) logic a = 1;
+initial begin (* full_case *) case (a) 1'b1: $display("1"); endcase $finish; end endmodule
+### checker | assert
+//EXPECT: (n/a)
+checker c (logic a, logic clk); assert property (@(posedge clk) a); endchecker
+module tb; logic clk = 0, a = 1; c u(a, clk); initial begin #1 $display("ok"); $finish; end endmodule
+### config-block | hier
+//EXPECT: (n/a)
+module tb; initial begin $display("ok"); $finish; end endmodule
+config cfg; design tb; default liblist work; endconfig
+### nettype-user | nets
+//EXPECT: (n/a)
+module tb; nettype real rnet; rnet r; initial begin #1 $display("ok"); $finish; end endmodule
+### ascending-range | types
+//EXPECT: 1 a
+module tb; logic [0:7] a;
+initial begin a = 8'h8a; $display("%b %h", a[0], a[4:7]); $finish; end endmodule
+### memory-word-bit-select | types
+//EXPECT: 1 a
+module tb; logic [7:0] m [0:3];
+initial begin m[2] = 8'hba; $display("%b %h", m[2][7], m[2][3:0]); $finish; end endmodule
+### param-array | types
+//EXPECT: 30
+module tb; localparam int T [3] = '{10, 20, 30};
+initial begin $display("%0d", T[2]); $finish; end endmodule
+### genvar-param-function | hier
+//EXPECT: 4
+module tb; function automatic int lg(int v); int r = 0; while ((1 << r) < v) r++; return r; endfunction
+localparam int L = lg(16); logic [L-1:0] x; initial begin $display("%0d", $bits(x)); $finish; end endmodule
+### ifdef-own-lines | preproc
+//EXPECT: 9 1
+`define SQ(x) ((x) * (x))
+`define W 8
+module tb;
+`ifdef W
+localparam int HAS = 1;
+`else
+localparam int HAS = 0;
+`endif
+initial begin $display("%0d %0d", `SQ(3), HAS); $finish; end endmodule
+### ifdef-inline | preproc
+//EXPECT: 1
+`define W 8
+module tb; `ifdef W localparam int HAS = 1; `else localparam int HAS = 0; `endif
+initial begin $display("%0d", HAS); $finish; end endmodule
+### generate-for-classic | hier
+//EXPECT: 0e
+module tb; logic [7:0] a = 8'h07; wire [7:0] y; genvar i; assign y[0] = 1'b0;
+generate for (i = 1; i < 8; i = i + 1) begin : g assign y[i] = a[i-1]; end endgenerate
+initial begin #1 $display("%h", y); $finish; end endmodule
+### generate-for-inline-genvar | hier
+//EXPECT: 0e
+module tb; logic [7:0] a = 8'h07; wire [7:0] y; assign y[0] = 1'b0;
+for (genvar i = 1; i < 8; i++) begin : g assign y[i] = a[i-1]; end
+initial begin #1 $display("%h", y); $finish; end endmodule
+### generate-if | hier
+//EXPECT: 2
+module tb; localparam int M = 1; int r;
+generate if (M == 0) begin initial r = 1; end else begin initial r = 2; end endgenerate
+initial begin #1 $display("%0d", r); $finish; end endmodule
+### generate-if-no-keyword | hier
+//EXPECT: 2
+module tb; parameter int M = 1; int r;
+if (M == 0) begin : a initial r = 1; end else begin : b initial r = 2; end
+initial begin #1 $display("%0d", r); $finish; end endmodule
+### generate-instances | hier
+//EXPECT: f0
+module inv (input logic a, output logic y); assign y = ~a; endmodule
+module tb; logic [7:0] a = 8'h0f; wire [7:0] y; genvar i;
+generate for (i = 0; i < 8; i = i + 1) begin : g inv u(.a(a[i]), .y(y[i])); end endgenerate
+initial begin #1 $display("%h", y); $finish; end endmodule
+### attribute-on-decl | preproc
+//EXPECT: 1
+module tb; (* keep *) logic a = 1;
+initial begin $display("%b", a); $finish; end endmodule
+### pattern-keyed-struct | types
+//EXPECT: 34
+module tb; typedef struct packed { logic [3:0] hi; logic [3:0] lo; } p_t; p_t p;
+initial begin p = '{hi: 4'd3, lo: 4'd4}; $display("%h", p); $finish; end endmodule
+### pattern-positional-struct | types
+//EXPECT: 34
+module tb; typedef struct packed { logic [3:0] hi; logic [3:0] lo; } p_t; p_t p;
+initial begin p = '{4'd3, 4'd4}; $display("%h", p); $finish; end endmodule
+### pattern-default-struct | types
+//EXPECT: ff
+module tb; typedef struct packed { logic [3:0] hi; logic [3:0] lo; } p_t; p_t p;
+initial begin p = '{default: '1}; $display("%h", p); $finish; end endmodule
+### pattern-default-array | types
+//EXPECT: 9 9
+module tb; logic [7:0] a [0:3] = '{default: 8'd9};
+initial begin $display("%0d %0d", a[0], a[3]); $finish; end endmodule
+### pattern-replicated | types
+//EXPECT: 5 5
+module tb; logic [7:0] a [0:3] = '{4{8'd5}};
+initial begin $display("%0d %0d", a[0], a[3]); $finish; end endmodule
+### function-output-arg | subprog
+//EXPECT: 9
+module tb; int r; int d; function int sq(input int a, output int o); o = a * a; return 0; endfunction
+initial begin d = sq(3, r); $display("%0d", r); $finish; end endmodule
+### function-void | subprog
+//EXPECT: 9
+module tb; int r; function void sq(input int a); r = a * a; endfunction
+initial begin sq(3); $display("%0d", r); $finish; end endmodule
+### function-default-arg | subprog
+//EXPECT: 12
+module tb; function int f(input int a, input int b = 10); return a + b; endfunction
+initial begin $display("%0d", f(2)); $finish; end endmodule
+### function-named-arg | subprog
+//EXPECT: 25
+module tb; function int f(input int a, input int b); return a + b; endfunction
+initial begin $display("%0d", f(.b(20), .a(5))); $finish; end endmodule
+### function-implicit-input | subprog
+//EXPECT: 5
+module tb; function int f(int a, int b); return a + b; endfunction
+initial begin $display("%0d", f(2, 3)); $finish; end endmodule
+### function-old-style | subprog
+//EXPECT: 5
+module tb; function [7:0] f; input [7:0] a; input [7:0] b; begin f = a + b; end endfunction
+initial begin $display("%0d", f(2, 3)); $finish; end endmodule
+### assert-plain | assert
+//EXPECT: ok
+module tb; int a = 1;
+initial begin assert (a == 1); $display("ok"); $finish; end endmodule
+### assert-else | assert
+//EXPECT: caught
+module tb; int a = 2;
+initial begin assert (a == 1) else $display("caught"); $finish; end endmodule
+### struct-port-via-package | hier
+//EXPECT: 9
+package pk; typedef struct packed { logic [3:0] a; logic [3:0] b; } p_t; endpackage
+module sub import pk::*; (input p_t p, output logic [3:0] y); assign y = p.a + p.b; endmodule
+module tb; import pk::*; p_t p; logic [3:0] y; sub u(.p, .y); initial begin p = 8'h45; #1 $display("%0d", y); $finish; end endmodule
+### timescale-only | systf
+//EXPECT: 20
+`timescale 1ns/1ps
+module tb; initial begin #20 $display("%0d", $time); $finish; end endmodule
+### real-delay | systf
+//EXPECT: 2
+`timescale 1ns/100ps
+module tb; initial begin #1.5 $display("%0d", $time); $finish; end endmodule
+### strobe | systf
+//EXPECT: s 2
+module tb; int a = 1; initial begin $strobe("s %0d", a); a = 2; #1 $finish; end endmodule
+### monitor | systf
+//EXPECT: m 1|m 2
+module tb; int a = 1; initial begin $monitor("m %0d", a); #1 a = 2; #1 $finish; end endmodule
+### display-m | systf
+//EXPECT: tb
+module tb; initial begin $display("%m"); $finish; end endmodule
+### display-t-timeformat | systf
+//EXPECT: 5
+module tb; initial begin #5 $display("%0t", $time); $finish; end endmodule
+### fopen | systf
+//EXPECT: 1
+module tb; integer fd; initial begin fd = $fopen("out.txt", "w"); $display("%0d", fd != 0); $finish; end endmodule
+### fdisplay | systf
+//EXPECT: (n/a)
+module tb; initial begin $fdisplay(1, "x"); $finish; end endmodule
+### random | systf
+//EXPECT: 1
+module tb; integer a; initial begin a = $random; $display("%0d", $urandom() >= 0); $finish; end endmodule
+### wand | nets
+//EXPECT: 0
+module tb; wand w; assign w = 1'b1; assign w = 1'b0; initial begin #1 $display("%b", w); $finish; end endmodule
+### tri | nets
+//EXPECT: z
+module tb; tri t; assign t = 1'bz; initial begin #1 $display("%b", t); $finish; end endmodule
+### wire-z-readback | nets
+//EXPECT: z
+module tb; wire t; assign t = 1'bz; initial begin #1 $display("%b", t); $finish; end endmodule
+### tristate-two-drivers | nets
+//EXPECT: 1|0
+module tb; wire t; logic s = 0; assign t = s ? 1'bz : 1'b1; assign t = s ? 1'b0 : 1'bz;
+initial begin #1 $display("%b", t); s = 1; #1 $display("%b", t); $finish; end endmodule
+### inout-released | nets
+//EXPECT: z
+module pad (inout wire p, input logic oe, input logic d); assign p = oe ? d : 1'bz; endmodule
+module tb; wire p; logic oe = 0, d = 1; pad u(p, oe, d); initial begin #1 $display("%b", p); $finish; end endmodule
+### pullup | nets
+//EXPECT: 1
+module tb; wire a; pullup (a); initial begin #1 $display("%b", a); $finish; end endmodule
+### gates-basic | nets
+//EXPECT: 0 1
+module tb; logic a = 1, b = 0; wire y, n; and g1(y, a, b); nor g2(n, b, b);
+initial begin #1 $display("%b %b", y, n); $finish; end endmodule
+### enum-name | types
+//EXPECT: RUN
+module tb; typedef enum {IDLE, RUN, DONE} st_t; st_t s; initial begin s = RUN; $display("%s", s.name()); $finish; end endmodule
+### enum-next | types
+//EXPECT: 2
+module tb; typedef enum {IDLE, RUN, DONE} st_t; st_t s; initial begin s = RUN; s = s.next(); $display("%0d", s); $finish; end endmodule
+### const | types
+//EXPECT: 5
+module tb; const int K = 5; initial begin $display("%0d", K); $finish; end endmodule
+### var-keyword | types
+//EXPECT: 6
+module tb; var logic [3:0] v; initial begin v = 6; $display("%0d", v); $finish; end endmodule
+### integer | types
+//EXPECT: 7
+module tb; integer i; initial begin i = 7; $display("%0d", i); $finish; end endmodule
+### countones | expr
+//EXPECT: 3
+module tb; initial begin $display("%0d", $countones(8'b00101100)); $finish; end endmodule
+### onehot-isunknown | expr
+//EXPECT: 1 1
+module tb; initial begin $display("%0d %0d", $onehot(8'h10), $isunknown(8'bx)); $finish; end endmodule
+### post-incr-stmt-only | expr
+//EXPECT: 6
+module tb; int a; initial begin a = 5; a++; $display("%0d", a); $finish; end endmodule
+### event-comma | process
+//EXPECT: 2
+module tb; logic a = 0, b = 0; int n = 0; always @(a, b) n++;
+initial begin #1 a = 1; #1 b = 1; #1 $display("%0d", n); $finish; end endmodule
+### nonblocking-delay | process
+//EXPECT: 2
+module tb; logic [3:0] a; initial begin a = 1; a <= #1 4'd2; #2 $display("%0d", a); $finish; end endmodule
+### blocking-intra-delay | process
+//EXPECT: 1
+module tb; logic [3:0] a, b; initial begin a = 1; b = #2 a; $display("%0d", b); $finish; end endmodule
+### disable-block | stmt
+//EXPECT: 1
+module tb; initial begin begin : blk #1; disable blk; $display("no"); end $display("1"); $finish; end endmodule
+### priority-if | stmt
+//EXPECT: 2
+module tb; int a, r; initial begin a = 5; priority if (a < 3) r = 1; else r = 2; $display("%0d", r); $finish; end endmodule
+### foreach-only | stmt
+//EXPECT: 3
+module tb; logic [7:0] a [0:2]; int n; initial begin n = 0; foreach (a[i]) n = n + 1; $display("%0d", n); $finish; end endmodule
+### constant-function-param | hier
+//EXPECT: 4
+module tb; function integer lg(input integer v); begin lg = 0; while ((1 << lg) < v) lg = lg + 1; end endfunction
+localparam L = lg(16); initial begin $display("%0d", L); $finish; end endmodule
+### clog2-param | hier
+//EXPECT: 4
+module tb; localparam int L = $clog2(16); logic [L-1:0] x; initial begin $display("%0d", $bits(x)); $finish; end endmodule
+### memory-word-part-select | types
+//EXPECT: a
+module tb; logic [7:0] m [0:3]; initial begin m[2] = 8'hba; $display("%h", m[2][3:0]); $finish; end endmodule
+### ascending-vector | types
+//EXPECT: 8a
+module tb; logic [0:7] a; initial begin a = 8'h8a; $display("%h", a); $finish; end endmodule
+### parameter-port-list-no-type | hier
+//EXPECT: 3
+module sub #(parameter W = 4) (output [W-1:0] y); assign y = 3; endmodule
+module tb; wire [3:0] y; sub #(4) u(y); initial begin #1 $display("%0d", y); $finish; end endmodule
+### nonansi-ports | hier
+//EXPECT: 3
+module sub (y); output [3:0] y; assign y = 3; endmodule
+module tb; wire [3:0] y; sub u(y); initial begin #1 $display("%0d", y); $finish; end endmodule
+### localparam-in-generate-loop | hier
+//EXPECT: 6
+module tb; logic [3:0] y;
+generate genvar i; for (i = 0; i < 4; i = i + 1) begin : g localparam int K = i * 2; if (i == 3) initial y = K; end endgenerate
+initial begin #1 $display("%0d", y); $finish; end endmodule
+### final | process
+//EXPECT: bye
+module tb; initial #1 $finish;
+final begin $display("bye"); end endmodule
+### always-star | process
+//EXPECT: 4
+module tb; logic [3:0] a = 3, y; always @* y = a + 1; initial begin #1 $display("%0d", y); $finish; end endmodule
+### packed-struct-in-memory | types
+//EXPECT: 3
+module tb; typedef struct packed { logic [3:0] a; logic [3:0] b; } p_t; p_t m [0:3]; p_t t;
+initial begin m[1] = 8'h34; t = m[1]; $display("%0d", t.a); $finish; end endmodule
+### enum-in-case-fsm | stmt
+//EXPECT: 2
+module tb; typedef enum logic [1:0] {S0, S1, S2} st_t; st_t s = S0, n; logic clk = 0; always #1 clk = ~clk;
+always_comb begin n = s; unique case (s) S0: n = S1; S1: n = S2; S2: n = S2; endcase end
+always_ff @(posedge clk) s <= n; initial begin #6 $display("%0d", s); $finish; end endmodule
+### tristate-bus | nets
+//EXPECT: 5|z
+module tb; wire [3:0] t; logic oe = 1; logic [3:0] d = 5; assign t = oe ? d : 4'bz;
+initial begin #1 $display("%0d", t); oe = 0; #1 $display("%b", t[0]); $finish; end endmodule
+### tristate-bus-display-z | nets
+//EXPECT: zzzz
+module tb; wire [3:0] t; logic oe = 0; logic [3:0] d = 5; assign t = oe ? d : 4'bz;
+initial begin #1 $display("%b", t); $finish; end endmodule
+### fopen-min | systf
+//EXPECT: (n/a)
+module tb; integer fd; initial begin fd = $fopen("out.txt"); $finish; end endmodule
+### function-integer-return | subprog
+//EXPECT: 5
+module tb; function integer f(input integer a); f = a + 2; endfunction initial begin $display("%0d", f(3)); $finish; end endmodule
+### rtl-fifo | rtl
+//EXPECT: 3 1
+module fifo #(parameter int W = 8, parameter int D = 4) (input logic clk, rst_n, push, pop, input logic [W-1:0] din, output logic [W-1:0] dout, output logic empty, full);
+  logic [W-1:0] mem [D]; logic [$clog2(D):0] wp, rp;
+  assign empty = wp == rp; assign full = (wp - rp) == D[$clog2(D):0]; assign dout = mem[rp[$clog2(D)-1:0]];
+  always_ff @(posedge clk or negedge rst_n) if (!rst_n) begin wp <= '0; rp <= '0; end else begin
+    if (push && !full) begin mem[wp[$clog2(D)-1:0]] <= din; wp <= wp + 1'b1; end
+    if (pop && !empty) rp <= rp + 1'b1; end
+endmodule
+module tb; logic clk = 0, rst_n = 0, push = 0, pop = 0; logic [7:0] din, dout; logic empty, full; always #1 clk = ~clk;
+fifo u(.*); initial begin #3 rst_n = 1; @(negedge clk) push = 1; din = 3; @(negedge clk) din = 4; @(negedge clk) push = 0; #1 $display("%0d %0d", dout, !empty); $finish; end endmodule
+### function-integer-old-style | subprog
+//EXPECT: 5
+module tb; function integer f; input integer a; begin f = a + 2; end endfunction initial begin $display("%0d", f(3)); $finish; end endmodule
+### fatal-stops | systf
+//EXPECT: a
+module tb; initial begin $display("a"); $fatal(1, "boom"); $display("b"); $finish; end endmodule
+### time-var | types
+//EXPECT: 5
+module tb; reg [63:0] t; initial begin #5 t = $time; $display("%0d", t); $finish; end endmodule
+### real-literal-in-expr | types
+//EXPECT: 3
+module tb; initial begin $display("%0d", 2 * 1.5); $finish; end endmodule
