@@ -172,6 +172,9 @@ settle…`) and moves on instead of hanging.
 - `$monitor` prints at the end of any time step in which a monitored argument value
   changed; `$time` in the argument list formats but does not trigger (LRM §17.1.4).
   One active monitor set per `$monitor` call; `$monitoron/off` are not implemented.
+- **Attribute instances** (`(* keep *)`, `(* ram_style = "block" *)`) are read
+  as white space wherever they stand and have no effect, in simulation and in
+  synthesis.
 - `$dumpfile`/`$dumpvars`/`$timeformat` are accepted and ignored. Unknown `$tasks`
   warn once and are ignored. `$display` inside functions is ignored.
 - An unknown system **function** (one whose value is used: `fd = $fopen("out.txt")`,

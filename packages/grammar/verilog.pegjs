@@ -1429,6 +1429,14 @@ Comment
   = "//" [^\n]*
   / "/*" (!"*/" .)* "*/"
   / Directive
+  / Attribute
+
+// An attribute instance, `(* keep *)` or `(* ram_style = "block", mark_debug *)`
+// (IEEE 1364-2005 3.8, 1800-2017 5.12), is a note for other tools: it is read
+// as white space wherever it stands. It must open with a name, so the `(*)` of
+// `always @(*)` and `@( * )` are not taken for one.
+Attribute
+  = "(*" WS* &[a-zA-Z_\\] ("\"" ([^"\\] / "\\" .)* "\"" / !"*)" .)* "*)"
 
 // directives that do not change what this simulator does: time stays in raw
 // units. preprocess() strips them too; taking them here means a source that
