@@ -172,6 +172,15 @@ settle…`) and moves on instead of hanging.
 - `$monitor` prints at the end of any time step in which a monitored argument value
   changed; `$time` in the argument list formats but does not trigger (LRM §17.1.4).
   One active monitor set per `$monitor` call; `$monitoron/off` are not implemented.
+- **Immediate assertions** (IEEE 1800-2017 16.3): `assert (e) pass; else fail;`,
+  `assume` the same, and `cover (e) pass;`, as statements. Each is the `if` that
+  says the same, so an x or z condition fails. A failed `assert` or `assume`
+  with no `else` reports `$error: Assertion failed (line N)`, which is listed
+  with the warnings like every `$error`, not on the console. **Deviation:** the
+  deferred forms `assert #0 (e)` and `assert final (e)` are read as immediate
+  ones, so a glitch in an `always_comb` reports where a deferred assertion
+  would wait for the values to settle. Concurrent assertions (`assert
+property`, sequences, properties) are refused by name.
 - **Keyed assignment patterns** (IEEE 1800-2017 10.9): `'{default: e}`,
   `'{name: e}` on a packed struct and `'{index: e}` on a packed or unpacked
   array (or the bits of a vector), with `default` for whatever is not named. A
