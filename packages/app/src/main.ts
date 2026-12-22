@@ -16,7 +16,11 @@ import {
 } from '@owaveform/project';
 import {
   analyzeTiming,
+  emitMappedJson,
+  emitMappedVerilog,
+  emitVerilog,
   extractTestbenchDut,
+  MAPPED_PRIMITIVES,
   optimize,
   simulateExtractedDutTimed,
   simulateTimedMapped,
@@ -25,6 +29,7 @@ import {
   techmap,
   type ExtractedTestbenchDut,
   type MappedNetlist,
+  type Netlist,
   type TimedSimResult,
   type TimingReport,
 } from '@owaveform/synth';
@@ -113,10 +118,20 @@ interface LastTimingSnapshot {
   extractedDut: { instName: string; moduleName: string } | null;
 }
 
+interface LastSynthSnapshot {
+  targetName: string;
+  extractedFromTestbench: boolean;
+  optimized: Netlist;
+  mapped: MappedNetlist;
+  sta: TimingReport;
+}
+
 let activeProject: LoadedProject | null = null;
 let lastSim: LastSimSnapshot | null = null;
 let gateTimingOn = false;
 let lastTiming: LastTimingSnapshot | null = null;
+let lastSynth: LastSynthSnapshot | null = null;
+let resetDisplayedOnNextRun = false;
 
 function syncTargetClockMhz(raw?: number | string): number {
   const parsed = typeof raw === 'number' ? raw : parseFloat(raw ?? timingMhzEl.value);
@@ -179,6 +194,7 @@ window.addEventListener('hashchange', () => {
   if (!src) return;
   closeProject(false);
   editor.setValue(src);
+  resetDisplayedOnNextRun = true;
   run();
 });
 
@@ -367,6 +383,7 @@ function openLoadedProject(proj: LoadedProject, extraWarnings: string[] = []): v
   activeProject = proj;
   editor.setValue(proj.files.get(proj.activeFile) ?? '');
   renderProjectBar();
+  resetDisplayedOnNextRun = true;
   run();
   if (extraWarnings.length) {
     const warnText = 'bundle warning: ' + extraWarnings.join('; ');
@@ -393,7 +410,10 @@ function closeProject(rerun = true): void {
   if (!activeProject) return;
   activeProject = null;
   renderProjectBar();
-  if (rerun) run();
+  if (rerun) {
+    resetDisplayedOnNextRun = true;
+    run();
+  }
 }
 
 projectRootEl.addEventListener('change', () => {
@@ -443,43 +463,58 @@ function displaySimResult(
   cycles: number,
   saveSingleSession: boolean,
   ast?: AstDesign,
+  resetDisplayed = false,
 ): void {
   const targetMhz = syncTargetClockMhz();
   const periodPs = Math.max(100, Math.round(1_000_000 / targetMhz));
   const wasTimingHidden = timingBarEl.hidden;
 
+  let optNetlist: Netlist | null = null;
   let mapped: MappedNetlist | null = null;
   let sta: TimingReport | null = null;
   let extracted: ExtractedTestbenchDut | null = null;
   let synthError: string | null = null;
   try {
-    mapped = techmap(optimize(synthesize(design)));
+    optNetlist = optimize(synthesize(design));
+    mapped = techmap(optNetlist);
     sta = analyzeTiming(mapped, { periodPs });
   } catch (e: unknown) {
     synthError = e instanceof SynthError || e instanceof Error ? e.message : String(e);
     if (ast) {
       extracted = extractTestbenchDut(ast, design, sim, { periodPs });
       if (extracted) {
+        optNetlist = optimize(synthesize(extracted.dutDesign));
         mapped = extracted.mapped;
         sta = extracted.sta;
       }
     }
   }
 
+  const dutLabel = extracted ? extracted.instName || extracted.moduleName : '';
   const extractedMeta = extracted
     ? { instName: extracted.instName, moduleName: extracted.moduleName }
     : null;
+  lastSynth =
+    optNetlist && mapped && sta
+      ? {
+          targetName: dutLabel || design.name,
+          extractedFromTestbench: Boolean(extracted),
+          optimized: optNetlist,
+          mapped,
+          sta,
+        }
+      : null;
 
   if (sta && mapped) {
     timingBarEl.hidden = false;
     const resParts = [`${sta.resources.luts} LUT4`, `${sta.resources.ffs} FF`];
     if (sta.resources.muls > 0) resParts.push(`${sta.resources.muls} DSP`);
     if (sta.resources.brams > 0) resParts.push(`${sta.resources.brams} BRAM`);
-    const prefix = extracted ? `${extracted.instName}: ` : '';
+    const prefix = dutLabel ? `${dutLabel}: ` : '';
     staResourcesEl.className = 'tbChip';
     staResourcesEl.textContent = prefix + resParts.join(' · ');
     staResourcesEl.title =
-      (extracted ? `Testbench DUT ${extracted.instName} (${extracted.moduleName}) — ` : '') +
+      (extracted ? `Testbench DUT ${dutLabel} (${extracted.moduleName}) — ` : '') +
       `ECP5 techmap: ${resParts.join(', ')} (${sta.resources.maxLogicLevels} max logic levels)`;
 
     staFmaxEl.hidden = false;
@@ -540,7 +575,7 @@ function displaySimResult(
       ? simulateExtractedDutTimed(extracted, { periodPs })
       : simulateTimedMapped(mapped, { periodPs, cycles, resetCycles: 2 });
     const sigLookup = extracted ? extracted.dutDesign : design;
-    const instPrefix = extracted ? `${extracted.instName}.` : '';
+    const instPrefix = extracted?.instName ? `${extracted.instName}.` : '';
     const timedSigs: WaveSignal[] = timed.signals.map((s) => {
       const localName =
         instPrefix && s.name.startsWith(instPrefix) ? s.name.slice(instPrefix.length) : s.name;
@@ -571,6 +606,7 @@ function displaySimResult(
     waveView.setData(
       { changes: timed.changes, steps: timed.endTimePs + 1, timeAxis: 'ps' },
       timedSigs,
+      { resetDisplayed },
     );
     if (wasTimingHidden !== timingBarEl.hidden) waveView.resize();
 
@@ -605,7 +641,7 @@ function displaySimResult(
       consoleEl.className = '';
       consoleEl.textContent = '';
     }
-    const label = extracted ? `${design.name} (${extracted.instName})` : design.name;
+    const label = dutLabel ? `${design.name} (${dutLabel})` : design.name;
     setStatus(
       vCount > 0
         ? `${label}: gate @ ${targetMhz} MHz — ${vCount} timing violation${vCount === 1 ? '' : 's'} (X injected)`
@@ -648,7 +684,9 @@ function displaySimResult(
     finished: sim.finished,
   };
   setView(document.body.dataset.view === 'split' ? 'split' : 'wave');
-  waveView.setData({ changes: sim.changes, steps: sim.steps, timeAxis: 'cycles' }, sigs);
+  waveView.setData({ changes: sim.changes, steps: sim.steps, timeAxis: 'cycles' }, sigs, {
+    resetDisplayed,
+  });
   if (wasTimingHidden !== timingBarEl.hidden) waveView.resize();
   if (sim.output.length) {
     consoleEl.textContent = sim.output.join('\n');
@@ -670,7 +708,7 @@ function displaySimResult(
   if (saveSingleSession) autosave();
 }
 
-function runProject(cycles: number): void {
+function runProject(cycles: number, resetDisplayed: boolean): void {
   if (!activeProject) return;
   syncActiveProjectFile();
   errEl.className = '';
@@ -695,10 +733,11 @@ function runProject(cycles: number): void {
       { top: effectiveManifest.top, sim: { cycles, resetCycles: 2, maxTime: 2 * cycles } },
     );
     editor.setDiagnostics([]);
-    displaySimResult(res.compiled.design, res.sim, cycles, false, res.compiled.ast);
+    displaySimResult(res.compiled.design, res.sim, cycles, false, res.compiled.ast, resetDisplayed);
   } catch (err: any) {
     lastSim = null;
     lastTiming = null;
+    lastSynth = null;
     if (err instanceof ProjectError) {
       const loc = err.file
         ? `${err.file}${err.line ? `:${err.line}${err.column ? `:${err.column}` : ''}` : ''}\n`
@@ -747,12 +786,14 @@ function runProject(cycles: number): void {
 const MAX_CYCLES = 100_000;
 
 function run(): void {
+  const resetDisplayed = resetDisplayedOnNextRun;
+  resetDisplayedOnNextRun = false;
   const field = document.getElementById('cycles') as HTMLInputElement;
   const cycles = Math.max(1, Math.min(MAX_CYCLES, parseInt(field.value, 10) || 96));
   // the field shows what will run, not what was typed past the limit
   if (field.value !== '' && Number(field.value) !== cycles) field.value = String(cycles);
   if (activeProject) {
-    runProject(cycles);
+    runProject(cycles, resetDisplayed);
     return;
   }
 
@@ -768,6 +809,7 @@ function run(): void {
   } catch (err: any) {
     lastSim = null;
     lastTiming = null;
+    lastSynth = null;
     const loc = err.location
       ? ` (line ${err.location.start.line}, col ${err.location.start.column})`
       : '';
@@ -794,10 +836,11 @@ function run(): void {
     // maxTime makes CYCLES bound testbench-mode runs too (one cycle = two time
     // units, matching auto mode); $finish still ends the run earlier
     const sim = simulate(design, { cycles, resetCycles: 2, maxTime: 2 * cycles });
-    displaySimResult(design, sim, cycles, true, ast);
+    displaySimResult(design, sim, cycles, true, ast, resetDisplayed);
   } catch (err: any) {
     lastSim = null;
     lastTiming = null;
+    lastSynth = null;
     errEl.textContent = 'elaboration/simulation error:\n' + err.message;
     errEl.className = 'show';
     setView('code');
@@ -871,6 +914,7 @@ examplesEl.addEventListener('change', () => {
   setImportMenu(false);
   closeProject(false);
   editor.setValue(ex.source);
+  resetDisplayedOnNextRun = true;
   run();
   examplesEl.value = '';
 });
@@ -904,6 +948,7 @@ waveView.onSessionChange = () => {
 function restoreSession(s: SessionFile): void {
   closeProject(false);
   editor.setValue(s.source);
+  resetDisplayedOnNextRun = true;
   run();
   waveView.setSession(s.session);
 }
@@ -919,6 +964,26 @@ document.getElementById('saveSession')!.addEventListener('click', () => {
   URL.revokeObjectURL(a.href);
   setStatus('session saved', 'ok');
 });
+
+function exportSynthesized(kind: 'verilog' | 'json'): void {
+  if (!lastSynth) {
+    setStatus('current top module is not synthesizable', 'err');
+    return;
+  }
+  const safe = (lastSynth.targetName || 'design').replace(/[^a-zA-Z0-9._-]+/g, '_');
+  if (kind === 'verilog') {
+    downloadTextFile(`${safe}.synth.v`, emitVerilog(lastSynth.optimized), 'text/plain');
+    setStatus(`exported ${safe}.synth.v`, 'ok');
+  } else {
+    downloadTextFile(`${safe}.ecp5.json`, emitMappedJson(lastSynth.mapped), 'application/json');
+    setStatus(`exported ${safe}.ecp5.json`, 'ok');
+  }
+}
+
+document
+  .getElementById('exportVerilog')
+  ?.addEventListener('click', () => exportSynthesized('verilog'));
+document.getElementById('exportJson')?.addEventListener('click', () => exportSynthesized('json'));
 
 /* ---------- share URL or downloadable project bundle ---------- */
 interface ShareProjectResult {
@@ -966,8 +1031,8 @@ function buildProjectShare(): ShareProjectResult {
   };
 }
 
-function downloadTextFile(fileName: string, content: string): void {
-  const blob = new Blob([content], { type: 'application/json' });
+function downloadTextFile(fileName: string, content: string, mime = 'application/json'): void {
+  const blob = new Blob([content], { type: mime });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = fileName;
@@ -1036,6 +1101,7 @@ function displayVcd(name: string, doc: VcdDoc): void {
   consoleEl.textContent = '';
   timingBarEl.hidden = true;
   lastTiming = null;
+  lastSynth = null;
   if (doc.vars.length === 0) {
     errEl.textContent = `no $var declarations found in ${name}`;
     errEl.className = 'show';
@@ -1049,7 +1115,9 @@ function displayVcd(name: string, doc: VcdDoc): void {
     isClk: /(^|[._])(clk|clock)$/i.test(v.name),
   }));
   setView('wave');
-  waveView.setData({ changes: doc.changes, steps: doc.endTime + 1, timeAxis: 'time' }, sigs);
+  waveView.setData({ changes: doc.changes, steps: doc.endTime + 1, timeAxis: 'time' }, sigs, {
+    resetDisplayed: true,
+  });
   const ts = doc.timescale ? ` @ ${doc.timescale.value}${doc.timescale.unit}` : '';
   const notes: string[] = [];
   if (doc.sawXZ.size) notes.push(`${doc.sawXZ.size} sigs had x/z (read as 0)`);
@@ -1075,6 +1143,7 @@ async function openFile(file: File): Promise<void> {
     try {
       closeProject(false);
       editor.setValue(await file.text());
+      resetDisplayedOnNextRun = true;
       run();
     } catch (err) {
       showLoadError(err);
@@ -1206,6 +1275,19 @@ hooks.__owaveformOpenZip = async (data: ArrayBuffer | Uint8Array, name?: string)
 };
 hooks.__owaveformGetLastSim = () => lastSim;
 hooks.__owaveformGetLastTiming = () => lastTiming;
+hooks.__owaveformGetLastSynth = () =>
+  lastSynth
+    ? {
+        ...lastSynth,
+        verilog: emitVerilog(lastSynth.optimized),
+        mappedVerilog: emitMappedVerilog(lastSynth.mapped) + '\n' + MAPPED_PRIMITIVES,
+        mappedJson: emitMappedJson(lastSynth.mapped),
+      }
+    : null;
+hooks.__owaveformWaveView = waveView;
+hooks.__owaveformAddSignals = (names: string[]) => waveView.addSignals(names);
+hooks.__owaveformRemoveSignals = (names: string[]) => waveView.removeSignals(names);
+hooks.__owaveformClearSignals = () => waveView.clearSignals();
 hooks.__owaveformSetGateTiming = (on: boolean, mhz?: number) => {
   if (mhz !== undefined) syncTargetClockMhz(mhz);
   setGateModeUi(on);

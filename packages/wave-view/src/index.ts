@@ -1,6 +1,7 @@
 export {
   WaveView,
   PALETTE,
+  type SetDataOptions,
   type WaveData,
   type WaveSignal,
   type WaveSession,

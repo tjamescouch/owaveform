@@ -553,7 +553,9 @@ body[data-view='code'] #editorPane {
   border-color: var(--blue);
   color: var(--blue);
 }
-body.focus #timingBar {
+body.focus #timingBar,
+body.focus #sigPickerBtn,
+.overlay #sigBrowser {
   display: none;
 }
 #measure {
@@ -619,6 +621,296 @@ body.focus #timingBar {
   position: relative;
   border-right: 1px solid var(--line);
   background: var(--panel);
+}
+#gutter[hidden] {
+  display: none;
+}
+/* ---------- opt-in signal selector (#sigPickerBtn + #sigBrowser) ---------- */
+#sigPickerBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: transparent;
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 3px 10px;
+  font-family: var(--ui);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
+}
+#sigPickerBtn.on,
+#sigPickerBtn[aria-expanded='true'] {
+  background: rgba(134, 174, 255, 0.14);
+  border-color: var(--blue);
+  color: var(--blue);
+}
+#sigCountBadge {
+  color: var(--dim);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 500;
+}
+#sigPickerBtn.on #sigCountBadge {
+  color: var(--ink);
+}
+#sigBrowser {
+  width: 248px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-right: 1px solid var(--line);
+  background: var(--panel);
+  z-index: 4;
+}
+#sigBrowser[hidden] {
+  display: none;
+}
+#sigBrowserHead {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 33px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--line);
+  flex: none;
+}
+#sigCatalogFilter {
+  flex: 1;
+  min-width: 0;
+  background: var(--bg);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 3px 8px;
+  font-family: var(--ui);
+  font-size: 12px;
+}
+#sigCatalogFilter:focus {
+  outline: 1px solid var(--blue);
+}
+#sigBrowserClose {
+  background: transparent;
+  color: var(--dim);
+  border: none;
+  padding: 0 5px;
+  font-family: var(--ui);
+  font-size: 15px;
+  font-weight: 400;
+  line-height: 1;
+  min-height: 0;
+}
+#sigBrowserClose:hover {
+  color: var(--ink);
+  filter: none;
+}
+#scopeTree {
+  flex: none;
+  max-height: 36%;
+  overflow-y: auto;
+  border-bottom: 1px solid var(--line);
+  padding: 3px 0;
+  background: rgba(11, 14, 19, 0.35);
+}
+#scopeTree[hidden] {
+  display: none;
+}
+.scopeItem {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding-right: 6px;
+  font-size: 11.5px;
+  color: var(--dim);
+  cursor: pointer;
+  user-select: none;
+}
+.scopeItem:hover {
+  background: rgba(134, 174, 255, 0.08);
+  color: var(--ink);
+}
+.scopeItem.active {
+  background: rgba(134, 174, 255, 0.14);
+  color: var(--blue);
+  box-shadow: inset 2px 0 0 var(--blue);
+}
+.scopeItem .scTw {
+  width: 11px;
+  flex: none;
+  color: var(--faint);
+  text-align: center;
+}
+.scopeItem .scNm {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.scopeItem .scCnt {
+  margin-left: auto;
+  color: var(--faint);
+  font-size: 10px;
+}
+.scopeItem .scAdd {
+  background: transparent;
+  color: var(--dim);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 0 5px;
+  font-family: var(--ui);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+  min-height: 0;
+}
+.scopeItem .scAdd:hover {
+  color: var(--green);
+  border-color: var(--green);
+  filter: none;
+}
+#sigCatalogBar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel2);
+  font-family: var(--ui);
+  font-size: 11.5px;
+  flex: none;
+}
+#sigCatalogScopeLbl {
+  color: var(--dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin-right: auto;
+}
+.sigCatalogActs {
+  display: flex;
+  gap: 4px;
+  flex: none;
+}
+.sigCatalogActs button {
+  background: transparent;
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 1px 8px;
+  font-family: var(--ui);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0;
+  min-height: 0;
+}
+.sigCatalogActs button:hover:not(:disabled) {
+  background: var(--panel);
+  border-color: var(--blue);
+  color: var(--blue);
+  filter: none;
+}
+.sigCatalogActs button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+#sigCatalogList {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  position: relative;
+}
+#sigCatalogSpacer {
+  width: 1px;
+  pointer-events: none;
+}
+#sigCatalogRows {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  will-change: transform;
+}
+.catRow {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 8px;
+  font-size: 11.5px;
+  cursor: pointer;
+  user-select: none;
+  border-bottom: 1px solid rgba(30, 37, 49, 0.35);
+}
+.catRow:hover {
+  background: rgba(134, 174, 255, 0.08);
+}
+.catRow.on {
+  background: rgba(79, 227, 163, 0.08);
+}
+.catRow .catChk {
+  width: 14px;
+  flex: none;
+  text-align: center;
+  color: var(--faint);
+  font-weight: 700;
+}
+.catRow.on .catChk {
+  color: var(--green);
+}
+.catRow .catNm {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.catRow.bit .catNm {
+  color: var(--ink);
+}
+.catRow.bus .catNm {
+  color: var(--amber);
+}
+.catRow.on.bit .catNm {
+  color: var(--green);
+}
+.catRow .catW {
+  margin-left: auto;
+  color: var(--faint);
+  font-size: 10px;
+  flex: none;
+}
+.catEmpty {
+  padding: 16px 10px;
+  color: var(--faint);
+  font-family: var(--ui);
+  font-size: 12px;
+  text-align: center;
+}
+.sigRow .sigRm {
+  flex: none;
+  margin-left: -2px;
+  padding: 0 5px;
+  min-height: 0;
+  background: transparent;
+  color: var(--dim);
+  border-radius: 3px;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
+  line-height: 18px;
+  opacity: 0;
+}
+.scopeRow .sigRm {
+  margin-left: auto;
+}
+.sigRow:hover .sigRm,
+.sigRow.sel .sigRm,
+.sigRow .sigRm:focus-visible {
+  opacity: 1;
+}
+.sigRow .sigRm:hover {
+  background: var(--panel2);
+  color: var(--pink);
+  filter: none;
 }
 #gutterScroll {
   position: absolute;
@@ -711,9 +1003,42 @@ body.focus #timingBar {
   align-items: center;
   justify-content: center;
   color: var(--faint);
-  font-size: 12px;
-  letter-spacing: 0.1em;
+  font-family: var(--ui);
+  font-size: 13px;
   pointer-events: none;
+  padding: 16px;
+  text-align: center;
+}
+.emptyBox {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  max-width: 360px;
+}
+.emptyTitle {
+  color: var(--ink);
+  font-size: 13.5px;
+  font-weight: 600;
+}
+.emptySub {
+  color: var(--dim);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.emptyActs {
+  display: flex;
+  gap: 8px;
+  margin-top: 4px;
+  pointer-events: auto;
+}
+.emptyAct {
+  pointer-events: auto;
+  padding: 5px 12px;
+  border-radius: 6px;
+  font-family: var(--ui);
+  font-size: 12px;
+  letter-spacing: 0;
 }
 @media (prefers-reduced-motion: reduce) {
   * {
@@ -727,64 +1052,6 @@ body.focus #timingBar {
   gap: 6px;
   padding: 4px 8px;
   border-bottom: 1px solid var(--line);
-}
-#sigFilter {
-  flex: 1;
-  min-width: 0;
-}
-/* how many signals are hidden; pressing it lists them so they can be shown */
-#hiddenChip {
-  flex: none;
-  font-family: var(--ui);
-  padding: 2px 8px;
-  background: transparent;
-  color: var(--dim);
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  font-size: 10.5px;
-  font-weight: 500;
-  letter-spacing: 0;
-}
-#hiddenChip:hover,
-#hiddenChip[aria-pressed='true'] {
-  color: var(--ink);
-  border-color: var(--faint);
-  background: var(--panel2);
-  filter: none;
-}
-.sigRow .hide {
-  flex: none;
-  margin-left: -2px;
-  padding: 0 5px;
-  min-height: 0;
-  background: transparent;
-  color: var(--dim);
-  border-radius: 3px;
-  font-size: 12px;
-  font-weight: 500;
-  letter-spacing: 0;
-  line-height: 18px;
-  opacity: 0;
-}
-.sigRow:hover .hide,
-.sigRow.sel .hide,
-.sigRow.isHidden .hide,
-.sigRow .hide:focus-visible {
-  opacity: 1;
-}
-.sigRow .hide:hover {
-  background: var(--panel2);
-  color: var(--ink);
-  filter: none;
-}
-.sigRow.isHidden .nm,
-.sigRow.isHidden .dot,
-.sigRow.isHidden .val {
-  opacity: 0.4;
-}
-.sigRow.isHidden .hide {
-  font-size: 10.5px;
-  color: var(--blue);
 }
 #sigFilter {
   width: 100%;
@@ -1157,6 +1424,19 @@ body.focus #timingBar {
   #gutter {
     width: 128px;
   }
+  #sigBrowser {
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: min(280px, 82vw);
+    box-shadow: 8px 0 24px rgba(0, 0, 0, 0.55);
+  }
+  #sigPickerBtn {
+    min-height: 36px;
+    padding: 0 8px;
+  }
+  .sigRow .sigRm {
+    opacity: 1;
+  }
   #gutterHead {
     height: 33px; /* the ruler's height, whatever the font */
   }
@@ -1249,7 +1529,9 @@ body.focus #timingBar {
     pointer-events: none;
     transition: opacity 0.15s;
   }
-  .overlay #gutterHead {
+  .overlay #gutterHead,
+  .overlay #sigBrowser,
+  body.focus #sigPickerBtn {
     display: none;
   }
   .overlay #gutterScroll {

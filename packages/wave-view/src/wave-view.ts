@@ -1,14 +1,17 @@
 /*
- * Waveform viewer — Phase 3 "viewer as a product".
+ * Waveform viewer — Phase 3 "viewer as a product" + production opt-in Signal Browser.
  *
- * Scale: geometry is built only for the visible time window and lane range
- * (plus one screen of margin), LOD-binned per pixel column (geom.ts), and
- * batched per color — rebuild cost is bounded by pixels, not transitions.
+ * Scale: signals do NOT load into the waveform display by default. Available
+ * signals live in a virtualized hierarchy/signal catalog (#sigBrowser), and
+ * geometry is built only for user-selected displayed signals within the visible
+ * time window and lane range (plus one screen of margin), LOD-binned per pixel
+ * column (geom.ts), and batched per color.
  *
- * Navigation: hierarchy tree from dotted names (tree.ts) with collapse and
- * search, drag-reorder, per-signal radix/color, selection, named markers with
- * a Δ table, and keyboard: ←/→ pan, +/- zoom, n/p transition jump on the
- * selected signal, m marker, f fit, h hide the selected signal.
+ * Navigation: module scope tree + virtualized signal selector, active lane
+ * hierarchy tree (tree.ts) with collapse and filter, drag-reorder, per-signal
+ * radix/color, selection, named markers with a Δ table, and keyboard: ←/→ pan,
+ * +/- zoom, n/p transition jump on the selected signal, m marker, f fit,
+ * Delete/Backspace remove selected signal from display.
  *
  * Touch: a tap reads the values there and selects the lane, the cursor drags,
  * one finger pans and two zoom; the buttons in #measure stand in for the keys.
@@ -48,7 +51,17 @@ export interface WaveData {
   timeAxis?: TimeAxis;
 }
 
+export interface SetDataOptions {
+  /**
+   * When true, clears previously selected signals so a newly opened project,
+   * file, example, or VCD starts with 0 signals in the waveform display.
+   */
+  resetDisplayed?: boolean;
+}
+
 export interface WaveSession {
+  /** Explicit opt-in list of signal names included in the waveform display. */
+  displayed?: string[];
   collapsed: string[];
   radix: Record<string, Radix>;
   colors: Record<string, number>;
@@ -57,8 +70,15 @@ export interface WaveSession {
   /** fit: the view shows the whole run, and keeps doing so when resized */
   view: { x0: number; pps: number; yOff: number; fit?: boolean };
   selected: string | null;
-  /** signals hidden from the list, by full name (absent in older sessions) */
-  hidden?: string[];
+}
+
+interface CatalogScopeNode {
+  path: string;
+  name: string;
+  depth: number;
+  children: Map<string, CatalogScopeNode>;
+  directSignals: SignalDef[];
+  allSignals: SignalDef[];
 }
 
 const COLORS = {
@@ -78,21 +98,60 @@ export const PALETTE = [0x4fe3a3, 0x86aeff, 0xff5d7e, 0xc792ea, 0xffd166, 0x4dd0
 const MARKER_NAMES = 'ABCDEFGH';
 const LANE_PX = 28,
   LANE_MAX_PX = 60,
+  CATALOG_ROW_PX = 26,
   AMP = 0.62;
 /** header band above the lanes: matches #gutterHead height so gutter rows and
  * traces stay aligned; the time ruler renders in this strip */
 const HEADER_PX = 33;
 
+function scopeOfSignal(name: string): string {
+  const idx = name.lastIndexOf('.');
+  return idx < 0 ? '' : name.slice(0, idx);
+}
+
+function compileCatalogMatcher(rawQuery: string): ((name: string) => boolean) | null {
+  const q = rawQuery.trim().toLowerCase();
+  if (!q) return null;
+  if (q.includes('*')) {
+    const escaped = q
+      .split('*')
+      .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+      .join('.*');
+    const re = new RegExp(escaped, 'i');
+    return (name: string) => re.test(name);
+  }
+  return (name: string) => name.toLowerCase().includes(q);
+}
+
 export class WaveView {
   private data: WaveData | null = null;
-  private allSigs: SignalDef[] = [];
+  /** Full catalog of available signals in the design or VCD (not auto-rendered). */
+  private catalogSigs: SignalDef[] = [];
+  private catalogByName = new Map<string, SignalDef>();
   private axis: TimeAxis = 'cycles';
 
-  // display model
+  // catalog hierarchy & picker model
+  private scopeRoot: CatalogScopeNode = {
+    path: '',
+    name: '',
+    depth: -1,
+    children: new Map(),
+    directSignals: [],
+    allSignals: [],
+  };
+  private scopeByPath = new Map<string, CatalogScopeNode>();
+  private pickerOpen = true;
+  private pickerFilter = '';
+  /** '*' = all signals, '' = top-level root signals, otherwise dotted scope path */
+  private selectedScope = '*';
+  private pickerCollapsedScopes = new Set<string>();
+  private filteredCatalog: SignalDef[] = [];
+
+  // opt-in displayed signal model
+  private displayedNames: string[] = [];
+  private displayedSet = new Set<string>();
   private collapsed = new Set<string>();
   private filter = '';
-  private hidden = new Set<string>();
-  private showHidden = false;
   private orderMap = new Map<string, number>();
   private rows: Row[] = [];
   private radix: Record<string, Radix> = {};
@@ -117,11 +176,21 @@ export class WaveView {
   private tMarkerEl!: HTMLElement;
   private tDeltaEl!: HTMLElement;
   private filterEl!: HTMLInputElement;
-  private hiddenChip!: HTMLButtonElement;
   private markerPanel!: HTMLElement;
   private dragSel!: HTMLElement;
+  private sigPickerBtn!: HTMLButtonElement;
+  private sigCountBadge!: HTMLElement;
+  private sigBrowserEl!: HTMLElement;
+  private catalogFilterEl!: HTMLInputElement;
+  private scopeTreeEl!: HTMLElement;
+  private catalogScopeLblEl!: HTMLElement;
+  private sigAddShownBtn!: HTMLButtonElement;
+  private sigClearAllBtn!: HTMLButtonElement;
+  private catalogListEl!: HTMLElement;
+  private catalogSpacerEl!: HTMLElement;
+  private catalogRowsEl!: HTMLElement;
   private dragMode: 'pan' | 'zoom' = 'zoom';
-  /** notified after any user change to session state (markers, radix, …) */
+  /** notified after any user change to session state (displayed signals, markers, radix, …) */
   onSessionChange: (() => void) | null = null;
   /** the focus button was pressed; the host hides its own chrome and calls setFocus */
   onFocusToggle: (() => void) | null = null;
@@ -139,6 +208,7 @@ export class WaveView {
   private built = { ppsBucket: NaN, tA: 0, tB: -1, laneA: 0, laneB: -1, rev: -1 };
   private rev = 0;
   private gridMinorSpacing = 0;
+  private gridRows = -1;
   private gridRange: [number, number] = [0, -1];
   private builtLabels: {
     lane: number;
@@ -156,6 +226,9 @@ export class WaveView {
     container.insertAdjacentHTML(
       'beforeend',
       `<div id="measure">
+        <button type="button" id="sigPickerBtn" class="on" aria-expanded="true" aria-controls="sigBrowser" title="Browse hierarchy and select signals to include in waveform display">
+          Signals <span id="sigCountBadge">0/0</span>
+        </button>
         <span id="dragMode" role="group" aria-label="Drag mode">
           <button type="button" data-mode="zoom" class="on" title="drag selects a range to zoom into (shift-drag: pan)">Zoom</button>
           <button type="button" data-mode="pan" title="drag moves the view (shift-drag: zoom)">Pan</button>
@@ -172,11 +245,29 @@ export class WaveView {
           <button type="button" data-do="fit" aria-label="Fit the whole run">Fit</button>
           <button type="button" data-do="focus" aria-label="Only the waveform" aria-pressed="false"><span class="enter">Focus</span><span class="leave">&#10005;</span></button>
         </span>
-        <span class="hint">Scroll to zoom &middot; drag to zoom in (Shift: pan) &middot; click sets the cursor &middot; <kbd>N</kbd>/<kbd>P</kbd> next/previous edge &middot; <kbd>M</kbd> mark &middot; <kbd>F</kbd> fit &middot; <kbd>H</kbd> hide</span>
+        <span class="hint">Scroll to zoom &middot; drag to zoom in (Shift: pan) &middot; click sets a marker &middot; <kbd>N</kbd>/<kbd>P</kbd> next/previous edge &middot; <kbd>M</kbd> mark &middot; <kbd>F</kbd> fit &middot; <kbd>Del</kbd> remove</span>
       </div>
       <div id="waveBody">
-        <div id="gutter">
-          <div id="gutterHead"><input id="sigFilter" type="search" placeholder="filter signals" aria-label="Filter signals" /><button id="hiddenChip" type="button" aria-pressed="false" hidden></button></div>
+        <aside id="sigBrowser" aria-label="Signal selector">
+          <div id="sigBrowserHead">
+            <input id="sigCatalogFilter" type="search" placeholder="search signals…" aria-label="Search available signals" />
+            <button type="button" id="sigBrowserClose" title="Close signal panel" aria-label="Close signal panel">&times;</button>
+          </div>
+          <div id="scopeTree" role="tree" aria-label="Module hierarchy" hidden></div>
+          <div id="sigCatalogBar">
+            <span id="sigCatalogScopeLbl">All signals</span>
+            <span class="sigCatalogActs">
+              <button type="button" id="sigAddShown" title="Add listed signals to waveform display">+ Add</button>
+              <button type="button" id="sigClearAll" title="Remove all signals from waveform display">Clear</button>
+            </span>
+          </div>
+          <div id="sigCatalogList" role="listbox" aria-multiselectable="true" aria-label="Available signals">
+            <div id="sigCatalogSpacer"></div>
+            <div id="sigCatalogRows"></div>
+          </div>
+        </aside>
+        <div id="gutter" hidden>
+          <div id="gutterHead"><input id="sigFilter" type="search" placeholder="filter displayed" aria-label="Filter displayed signals" /></div>
           <div id="gutterScroll"></div>
         </div>
         <div id="canvasWrap" tabindex="0" role="application" aria-label="Waveform. Arrow keys pan, plus and minus zoom, n and p jump transitions.">
@@ -197,9 +288,45 @@ export class WaveView {
     this.tMarkerEl = q('#tMarker');
     this.tDeltaEl = q('#tDelta');
     this.filterEl = q('#sigFilter') as HTMLInputElement;
-    this.hiddenChip = q('#hiddenChip') as HTMLButtonElement;
     this.markerPanel = q('#markerPanel');
     this.dragSel = q('#dragSel');
+    this.sigPickerBtn = q('#sigPickerBtn') as HTMLButtonElement;
+    this.sigCountBadge = q('#sigCountBadge');
+    this.sigBrowserEl = q('#sigBrowser');
+    this.catalogFilterEl = q('#sigCatalogFilter') as HTMLInputElement;
+    this.scopeTreeEl = q('#scopeTree');
+    this.catalogScopeLblEl = q('#sigCatalogScopeLbl');
+    this.sigAddShownBtn = q('#sigAddShown') as HTMLButtonElement;
+    this.sigClearAllBtn = q('#sigClearAll') as HTMLButtonElement;
+    this.catalogListEl = q('#sigCatalogList');
+    this.catalogSpacerEl = q('#sigCatalogSpacer');
+    this.catalogRowsEl = q('#sigCatalogRows');
+
+    this.sigPickerBtn.addEventListener('click', () => this.setPickerOpen(!this.pickerOpen));
+    q('#sigBrowserClose').addEventListener('click', () => this.setPickerOpen(false));
+    this.catalogFilterEl.addEventListener('input', () => {
+      this.pickerFilter = this.catalogFilterEl.value;
+      this.catalogListEl.scrollTop = 0;
+      this.refreshCatalogView();
+    });
+    this.catalogListEl.addEventListener('scroll', () => this.renderCatalogRows());
+    this.sigAddShownBtn.addEventListener('click', () => {
+      this.addSignals(this.filteredCatalog.map((s) => s.name));
+    });
+    this.sigClearAllBtn.addEventListener('click', () => {
+      this.clearSignals();
+    });
+    this.emptyMsg.addEventListener('click', (e) => {
+      const btn = (e.target as HTMLElement).closest('[data-empty-act]') as HTMLElement | null;
+      if (!btn) return;
+      const act = btn.dataset.emptyAct;
+      if (act === 'top') {
+        this.addTopSignals();
+      } else if (act === 'open') {
+        this.setPickerOpen(true);
+      }
+    });
+
     container.querySelectorAll('#dragMode button').forEach((btn) =>
       btn.addEventListener('click', () => {
         this.dragMode = (btn as HTMLElement).dataset.mode as 'pan' | 'zoom';
@@ -230,27 +357,451 @@ export class WaveView {
       this.filter = this.filterEl.value;
       this.refreshRows();
     });
-    this.hiddenChip.addEventListener('click', () => {
-      this.showHidden = !this.showHidden;
-      this.refreshRows();
-    });
     this.bindMouse();
     this.bindKeys();
   }
 
-  /** Load new data; per-signal settings persist across loads, markers do not. */
-  setData(data: WaveData, sigs: WaveSignal[]): void {
+  /** Full catalog of signals available in the loaded simulation or VCD. */
+  getCatalogSignals(): WaveSignal[] {
+    return [...this.catalogSigs];
+  }
+
+  /** Signals currently included in the waveform display, in selection order. */
+  getDisplayedSignals(): WaveSignal[] {
+    const out: SignalDef[] = [];
+    for (const name of this.displayedNames) {
+      const sig = this.catalogByName.get(name);
+      if (sig) out.push(sig);
+    }
+    return out;
+  }
+
+  /** Show or hide the Signal Browser sidebar. */
+  setPickerOpen(open: boolean): void {
+    if (this.pickerOpen === open) return;
+    this.pickerOpen = open;
+    this.sigBrowserEl.hidden = !open;
+    this.sigPickerBtn.classList.toggle('on', open);
+    this.sigPickerBtn.setAttribute('aria-expanded', String(open));
+    if (open) this.renderCatalogRows();
+    this.resize();
+  }
+
+  /** Add one or more signals from the catalog to the waveform display. */
+  addSignals(names: readonly string[]): void {
+    const wasEmpty = this.getDisplayedSignals().length === 0;
+    let changed = false;
+    for (const name of names) {
+      if (!this.catalogByName.has(name) || this.displayedSet.has(name)) continue;
+      this.displayedSet.add(name);
+      this.displayedNames.push(name);
+      changed = true;
+    }
+    if (!changed) return;
+    this.refreshRows(false);
+    this.refreshCatalogStateOnly();
+    if (wasEmpty) this.fit();
+    else this.resize();
+    this.notify();
+  }
+
+  /** Remove one or more signals from the waveform display. */
+  removeSignals(names: readonly string[]): void {
+    if (names.length === 0) return;
+    const drop = new Set(names);
+    const prevLen = this.displayedNames.length;
+    this.displayedNames = this.displayedNames.filter((n) => !drop.has(n));
+    if (this.displayedNames.length === prevLen) return;
+    for (const n of drop) this.displayedSet.delete(n);
+    if (this.selected && drop.has(this.selected)) this.selected = null;
+    this.refreshRows(false);
+    this.refreshCatalogStateOnly();
+    this.resize();
+    this.notify();
+  }
+
+  /** Toggle a single signal in or out of the waveform display. */
+  toggleSignal(name: string): void {
+    if (this.displayedSet.has(name)) this.removeSignals([name]);
+    else this.addSignals([name]);
+  }
+
+  /** Add signals belonging to `scopePath` (`''` = root, `'*'` = all, or dotted module path). */
+  addScope(scopePath: string, recursive = false): void {
+    if (scopePath === '*') {
+      this.addSignals(this.catalogSigs.map((s) => s.name));
+      return;
+    }
+    if (scopePath === '') {
+      const target = recursive ? this.catalogSigs : this.scopeRoot.directSignals;
+      this.addSignals(target.map((s) => s.name));
+      return;
+    }
+    const node = this.scopeByPath.get(scopePath);
+    if (!node) return;
+    const target =
+      recursive || node.directSignals.length === 0 ? node.allSignals : node.directSignals;
+    this.addSignals(target.map((s) => s.name));
+  }
+
+  /** Convenience action: add the top-level module's direct signals (or first top scope's direct signals). */
+  addTopSignals(): void {
+    if (this.scopeRoot.directSignals.length > 0) {
+      this.addSignals(this.scopeRoot.directSignals.map((s) => s.name));
+      return;
+    }
+    const firstChild = this.scopeRoot.children.values().next().value as
+      CatalogScopeNode | undefined;
+    if (firstChild) {
+      const sigs =
+        firstChild.directSignals.length > 0 ? firstChild.directSignals : firstChild.allSignals;
+      this.addSignals(sigs.map((s) => s.name));
+      return;
+    }
+    this.addSignals(this.catalogSigs.map((s) => s.name));
+  }
+
+  /** Remove all signals from the waveform display (catalog remains intact). */
+  clearSignals(): void {
+    if (this.displayedNames.length === 0) return;
+    this.displayedNames = [];
+    this.displayedSet.clear();
+    this.selected = null;
+    if (!this.pickerOpen) {
+      this.pickerOpen = true;
+      this.sigBrowserEl.hidden = false;
+      this.sigPickerBtn.classList.add('on');
+      this.sigPickerBtn.setAttribute('aria-expanded', 'true');
+    }
+    this.refreshRows(false);
+    this.refreshCatalogStateOnly();
+    this.resize();
+    this.notify();
+  }
+
+  /** Load new data; per-signal settings and active displayed list persist across re-runs unless `resetDisplayed` is set. */
+  setData(data: WaveData, sigs: WaveSignal[], opts?: SetDataOptions): void {
     this.data = data;
-    this.allSigs = sigs;
+    this.catalogSigs = sigs;
+    this.catalogByName.clear();
+    for (const s of sigs) this.catalogByName.set(s.name, s);
     this.axis = data.timeAxis ?? 'cycles';
     this.markers = [];
     this.cursorStep = null;
-    if (this.selected && !sigs.some((s) => s.name === this.selected)) this.selected = null;
+
+    if (opts?.resetDisplayed) {
+      this.displayedNames = [];
+      this.displayedSet.clear();
+      this.orderMap.clear();
+      this.collapsed.clear();
+      this.selected = null;
+      this.pickerFilter = '';
+      this.catalogFilterEl.value = '';
+    }
+
+    this.buildScopeIndex(sigs);
+    this.chooseDefaultScope(Boolean(opts?.resetDisplayed));
+
+    const active = this.getDisplayedSignals();
+    if (this.selected && !active.some((s) => s.name === this.selected)) {
+      this.selected = null;
+    }
+
+    // Whenever 0 signals are displayed, make sure the Signal Browser is open so
+    // the user can immediately pick signals to view.
+    if (active.length === 0 && !this.pickerOpen) {
+      this.pickerOpen = true;
+      this.sigBrowserEl.hidden = false;
+      this.sigPickerBtn.classList.add('on');
+      this.sigPickerBtn.setAttribute('aria-expanded', 'true');
+    }
+
+    this.refreshCatalogView();
     this.refreshRows(false);
     this.fit();
     this.refreshMeasure();
     this.refreshMarkerPanel();
-    this.emptyMsg.style.display = 'none';
+  }
+
+  private buildScopeIndex(sigs: SignalDef[]): void {
+    const root: CatalogScopeNode = {
+      path: '',
+      name: '',
+      depth: -1,
+      children: new Map(),
+      directSignals: [],
+      allSignals: sigs,
+    };
+    const byPath = new Map<string, CatalogScopeNode>();
+
+    for (const sig of sigs) {
+      const segs = sig.name.split('.');
+      segs.pop();
+      if (segs.length === 0) {
+        root.directSignals.push(sig);
+        continue;
+      }
+      let node = root;
+      let path = '';
+      for (let d = 0; d < segs.length; d++) {
+        const seg = segs[d];
+        path = path ? `${path}.${seg}` : seg;
+        let child = node.children.get(seg);
+        if (!child) {
+          child = {
+            path,
+            name: seg,
+            depth: d,
+            children: new Map(),
+            directSignals: [],
+            allSignals: [],
+          };
+          node.children.set(seg, child);
+          byPath.set(path, child);
+        }
+        child.allSignals.push(sig);
+        node = child;
+      }
+      node.directSignals.push(sig);
+    }
+
+    this.scopeRoot = root;
+    this.scopeByPath = byPath;
+
+    // Auto-collapse deep hierarchy levels on very large multi-module designs
+    this.pickerCollapsedScopes.clear();
+    if (byPath.size > 20) {
+      for (const node of byPath.values()) {
+        if (node.depth >= 1 && node.children.size > 0) {
+          this.pickerCollapsedScopes.add(node.path);
+        }
+      }
+    }
+  }
+
+  private chooseDefaultScope(forceReset: boolean): void {
+    const validCurrent =
+      this.selectedScope === '*' ||
+      (this.selectedScope === '' && this.scopeRoot.directSignals.length > 0) ||
+      this.scopeByPath.has(this.selectedScope);
+
+    if (!forceReset && validCurrent) return;
+
+    if (this.catalogSigs.length <= 32 || this.scopeRoot.children.size === 0) {
+      this.selectedScope = '*';
+    } else if (this.scopeRoot.directSignals.length > 0) {
+      this.selectedScope = '';
+    } else {
+      const firstTop = this.scopeRoot.children.values().next().value as
+        CatalogScopeNode | undefined;
+      this.selectedScope = firstTop ? firstTop.path : '*';
+    }
+  }
+
+  private refreshCatalogView(): void {
+    this.buildScopeTreeDom();
+    const matcher = compileCatalogMatcher(this.pickerFilter);
+    if (matcher) {
+      this.filteredCatalog = this.catalogSigs.filter((s) => matcher(s.name));
+      this.catalogScopeLblEl.textContent = `Match (${this.filteredCatalog.length})`;
+    } else if (this.selectedScope === '*') {
+      this.filteredCatalog = this.catalogSigs;
+      this.catalogScopeLblEl.textContent = `All (${this.catalogSigs.length})`;
+    } else if (this.selectedScope === '') {
+      this.filteredCatalog = this.scopeRoot.directSignals;
+      this.catalogScopeLblEl.textContent = `top (${this.filteredCatalog.length})`;
+    } else {
+      const node = this.scopeByPath.get(this.selectedScope);
+      if (node) {
+        this.filteredCatalog = node.directSignals.length > 0 ? node.directSignals : node.allSignals;
+        this.catalogScopeLblEl.textContent = `${node.path} (${this.filteredCatalog.length})`;
+      } else {
+        this.filteredCatalog = this.catalogSigs;
+        this.catalogScopeLblEl.textContent = `All (${this.catalogSigs.length})`;
+      }
+    }
+    this.catalogSpacerEl.style.height = `${this.filteredCatalog.length * CATALOG_ROW_PX}px`;
+    this.renderCatalogRows();
+    this.updateSignalBadge();
+  }
+
+  private refreshCatalogStateOnly(): void {
+    this.buildScopeTreeDom();
+    this.renderCatalogRows();
+    this.updateSignalBadge();
+  }
+
+  private updateSignalBadge(): void {
+    const shown = this.getDisplayedSignals().length;
+    const total = this.catalogSigs.length;
+    this.sigCountBadge.textContent = `${shown}/${total}`;
+    this.sigClearAllBtn.disabled = shown === 0;
+    this.sigAddShownBtn.disabled = this.filteredCatalog.length === 0;
+  }
+
+  private buildScopeTreeDom(): void {
+    const hasSubScopes = this.scopeRoot.children.size > 0;
+    this.scopeTreeEl.hidden = !hasSubScopes;
+    if (!hasSubScopes) {
+      this.scopeTreeEl.innerHTML = '';
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    const isSearching = this.pickerFilter.trim().length > 0;
+
+    const appendScopeItem = (
+      scopeKey: string,
+      label: string,
+      count: number,
+      depth: number,
+      hasChildren: boolean,
+      isCollapsed: boolean,
+      addRecursive = false,
+    ): void => {
+      const row = document.createElement('div');
+      row.className =
+        'scopeItem' + (!isSearching && this.selectedScope === scopeKey ? ' active' : '');
+      row.style.paddingLeft = `${8 + depth * 12}px`;
+      row.setAttribute('role', 'treeitem');
+      row.dataset.scope = scopeKey;
+
+      const tw = document.createElement('span');
+      tw.className = 'scTw';
+      tw.textContent = hasChildren ? (isCollapsed ? '▸' : '▾') : '';
+      if (hasChildren) {
+        tw.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (this.pickerCollapsedScopes.has(scopeKey)) {
+            this.pickerCollapsedScopes.delete(scopeKey);
+          } else {
+            this.pickerCollapsedScopes.add(scopeKey);
+          }
+          this.buildScopeTreeDom();
+        });
+      }
+      row.appendChild(tw);
+
+      const nm = document.createElement('span');
+      nm.className = 'scNm';
+      nm.textContent = label;
+      nm.title = scopeKey === '*' ? 'All scopes' : scopeKey === '' ? 'Top-level signals' : scopeKey;
+      row.appendChild(nm);
+
+      const cnt = document.createElement('span');
+      cnt.className = 'scCnt';
+      cnt.textContent = String(count);
+      row.appendChild(cnt);
+
+      const addBtn = document.createElement('button');
+      addBtn.type = 'button';
+      addBtn.className = 'scAdd';
+      addBtn.textContent = '+';
+      addBtn.title = `Add ${label} signals to display`;
+      addBtn.setAttribute('aria-label', `Add ${label} signals`);
+      addBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.addScope(scopeKey, addRecursive);
+      });
+      row.appendChild(addBtn);
+
+      row.addEventListener('click', () => {
+        this.selectedScope = scopeKey;
+        if (this.pickerFilter) {
+          this.pickerFilter = '';
+          this.catalogFilterEl.value = '';
+        }
+        this.catalogListEl.scrollTop = 0;
+        this.refreshCatalogView();
+      });
+
+      frag.appendChild(row);
+    };
+
+    appendScopeItem('*', 'All scopes', this.catalogSigs.length, 0, false, false, true);
+    if (this.scopeRoot.directSignals.length > 0) {
+      appendScopeItem('', '<top>', this.scopeRoot.directSignals.length, 0, false, false, false);
+    }
+
+    const walk = (node: CatalogScopeNode): void => {
+      const hasKids = node.children.size > 0;
+      const collapsed = this.pickerCollapsedScopes.has(node.path);
+      const count =
+        node.directSignals.length > 0 ? node.directSignals.length : node.allSignals.length;
+      appendScopeItem(node.path, node.name, count, node.depth, hasKids, collapsed, false);
+      if (!collapsed) {
+        for (const child of node.children.values()) walk(child);
+      }
+    };
+    for (const topChild of this.scopeRoot.children.values()) walk(topChild);
+
+    this.scopeTreeEl.innerHTML = '';
+    this.scopeTreeEl.appendChild(frag);
+  }
+
+  private renderCatalogRows(): void {
+    const total = this.filteredCatalog.length;
+    if (total === 0) {
+      this.catalogRowsEl.style.transform = 'translateY(0px)';
+      this.catalogRowsEl.innerHTML = `<div class="catEmpty">${
+        this.catalogSigs.length === 0 ? 'Run simulation to list signals' : 'No matching signals'
+      }</div>`;
+      return;
+    }
+
+    const scrollTop = this.catalogListEl.scrollTop;
+    // Fallback viewport height for headless / zero-layout environments (e.g. jsdom tests)
+    const viewportH = this.catalogListEl.clientHeight || 650;
+    const first = Math.max(0, Math.floor(scrollTop / CATALOG_ROW_PX) - 4);
+    const last = Math.min(total - 1, Math.ceil((scrollTop + viewportH) / CATALOG_ROW_PX) + 4);
+
+    this.catalogRowsEl.style.transform = `translateY(${first * CATALOG_ROW_PX}px)`;
+    const showRelative =
+      this.pickerFilter.trim().length === 0 &&
+      this.selectedScope !== '*' &&
+      this.selectedScope !== '';
+    const scopePrefix = showRelative ? `${this.selectedScope}.` : '';
+
+    const frag = document.createDocumentFragment();
+    for (let i = first; i <= last; i++) {
+      const sig = this.filteredCatalog[i];
+      const on = this.displayedSet.has(sig.name);
+      const row = document.createElement('div');
+      row.className = 'catRow ' + (sig.width === 1 ? 'bit' : 'bus') + (on ? ' on' : '');
+      row.style.height = `${CATALOG_ROW_PX}px`;
+      row.setAttribute('role', 'option');
+      row.setAttribute('aria-selected', String(on));
+      row.dataset.sig = sig.name;
+      row.title = sig.name;
+
+      const chk = document.createElement('span');
+      chk.className = 'catChk';
+      chk.textContent = on ? '✓' : '+';
+      row.appendChild(chk);
+
+      const nm = document.createElement('span');
+      nm.className = 'catNm';
+      nm.textContent =
+        scopePrefix && sig.name.startsWith(scopePrefix)
+          ? sig.name.slice(scopePrefix.length)
+          : sig.name;
+      row.appendChild(nm);
+
+      const w = document.createElement('span');
+      w.className = 'catW';
+      w.textContent = sig.isClk
+        ? 'clk'
+        : sig.width > 1
+          ? `[${(sig.lsb ?? 0) + sig.width - 1}:${sig.lsb ?? 0}]`
+          : '';
+      row.appendChild(w);
+
+      row.addEventListener('click', () => this.toggleSignal(sig.name));
+      frag.appendChild(row);
+    }
+
+    this.catalogRowsEl.innerHTML = '';
+    this.catalogRowsEl.appendChild(frag);
   }
 
   fit(): void {
@@ -307,11 +858,12 @@ export class WaveView {
 
   /** px of the canvas that floating names cover */
   private namesWidth(): number {
-    return this.focused ? this.gutterEl.offsetWidth : 0;
+    return this.focused && !this.gutterEl.hidden ? this.gutterEl.offsetWidth : 0;
   }
 
   getSession(): WaveSession {
     return {
+      displayed: [...this.displayedNames],
       collapsed: [...this.collapsed],
       radix: { ...this.radix },
       colors: { ...this.colorIdx },
@@ -319,20 +871,24 @@ export class WaveView {
       markers: this.markers.map((m) => ({ ...m })),
       view: { ...this.view },
       selected: this.selected,
-      hidden: [...this.hidden],
     };
   }
 
   setSession(s: Partial<WaveSession>): void {
+    if (s.displayed !== undefined) {
+      this.displayedNames = [...s.displayed];
+      this.displayedSet = new Set(s.displayed);
+    }
     if (s.collapsed) this.collapsed = new Set(s.collapsed);
     if (s.radix) this.radix = { ...s.radix };
     if (s.colors) this.colorIdx = { ...s.colors };
     if (s.order) this.orderMap = new Map(Object.entries(s.order));
     if (s.markers) this.markers = s.markers.map((m) => ({ ...m }));
     if (s.selected !== undefined) this.selected = s.selected;
-    if (s.hidden) this.hidden = new Set(s.hidden);
     if (s.view) this.view = { ...s.view };
     this.refreshRows(false);
+    this.refreshCatalogStateOnly();
+    this.rebuildMarkers();
     this.applyView();
     this.refreshMarkerPanel();
     this.refreshMeasure();
@@ -340,39 +896,44 @@ export class WaveView {
 
   // ---------- display model ----------
 
+  private syncEmptyOverlay(activeCount: number): void {
+    if (!this.data) {
+      this.gutterEl.hidden = true;
+      this.emptyMsg.style.display = 'flex';
+      this.emptyMsg.innerHTML = '<span>Run to simulate</span>';
+      return;
+    }
+    if (activeCount === 0) {
+      this.gutterEl.hidden = true;
+      this.emptyMsg.style.display = 'flex';
+      const openBtn = this.pickerOpen
+        ? ''
+        : `<button type="button" class="emptyAct ghost" data-empty-act="open">Open Signals</button>`;
+      this.emptyMsg.innerHTML =
+        `<div class="emptyBox">` +
+        `<div class="emptyTitle">No signals in waveform display</div>` +
+        `<div class="emptySub">${this.catalogSigs.length.toLocaleString()} signal${this.catalogSigs.length === 1 ? '' : 's'} available — select signals from Signals to show</div>` +
+        `<div class="emptyActs"><button type="button" class="emptyAct" data-empty-act="top">+ Add top signals</button>${openBtn}</div>` +
+        `</div>`;
+      return;
+    }
+    this.gutterEl.hidden = false;
+    this.emptyMsg.style.display = 'none';
+  }
+
   private refreshRows(keepView = true): void {
-    this.rows = buildRows(this.allSigs, {
+    const active = this.getDisplayedSignals();
+    this.syncEmptyOverlay(active.length);
+    this.rows = buildRows(active, {
       collapsed: this.collapsed,
       filter: this.filter,
       order: this.orderMap.size ? this.orderMap : undefined,
-      hidden: this.hidden,
-      showHidden: this.showHidden,
     });
     this.rev++;
-    this.refreshHiddenChip();
     this.buildGutter();
+    this.rebuildMarkers();
+    this.positionCursor();
     if (keepView) this.applyView();
-  }
-
-  /** How many of this design's signals are hidden, and the way back to them. */
-  private refreshHiddenChip(): void {
-    const n = this.allSigs.filter((sg) => this.hidden.has(sg.name)).length;
-    if (n === 0) this.showHidden = false;
-    this.hiddenChip.hidden = n === 0;
-    this.hiddenChip.textContent = this.showHidden ? 'done' : `${n} hidden`;
-    this.hiddenChip.setAttribute('aria-pressed', String(this.showHidden));
-    this.hiddenChip.title = this.showHidden
-      ? 'Stop listing hidden signals'
-      : `List the ${n} hidden signal${n === 1 ? '' : 's'}, to show ${n === 1 ? 'it' : 'them'} again`;
-  }
-
-  /** Hide a signal from the list, or bring a hidden one back. */
-  private setHidden(name: string, hide: boolean): void {
-    if (hide) this.hidden.add(name);
-    else this.hidden.delete(name);
-    if (hide && this.selected === name) this.selected = null;
-    this.refreshRows();
-    this.notify();
   }
 
   private laneSignals(): (SignalDef | null)[] {
@@ -420,6 +981,15 @@ export class WaveView {
   private rebuildTraces(): void {
     const data = this.data;
     if (!data) return;
+    if (this.rows.length === 0) {
+      if (this.traceGroup) {
+        this.disposeGroup(this.traceGroup);
+        this.traceGroup = null;
+      }
+      this.builtLabels = [];
+      this.built = { ppsBucket: NaN, tA: 0, tB: -1, laneA: 0, laneB: -1, rev: this.rev };
+      return;
+    }
     const { w, h } = this.canvasSize();
     const viewW = w > 0 ? w / this.view.pps : data.steps;
     const ppsBucket = Math.round(Math.log2(this.view.pps) * 3);
@@ -516,6 +1086,15 @@ export class WaveView {
   private rebuildGrid(force = false): void {
     const data = this.data;
     if (!data) return;
+    const N = this.rows.length;
+    if (N === 0) {
+      if (this.gridGroup) {
+        this.disposeGroup(this.gridGroup);
+        this.gridGroup = null;
+      }
+      this.gridRows = 0;
+      return;
+    }
     const { w } = this.canvasSize();
     const { minor, major } = this.gridSpacings();
     const viewW = w > 0 ? w / this.view.pps : data.steps;
@@ -525,17 +1104,18 @@ export class WaveView {
     ];
     if (
       !force &&
+      N === this.gridRows &&
       minor === this.gridMinorSpacing &&
       seen[0] >= this.gridRange[0] &&
       seen[1] <= this.gridRange[1]
     )
       return;
+    this.gridRows = N;
     this.gridMinorSpacing = minor;
     this.gridRange = [Math.max(0, seen[0] - viewW), Math.min(data.steps, seen[1] + viewW)];
     this.disposeGroup(this.gridGroup);
     this.gridGroup = new THREE.Group();
-    const steps = data.steps,
-      N = this.rows.length;
+    const steps = data.steps;
     const minorPts: number[] = [],
       majorPts: number[] = [],
       seps: number[] = [];
@@ -555,9 +1135,11 @@ export class WaveView {
     this.disposeGroup(this.markerGroup);
     this.markerGroup = new THREE.Group();
     const N = this.rows.length;
-    for (const m of this.markers) {
-      const line = this.lineSegs([m.t, 0, m.t, -N], COLORS.marker, 0.9);
-      this.markerGroup.add(line);
+    if (N > 0) {
+      for (const m of this.markers) {
+        const line = this.lineSegs([m.t, 0, m.t, -N], COLORS.marker, 0.9);
+        this.markerGroup.add(line);
+      }
     }
     this.scene.add(this.markerGroup);
   }
@@ -598,7 +1180,7 @@ export class WaveView {
     this.labelsEl.querySelectorAll('.ruleLbl').forEach((e) => e.remove());
     let used = 0;
     const { w, h } = this.canvasSize();
-    if (data && w > 0) {
+    if (data && w > 0 && this.rows.length > 0) {
       const { major } = this.gridSpacings();
       const sFirst = Math.max(0, Math.ceil((this.view.x0 - 40 / this.view.pps) / major) * major);
       const sLast = Math.min(data.steps, this.view.x0 + (w + 40) / this.view.pps);
@@ -650,16 +1232,18 @@ export class WaveView {
     for (let i = used; i < this.lblPool.length; i++) this.lblPool[i].style.display = 'none';
   }
 
-  // ---------- gutter ----------
+  // ---------- gutter (displayed signals only) ----------
 
   private buildGutter(): void {
     this.gutterScroll.innerHTML = '';
-    this.rows.forEach((row, lane) => {
+    this.rows.forEach((row) => {
       if (row.kind === 'scope') {
         const el = document.createElement('div');
         el.className = 'sigRow scopeRow';
         el.style.paddingLeft = 10 + row.depth * 14 + 'px';
-        el.innerHTML = `<span class="tw">${row.collapsed ? '▸' : '▾'}</span><span class="nm"></span>`;
+        el.innerHTML =
+          `<span class="tw">${row.collapsed ? '▸' : '▾'}</span><span class="nm"></span>` +
+          `<button type="button" class="sigRm" title="Remove scope from display" aria-label="Remove scope">&times;</button>`;
         el.querySelector('.nm')!.textContent = row.name;
         el.title = row.path;
         el.addEventListener('click', () => {
@@ -668,16 +1252,19 @@ export class WaveView {
           this.refreshRows();
           this.notify();
         });
+        el.querySelector('.sigRm')!.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const prefix = row.path + '.';
+          const toDrop = this.displayedNames.filter((n) => n.startsWith(prefix));
+          this.removeSignals(toDrop);
+        });
         this.gutterScroll.appendChild(el);
         return;
       }
       const sig = row.sig;
       const el = document.createElement('div');
       el.className =
-        'sigRow ' +
-        (sig.width === 1 ? 'bit' : 'bus') +
-        (this.selected === sig.name ? ' sel' : '') +
-        (row.hidden ? ' isHidden' : '');
+        'sigRow ' + (sig.width === 1 ? 'bit' : 'bus') + (this.selected === sig.name ? ' sel' : '');
       el.style.paddingLeft = 10 + row.depth * 14 + 'px';
       el.draggable = true;
       el.dataset.sig = sig.name;
@@ -686,9 +1273,7 @@ export class WaveView {
         `<span class="dot" title="click: color"></span><span class="nm"></span>` +
         `<span class="w">${sig.width > 1 ? `[${(sig.lsb ?? 0) + sig.width - 1}:${sig.lsb ?? 0}]` : ''}</span>` +
         `<span class="val" title="click: radix (hex/dec/bin/signed/ascii)">—</span>` +
-        (row.hidden
-          ? `<button type="button" class="hide" title="show this signal again" aria-label="Show signal">show</button>`
-          : `<button type="button" class="hide" title="hide this signal (h)" aria-label="Hide signal">&times;</button>`);
+        `<button type="button" class="sigRm" title="Remove signal from display" aria-label="Remove ${leaf}">&times;</button>`;
       el.querySelector('.nm')!.textContent = leaf;
       el.title = sig.name;
       (el.querySelector('.dot') as HTMLElement).style.background =
@@ -706,10 +1291,6 @@ export class WaveView {
         this.applyView();
         this.notify();
       });
-      el.querySelector('.hide')!.addEventListener('click', (e) => {
-        e.stopPropagation();
-        this.setHidden(sig.name, !row.hidden);
-      });
       el.querySelector('.val')!.addEventListener('click', (e) => {
         e.stopPropagation();
         const cur = this.radix[sig.name] || 'hex';
@@ -717,6 +1298,10 @@ export class WaveView {
         this.refreshGutterValues();
         this.updateLabels();
         this.notify();
+      });
+      el.querySelector('.sigRm')!.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.removeSignals([sig.name]);
       });
       // drag-reorder within the same scope
       el.addEventListener('dragstart', (e) => {
@@ -741,11 +1326,10 @@ export class WaveView {
   }
 
   private reorder(from: string, before: string): void {
-    const scopeOf = (n: string) => n.slice(0, n.lastIndexOf('.'));
-    if (scopeOf(from) !== scopeOf(before)) return; // same-scope reorder only
+    if (scopeOfSignal(from) !== scopeOfSignal(before)) return; // same-scope reorder only
     const sigs = visibleSignals(this.rows)
       .map((s) => s.name)
-      .filter((n) => scopeOf(n) === scopeOf(from));
+      .filter((n) => scopeOfSignal(n) === scopeOfSignal(from));
     const list = sigs.filter((n) => n !== from);
     list.splice(list.indexOf(before), 0, from);
     list.forEach((n, i) => this.orderMap.set(n, i));
@@ -824,6 +1408,7 @@ export class WaveView {
   }
 
   private addMarkerAt(t: number): void {
+    if (this.rows.length === 0) return;
     // clicking near an existing marker removes it
     const near = this.markers.find((m) => Math.abs(m.t - t) * this.view.pps < 4);
     if (near) {
@@ -869,6 +1454,7 @@ export class WaveView {
       SLOP = 8; // px a tapping finger may wander
     const moving = (on: boolean) => this.wrap.parentElement!.classList.toggle('moving', on);
     this.wrap.addEventListener('pointerdown', (e) => {
+      if ((e.target as HTMLElement).closest('[data-empty-act]')) return;
       pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
       if (pointers.size === 2) {
         // the second finger ends the drag and starts the pinch
@@ -896,7 +1482,7 @@ export class WaveView {
       pointers.delete(e.pointerId);
       if (pointers.size > 0) return; // a pinch finger lifted
       moving(false);
-      if (dragging && this.data && e.type !== 'pointercancel') {
+      if (dragging && this.data && this.rows.length > 0 && e.type !== 'pointercancel') {
         if (!moved) {
           if (e.pointerType === 'touch') this.tapAt(e.clientX, e.clientY);
           else this.addMarkerAt(this.snapStep(e.clientX));
@@ -927,7 +1513,7 @@ export class WaveView {
       if (pointers.size === 2) {
         const [a, b] = [...pointers.values()];
         const d = Math.hypot(a.x - b.x, a.y - b.y);
-        if (this.data && pinchDist > 0 && d > 0) {
+        if (this.data && this.rows.length > 0 && pinchDist > 0 && d > 0) {
           const r = this.wrap.getBoundingClientRect();
           const mid = (a.x + b.x) / 2;
           // what was under the fingers stays under them, so a pinch pans too
@@ -942,7 +1528,7 @@ export class WaveView {
         pinchDist = d;
         return;
       }
-      if (dragging) {
+      if (dragging && this.rows.length > 0) {
         const dx = e.clientX - dragX,
           dy = e.clientY - dragY;
         if (!moved && Math.abs(dx) + Math.abs(dy) <= (e.pointerType === 'touch' ? SLOP : 3)) return;
@@ -970,7 +1556,7 @@ export class WaveView {
     });
     this.wrap.addEventListener('pointermove', (e) => {
       // a mouse carries the cursor with it; a finger puts it somewhere
-      if (!this.data || e.pointerType === 'touch') return;
+      if (!this.data || this.rows.length === 0 || e.pointerType === 'touch') return;
       this.setCursor(this.snapStep(e.clientX));
     });
     this.wrap.addEventListener('pointerleave', (e) => {
@@ -984,7 +1570,7 @@ export class WaveView {
     this.wrap.addEventListener(
       'wheel',
       (e) => {
-        if (!this.data) return;
+        if (!this.data || this.rows.length === 0) return;
         e.preventDefault();
         const r = this.wrap.getBoundingClientRect();
         const mx = e.clientX - r.left;
@@ -1122,12 +1708,13 @@ export class WaveView {
         case 'm':
           if (this.cursorStep != null) this.addMarkerAt(this.cursorStep);
           break;
-        case 'h':
-          if (this.selected) this.setHidden(this.selected, true);
-          break;
         case 'n':
         case 'p':
           this.jumpEdge(e.key === 'n' ? 1 : -1);
+          break;
+        case 'Delete':
+        case 'Backspace':
+          if (this.selected) this.removeSignals([this.selected]);
           break;
         case 'Escape':
           this.selected = null;
@@ -1148,8 +1735,8 @@ export class WaveView {
       this.scene.add(this.cursorLine);
     }
     const N = this.rows.length;
-    this.cursorLine.visible = this.cursorStep != null;
-    if (this.cursorStep != null) {
+    this.cursorLine.visible = this.cursorStep != null && N > 0;
+    if (this.cursorStep != null && N > 0) {
       this.cursorLine.position.x = this.cursorStep;
       this.cursorLine.scale.y = N;
     }

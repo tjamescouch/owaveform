@@ -25,12 +25,38 @@ describe('app boot', () => {
     expect(document.getElementById('parseErr')!.className).not.toContain('show');
   });
 
-  it('builds the viewer DOM inside the wave pane', () => {
+  it('builds the viewer DOM with an opt-in empty display and open signal browser on load', () => {
     expect(document.querySelector('#wavePane #canvasWrap canvas')).toBeTruthy();
-    expect((document.getElementById('emptyMsg') as HTMLElement).style.display).toBe('none');
+    expect(document.getElementById('sigBrowser')!.hidden).toBe(false);
+    // Zero signals are loaded into the waveform display by default
+    expect(document.querySelectorAll('#gutterScroll .sigRow')).toHaveLength(0);
+    expect(document.getElementById('gutter')!.hidden).toBe(true);
+    expect((document.getElementById('emptyMsg') as HTMLElement).style.display).toBe('flex');
+    expect(document.getElementById('sigCountBadge')!.textContent).toBe('0/9');
   });
 
-  it('lists demo signals in the gutter with clk/rst first', () => {
+  it('lists demo signals in the signal browser with clk/rst first and adds selected signals to the display', () => {
+    const catalogNames = [...document.querySelectorAll('#sigCatalogRows .catRow .catNm')].map(
+      (e) => e.textContent,
+    );
+    expect(catalogNames.slice(0, 2)).toEqual(['clk', 'rst']);
+    expect(catalogNames).toContain('count');
+    expect(catalogNames).toContain('gray');
+    expect(catalogNames).toContain('pwm');
+
+    // Select individual signals to include in display
+    (document.querySelector('#sigCatalogRows .catRow[data-sig="clk"]') as HTMLElement).click();
+    (document.querySelector('#sigCatalogRows .catRow[data-sig="gray"]') as HTMLElement).click();
+    expect(
+      [...document.querySelectorAll('#gutterScroll .sigRow .nm')].map((e) => e.textContent),
+    ).toEqual(['clk', 'gray']);
+    expect(document.getElementById('gutter')!.hidden).toBe(false);
+    expect((document.getElementById('emptyMsg') as HTMLElement).style.display).toBe('none');
+    expect(document.getElementById('sigCountBadge')!.textContent).toBe('2/9');
+
+    // Clear and "+ Add" includes all catalog signals in clk/rst-first order; Clear empties back to 0
+    (document.getElementById('sigClearAll') as HTMLButtonElement).click();
+    (document.getElementById('sigAddShown') as HTMLButtonElement).click();
     const rows = [...document.querySelectorAll('#gutterScroll .sigRow .nm')].map(
       (e) => e.textContent,
     );
@@ -38,14 +64,23 @@ describe('app boot', () => {
     expect(rows).toContain('count');
     expect(rows).toContain('gray');
     expect(rows).toContain('pwm');
+
+    (document.getElementById('sigClearAll') as HTMLButtonElement).click();
+    expect(document.querySelectorAll('#gutterScroll .sigRow')).toHaveLength(0);
+    expect(document.getElementById('sigCountBadge')!.textContent).toBe('0/9');
   });
 
-  it('re-runs when RUN is clicked after editing the source', () => {
+  it('re-runs when RUN is clicked after editing the source while keeping selected signals', () => {
+    (document.querySelector('#sigCatalogRows .catRow[data-sig="clk"]') as HTMLElement).click();
     const src = document.getElementById('src') as HTMLTextAreaElement;
     src.value = 'module tiny(input clk); reg q; always @(posedge clk) q <= ~q; endmodule';
     (document.getElementById('run') as HTMLButtonElement).click();
     const status = document.getElementById('status')!;
     expect(status.textContent).toMatch(/^tiny:/);
+    expect(
+      [...document.querySelectorAll('#gutterScroll .sigRow .nm')].map((e) => e.textContent),
+    ).toEqual(['clk']);
+    (document.querySelector('#sigCatalogRows .catRow[data-sig="q"]') as HTMLElement).click();
     const rows = [...document.querySelectorAll('#gutterScroll .sigRow .nm')].map(
       (e) => e.textContent,
     );
@@ -68,7 +103,7 @@ describe('app boot', () => {
     expect(consoleEl.textContent).toContain('x=5');
   });
 
-  it('simulates a hierarchical parameterized design from the UI', () => {
+  it('simulates a hierarchical parameterized design and lets users add a submodule scope from the hierarchy tree', () => {
     const src = document.getElementById('src') as HTMLTextAreaElement;
     src.value = `module stage #(parameter W = 4) (input clk, input [W-1:0] d, output reg [W-1:0] q);
         always @(posedge clk) q <= d;
@@ -82,7 +117,14 @@ describe('app boot', () => {
       endmodule`;
     (document.getElementById('run') as HTMLButtonElement).click();
     expect(document.getElementById('status')!.className).toBe('ok');
-    // hierarchical names render as a tree: scope header + leaf name
+    (document.getElementById('sigClearAll') as HTMLButtonElement).click();
+    expect(document.querySelectorAll('#gutterScroll .sigRow')).toHaveLength(0);
+    const u0Add = document.querySelector(
+      '#scopeTree .scopeItem[data-scope="u0"] .scAdd',
+    ) as HTMLButtonElement;
+    expect(u0Add).toBeTruthy();
+    u0Add.click();
+
     const scopes = [...document.querySelectorAll('#gutterScroll .scopeRow .nm')].map(
       (e) => e.textContent,
     );
@@ -94,10 +136,10 @@ describe('app boot', () => {
     const full = [...document.querySelectorAll('#gutterScroll .sigRow[data-sig]')].map(
       (e) => (e as HTMLElement).dataset.sig,
     );
-    expect(full).toContain('u0.q');
+    expect(full).toEqual(['u0.clk', 'u0.d', 'u0.q']);
   });
 
-  it('opens a VCD document into the viewer (time axis)', () => {
+  it('opens a VCD document with an initially empty display and adds chosen VCD signals', () => {
     const vcd = `$timescale 1ns $end
 $scope module tb $end
 $var wire 1 ! clk $end
@@ -116,6 +158,10 @@ b101 "
     const status = document.getElementById('status')!;
     expect(status.textContent).toContain('test.vcd: 2 sigs, 9 ticks @ 1ns');
     expect(status.className).toBe('ok');
+    expect(document.querySelectorAll('#gutterScroll .sigRow')).toHaveLength(0);
+    expect(document.getElementById('sigCountBadge')!.textContent).toBe('0/2');
+
+    (document.getElementById('sigAddShown') as HTMLButtonElement).click();
     const rows = [...document.querySelectorAll('#gutterScroll .sigRow[data-sig]')].map(
       (e) => (e as HTMLElement).dataset.sig,
     );
@@ -197,6 +243,8 @@ b101 "
     expect(importMenu.querySelector('#examples')).toBeTruthy();
     expect(more.querySelector('#share')).toBeTruthy();
     expect(more.querySelector('#saveSession')).toBeTruthy();
+    expect(more.querySelector('#exportVerilog')).toBeTruthy();
+    expect(more.querySelector('#exportJson')).toBeTruthy();
     expect(more.querySelector('#fit')).toBeTruthy();
     expect(more.querySelector('#cycles')).toBeTruthy();
 
@@ -216,32 +264,32 @@ b101 "
     expect(menuBtn.getAttribute('aria-expanded')).toBe('false');
   });
 
-  it('hides a signal, counts it, lists it again on request, and brings it back', () => {
+  it('selects signals from the Signal Browser, removes one from the display, and brings it back', () => {
     const rowNames = () =>
-      [...document.querySelectorAll<HTMLElement>('.sigRow[data-sig]')].map((r) => r.dataset.sig);
-    const chip = document.getElementById('hiddenChip') as HTMLButtonElement;
+      [...document.querySelectorAll<HTMLElement>('#gutterScroll .sigRow[data-sig]')].map(
+        (r) => r.dataset.sig,
+      );
+    (document.getElementById('sigClearAll') as HTMLButtonElement).click();
+    expect(rowNames()).toEqual([]);
+
+    // Pick signals from the Signal Browser to display
+    (document.getElementById('sigAddShown') as HTMLButtonElement).click();
     const all = rowNames();
     expect(all.length).toBeGreaterThan(1);
-    expect(chip.hidden).toBe(true);
 
     const victim = all[1]!;
-    document.querySelector<HTMLElement>(`.sigRow[data-sig="${victim}"] .hide`)!.click();
+    document
+      .querySelector<HTMLElement>(`#gutterScroll .sigRow[data-sig="${victim}"] .sigRm`)!
+      .click();
     expect(rowNames()).toEqual(all.filter((n) => n !== victim));
-    expect(chip.hidden).toBe(false);
-    expect(chip.textContent).toBe('1 hidden');
 
-    // a new run of the same design keeps it hidden
+    // A new run of the same design preserves the selected display set
     document.getElementById('run')!.click();
     expect(rowNames()).toEqual(all.filter((n) => n !== victim));
 
-    chip.click(); // list hidden ones, marked
-    expect(rowNames()).toEqual(all);
-    const row = document.querySelector<HTMLElement>(`.sigRow[data-sig="${victim}"]`)!;
-    expect(row.classList.contains('isHidden')).toBe(true);
-    row.querySelector<HTMLElement>('.hide')!.click(); // show it again
-    expect(rowNames()).toEqual(all);
-    expect(document.querySelector('.sigRow.isHidden')).toBeNull();
-    expect(chip.hidden).toBe(true);
+    // Re-selecting from the Signal Browser brings it back
+    document.querySelector<HTMLElement>(`#sigCatalogRows .catRow[data-sig="${victim}"]`)!.click();
+    expect(rowNames()).toContain(victim);
   });
 
   it('runs past the old 4,000-cycle limit, and clamps at the new one', () => {
