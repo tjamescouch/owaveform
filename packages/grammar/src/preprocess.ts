@@ -1,7 +1,8 @@
 /*
  * Verilog / SystemVerilog preprocessor: `define (object-like and function-like
- * with default arguments, `` token pasting, `" stringification, and `\`"
- * escaped quotes, plus multi-line \ continuations) / `undef / `include /
+ * with default arguments, comments in formal/actual argument lists, multi-line
+ * macro invocations, `` token pasting, `" stringification, and `\`" escaped
+ * quotes, plus multi-line \ continuations) / `undef / `include /
  * `ifdef / `ifndef / `elsif / `else / `endif, `timescale and other known
  * no-op directives stripped.
  *
@@ -77,7 +78,7 @@ const STRIP = new Set([
 const MAX_INCLUDE_DEPTH = 64;
 const MAX_MACRO_DEPTH = 64;
 
-/** Strip a trailing `//` comment outside string literals and block comments. */
+/** Strip a trailing `//` comment and any `/* ... *\/` comments outside string literals. */
 function stripTrailingComments(s: string): string {
   let out = '';
   let i = 0;
@@ -87,6 +88,7 @@ function stripTrailingComments(s: string): string {
     if (ch === '/' && s[i + 1] === '*') {
       const end = s.indexOf('*/', i + 2);
       if (end === -1) break;
+      out += ' ';
       i = end + 2;
       continue;
     }
@@ -114,6 +116,170 @@ function stripTrailingComments(s: string): string {
   return out.trim();
 }
 
+/** Strip both `/* ... *\/` and `// ...` comments (preserving string literals). */
+function stripAllComments(s: string): string {
+  let out = '';
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === '/' && s[i + 1] === '/') {
+      const nl = s.indexOf('\n', i + 2);
+      if (nl === -1) break;
+      out += '\n';
+      i = nl + 1;
+      continue;
+    }
+    if (ch === '/' && s[i + 1] === '*') {
+      const end = s.indexOf('*/', i + 2);
+      if (end === -1) break;
+      out += ' ';
+      i = end + 2;
+      continue;
+    }
+    if (ch === '"') {
+      out += ch;
+      i++;
+      while (i < s.length) {
+        if (s[i] === '\\' && i + 1 < s.length) {
+          out += s.slice(i, i + 2);
+          i += 2;
+          continue;
+        }
+        out += s[i];
+        if (s[i] === '"') {
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+/**
+ * Skip whitespace and comments starting at `start` in `text`.
+ * If a comment begins before `text.length` and does not close within `text`,
+ * `incompleteComment` is `true` (and `inBlockAtEnd` indicates an unclosed `/*`).
+ */
+function skipWsAndComments(
+  text: string,
+  start: number,
+): { idx: number; incompleteComment: boolean; inBlockAtEnd: boolean } {
+  let i = start;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      i++;
+      continue;
+    }
+    if (ch === '/' && text[i + 1] === '*') {
+      const end = text.indexOf('*/', i + 2);
+      if (end === -1) {
+        return { idx: text.length, incompleteComment: true, inBlockAtEnd: true };
+      }
+      i = end + 2;
+      continue;
+    }
+    if (ch === '/' && text[i + 1] === '/') {
+      const nl = text.indexOf('\n', i + 2);
+      if (nl === -1) {
+        return { idx: text.length, incompleteComment: true, inBlockAtEnd: false };
+      }
+      i = nl + 1;
+      continue;
+    }
+    break;
+  }
+  return { idx: i, incompleteComment: false, inBlockAtEnd: false };
+}
+
+/**
+ * Peek across subsequent `rawLines` starting at `startLineIdx` (with initial
+ * block-comment state `startInBlock`) and return the first non-whitespace,
+ * non-comment character, or `null` if none exists before EOF.
+ */
+function peekNextNonWsChar(
+  rawLines: readonly string[],
+  startLineIdx: number,
+  startInBlock: boolean,
+): string | null {
+  let inBlock = startInBlock;
+  for (let lineIdx = startLineIdx; lineIdx < rawLines.length; lineIdx++) {
+    const line = rawLines[lineIdx];
+    let i = 0;
+    while (i < line.length) {
+      if (inBlock) {
+        const end = line.indexOf('*/', i);
+        if (end === -1) break;
+        i = end + 2;
+        inBlock = false;
+        continue;
+      }
+      const ch = line[i];
+      if (ch === ' ' || ch === '\t' || ch === '\r') {
+        i++;
+        continue;
+      }
+      if (ch === '/' && line[i + 1] === '/') break;
+      if (ch === '/' && line[i + 1] === '*') {
+        inBlock = true;
+        i += 2;
+        continue;
+      }
+      return ch;
+    }
+  }
+  return null;
+}
+
+/** Advance block-comment state across `text`, ignoring `/*` inside strings or `//` comments. */
+function scanBlockCommentState(text: string, startInBlock: boolean): boolean {
+  let inBlock = startInBlock;
+  let i = 0;
+  while (i < text.length) {
+    if (inBlock) {
+      const end = text.indexOf('*/', i);
+      if (end === -1) return true;
+      i = end + 2;
+      inBlock = false;
+      continue;
+    }
+    const ch = text[i];
+    if (ch === '/' && text[i + 1] === '/') {
+      const nl = text.indexOf('\n', i + 2);
+      if (nl === -1) return false;
+      i = nl + 1;
+      continue;
+    }
+    if (ch === '/' && text[i + 1] === '*') {
+      inBlock = true;
+      i += 2;
+      continue;
+    }
+    if (ch === '"') {
+      i++;
+      while (i < text.length) {
+        if (text[i] === '\\' && i + 1 < text.length) {
+          i += 2;
+          continue;
+        }
+        if (text[i] === '"') {
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    i++;
+  }
+  return inBlock;
+}
+
 function encodeFnMacro(params: MacroParam[], body: string): string {
   return `${FN_MACRO_PREFIX}${JSON.stringify({ params, body })}`;
 }
@@ -129,8 +295,10 @@ function decodeFnMacro(raw: string): ParsedFnMacro | null {
 
 /**
  * Split balanced comma-separated arguments inside `(...)` starting at `openIdx`
- * (where `text[openIdx] === '('`). Returns `{ args, endIdx }` where `endIdx` is
- * the index right after matching `')'`, or `null` if unbalanced.
+ * (where `text[openIdx] === '('`). Strips comments and normalizes unquoted
+ * newlines inside arguments to spaces so multi-line arguments expand cleanly.
+ * Returns `{ args, endIdx }` where `endIdx` is the index right after matching
+ * `')'`, or `null` if unbalanced / inside an unclosed comment.
  */
 function parseBalancedArgs(
   text: string,
@@ -149,8 +317,15 @@ function parseBalancedArgs(
     if (ch === '/' && text[i + 1] === '*') {
       const end = text.indexOf('*/', i + 2);
       if (end === -1) return null;
-      cur += text.slice(i, end + 2);
+      cur += ' ';
       i = end + 2;
+      continue;
+    }
+    if (ch === '/' && text[i + 1] === '/') {
+      const nl = text.indexOf('\n', i + 2);
+      if (nl === -1) return null;
+      cur += ' ';
+      i = nl + 1;
       continue;
     }
     if (ch === '"') {
@@ -202,6 +377,11 @@ function parseBalancedArgs(
       i++;
       continue;
     }
+    if (ch === '\n' || ch === '\r') {
+      cur += ' ';
+      i++;
+      continue;
+    }
     if (!/\s/.test(ch)) sawAny = true;
     cur += ch;
     i++;
@@ -212,14 +392,92 @@ function parseBalancedArgs(
 function parseFormalParams(rawList: string[]): MacroParam[] | null {
   const params: MacroParam[] = [];
   for (const item of rawList) {
-    if (!item) return null;
-    const eqIdx = item.indexOf('=');
-    const rawName = (eqIdx === -1 ? item : item.slice(0, eqIdx)).trim();
-    if (!/^[a-zA-Z_][a-zA-Z0-9_$]*$/.test(rawName)) return null;
-    const defaultValue = eqIdx === -1 ? null : item.slice(eqIdx + 1).trim();
-    params.push({ name: rawName, defaultValue });
+    const cleaned = stripAllComments(item).trim();
+    if (!cleaned) return null;
+    const m = /^([a-zA-Z_][a-zA-Z0-9_$]*)(?:\s*=\s*([\s\S]*))?$/.exec(cleaned);
+    if (!m) return null;
+    params.push({
+      name: m[1],
+      defaultValue: m[2] !== undefined ? m[2].trim() : null,
+    });
   }
   return params;
+}
+
+/**
+ * Check whether `chunk` (outside comments and strings) contains a function-like
+ * macro invocation whose argument list has not yet closed, requiring the next
+ * source line from `rawLines[nextIdx]` to be joined (F276).
+ */
+function needsMoreLinesForFnMacro(
+  chunk: string,
+  startInBlock: boolean,
+  rawLines: readonly string[],
+  nextIdx: number,
+  defines: ReadonlyMap<string, string>,
+): boolean {
+  if (nextIdx >= rawLines.length) return false;
+  let inBlock = startInBlock;
+  let i = 0;
+  while (i < chunk.length) {
+    if (inBlock) {
+      const end = chunk.indexOf('*/', i);
+      if (end === -1) return false;
+      i = end + 2;
+      inBlock = false;
+      continue;
+    }
+    const ch = chunk[i];
+    if (ch === '/' && chunk[i + 1] === '/') {
+      const nl = chunk.indexOf('\n', i + 2);
+      if (nl === -1) return false;
+      i = nl + 1;
+      continue;
+    }
+    if (ch === '/' && chunk[i + 1] === '*') {
+      inBlock = true;
+      i += 2;
+      continue;
+    }
+    if (ch === '"') {
+      i++;
+      while (i < chunk.length) {
+        if (chunk[i] === '\\' && i + 1 < chunk.length) {
+          i += 2;
+          continue;
+        }
+        if (chunk[i] === '"') {
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === '`') {
+      const m = /^`([a-zA-Z_][a-zA-Z0-9_$]*)/.exec(chunk.slice(i));
+      if (m && defines.has(m[1]) && decodeFnMacro(defines.get(m[1])!) !== null) {
+        const ws = skipWsAndComments(chunk, i + m[0].length);
+        if (ws.incompleteComment || ws.idx >= chunk.length) {
+          return peekNextNonWsChar(rawLines, nextIdx, ws.inBlockAtEnd) === '(';
+        }
+        if (chunk[ws.idx] === '(') {
+          const parsed = parseBalancedArgs(chunk, ws.idx);
+          if (!parsed) return true;
+          i = parsed.endIdx;
+          continue;
+        }
+        i += m[0].length;
+        continue;
+      }
+      if (m) {
+        i += m[0].length;
+        continue;
+      }
+    }
+    i++;
+  }
+  return false;
 }
 
 function isIdentStart(ch: string): boolean {
@@ -333,14 +591,14 @@ function preprocessInternal(
   const cond: { active: boolean; taken: boolean }[] = [];
   const emitting = () => cond.every((c) => c.active);
 
-  const substitute = (line: string, depth = 0): string => {
+  const substitute = (line: string, depth = 0, startInBlock = false): string => {
     if (depth > MAX_MACRO_DEPTH) {
       warnings.push('maximum macro expansion depth exceeded');
       return line;
     }
     let res = '';
     let i = 0;
-    let inBlock = false;
+    let inBlock = depth === 0 ? startInBlock : false;
     while (i < line.length) {
       const ch = line[i];
       if (inBlock) {
@@ -356,8 +614,14 @@ function preprocessInternal(
         continue;
       }
       if (ch === '/' && line[i + 1] === '/') {
-        res += line.slice(i);
-        break;
+        const nl = line.indexOf('\n', i + 2);
+        if (nl === -1) {
+          res += line.slice(i);
+          break;
+        }
+        res += line.slice(i, nl + 1);
+        i = nl + 1;
+        continue;
       }
       if (ch === '/' && line[i + 1] === '*') {
         inBlock = true;
@@ -390,9 +654,9 @@ function preprocessInternal(
           const rawDef = defines.get(macroName)!;
           const fnDef = decodeFnMacro(rawDef);
           if (fnDef) {
-            let wsEnd = i + m[0].length;
-            while (wsEnd < line.length && (line[wsEnd] === ' ' || line[wsEnd] === '\t')) wsEnd++;
-            if (line[wsEnd] !== '(') {
+            const ws = skipWsAndComments(line, i + m[0].length);
+            const wsEnd = ws.idx;
+            if (ws.incompleteComment || line[wsEnd] !== '(') {
               warnings.push(`function-like macro \`${macroName} invoked without arguments`);
               i += m[0].length;
               continue;
@@ -455,9 +719,10 @@ function preprocessInternal(
     const dir = blockComment ? null : /^\s*`(\w+)(.*)$/.exec(rawLine);
     if (dir) {
       const [, name, rawRest] = dir;
-      // Only treat `name as a directive if followed by whitespace, quote, or EOL
+      // Only treat `name as a directive if followed by whitespace, quote, `(`, `/`, or EOL
       if (rawRest === '' || /^[\s"(/]/.test(rawRest)) {
         const rest = rawRest.trim();
+        let handledDirective = true;
         switch (name) {
           case 'define': {
             // Collect any trailing `\` line continuations
@@ -574,23 +839,56 @@ function preprocessInternal(
             break;
           default:
             if (STRIP.has(name)) break;
-            // not a known directive: treat as macro use inside a normal line
-            out.push(emitting() ? substitute(rawLine) : '');
-            lineMap.push({ file, line: lineNum });
-            continue;
+            // Not a known directive: fall through to normal line / macro-call handling
+            handledDirective = false;
+            break;
         }
-        out.push(''); // keep line numbers stable
-        lineMap.push({ file, line: lineNum });
-        continue;
+        if (handledDirective) {
+          out.push(''); // keep line numbers stable
+          lineMap.push({ file, line: lineNum });
+          continue;
+        }
       }
     }
-    // track block comments across lines (so directives inside them are ignored)
-    const opens = (rawLine.match(/\/\*/g) ?? []).length;
-    const closes = (rawLine.match(/\*\//g) ?? []).length;
-    if (opens > closes) blockComment = true;
-    else if (closes > 0) blockComment = false;
-    out.push(emitting() ? substitute(rawLine) : '');
-    lineMap.push({ file, line: lineNum });
+
+    if (!emitting()) {
+      blockComment = scanBlockCommentState(rawLine, blockComment);
+      out.push('');
+      lineMap.push({ file, line: lineNum });
+      continue;
+    }
+
+    // Collect continuation lines if an active function-like macro call spans multiple lines (F276)
+    let combinedLine = rawLine;
+    let extraLines = 0;
+    while (needsMoreLinesForFnMacro(combinedLine, blockComment, rawLines, idx + 1, defines)) {
+      combinedLine += '\n' + rawLines[++idx];
+      extraLines++;
+    }
+
+    const startInBlock = blockComment;
+    blockComment = scanBlockCommentState(combinedLine, startInBlock);
+    const expanded = substitute(combinedLine, 0, startInBlock);
+    const totalLines = extraLines + 1;
+    if (extraLines === 0 && !expanded.includes('\n')) {
+      out.push(expanded);
+      lineMap.push({ file, line: lineNum });
+    } else {
+      const expLines = expanded.split('\n');
+      const limit = Math.min(expLines.length, totalLines);
+      for (let k = 0; k < limit; k++) {
+        out.push(expLines[k]);
+        lineMap.push({ file, line: lineNum + k });
+      }
+      for (let k = expLines.length; k < totalLines; k++) {
+        out.push('');
+        lineMap.push({ file, line: lineNum + k });
+      }
+      for (let k = totalLines; k < expLines.length; k++) {
+        out.push(expLines[k]);
+        lineMap.push({ file, line: lineNum + totalLines - 1 });
+      }
+    }
   }
   if (cond.length) warnings.push('unterminated `ifdef');
   return { source: out.join('\n'), warnings, defines, lineMap };

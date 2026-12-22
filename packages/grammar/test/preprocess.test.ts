@@ -83,4 +83,39 @@ describe('preprocessor', () => {
     const ast = parse('\n\nmodule m; endmodule\n');
     expect(ast.modules[0].loc?.start.line).toBe(3);
   });
+
+  it('expands multi-line function-like macro calls, allows comments in formal/actual args, and preserves line counts (F276)', () => {
+    const src = [
+      '`define F(a /* first */, /* second */ b = 10 /* dflt */) ((a) + (b))',
+      '`define STMT(lhs, rhs) lhs = (rhs)',
+      'module m;',
+      '  int x;',
+      '  int y = `F(4,',
+      '    9);',
+      '  initial begin',
+      '    `STMT(',
+      '      x,',
+      '      `F(',
+      '        10, // comment with ), inside call',
+      '        /* multi-line',
+      '           comment */ 20',
+      '      )',
+      '    );',
+      '  end',
+      'endmodule',
+      'module after_m; endmodule',
+    ].join('\n');
+    const r = preprocess(src, { file: 'multi.sv' });
+    expect(r.warnings).toEqual([]);
+    const outLines = r.source.split('\n');
+    expect(outLines.length).toBe(src.split('\n').length);
+    expect(r.lineMap.length).toBe(outLines.length);
+    for (let i = 0; i < r.lineMap.length; i++) {
+      expect(r.lineMap[i]).toEqual({ file: 'multi.sv', line: i + 1 });
+    }
+    const ast = parse(r.source);
+    expect(ast.modules[0].loc?.start.line).toBe(3);
+    expect(ast.modules[1].name).toBe('after_m');
+    expect(ast.modules[1].loc?.start.line).toBe(18);
+  });
 });

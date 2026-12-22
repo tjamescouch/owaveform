@@ -101,8 +101,9 @@ and reach hardware through the yosys flow ([ROADMAP.md](docs/ROADMAP.md)).
 
 The libraries are on npm — `npm install @owaveform/kernel @owaveform/grammar`
 gives you parse → elaborate → simulate in plain node (plus
-`@owaveform/project`, `@owaveform/synth`, `@owaveform/vcd`,
-`@owaveform/wave-view`). The workspace:
+`@owaveform/synth`, `@owaveform/vcd`, `@owaveform/wave-view`;
+`@owaveform/project` lives in the workspace and runs via `pnpm project`). The
+workspace:
 
 ```sh
 pnpm install          # also generates the parser from verilog.pegjs
