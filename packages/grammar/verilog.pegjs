@@ -333,7 +333,7 @@ IntKind
   / BYTE { return "byte"; }
   / INT { return "int"; }
 
-Item = ImportDecl / ParamItem / TypedefDecl / Decl / AssignStmt / AlwaysBlock / InitialBlock / FunctionDecl / TaskDecl / GenvarDecl / GenerateBlock / GateInst / Instantiation / TypedDecl
+Item = ImportDecl / ParamItem / TypedefDecl / Decl / AssignStmt / AlwaysBlock / InitialBlock / FunctionDecl / TaskDecl / GenvarDecl / GenerateBlock / BareGenerate / GateInst / Instantiation / TypedDecl
 
 GenvarDecl
   = GENVAR __ names:IdentList _ ";"
@@ -343,7 +343,42 @@ GenerateBlock
   = GENERATE _ items:(GenItem _)* ENDGENERATE
     { return { type: "generate", items: items.map(i => i[0]) }; }
 
-GenItem = GenFor / GenIf / Item
+// A generate construct written without `generate ... endgenerate`, which
+// Verilog-2005 made optional (IEEE 1364-2005 12.4) and SystemVerilog code
+// usually leaves out. It is the same tree as the bracketed form.
+BareGenerate
+  = g:(GenFor / GenIf / GenCase)
+    { return { type: "generate", items: [g] }; }
+
+GenItem = GenFor / GenIf / GenCase / Item
+
+// `case (K) 0, 1: ...; default: ...; endcase` among generate items chooses one
+// arm: it is read as the chain of `if`s that says the same, the arms in order
+// and each compared with `===`, wherever `default` is written.
+GenCase
+  = CASE _ "(" _ sel:Expr _ ")" _ arms:(GenCaseArm _)* ENDCASE
+    { const as = arms.map(a => a[0]);
+      const dflts = as.filter(a => a.exprs === null);
+      if (dflts.length > 1) error("a generate case has more than one default");
+      let chain = dflts.length ? dflts[0].body : null;
+      const rest = as.filter(a => a.exprs !== null);
+      if (rest.length === 0) {
+        if (!chain) error("a generate case needs at least one arm");
+        return { type: "genif", cond: oneNum(), then: chain, else: null };
+      }
+      for (let i = rest.length - 1; i >= 0; i--) {
+        const cond = rest[i].exprs
+          .map(e => ({ type: "bin", op: "===", l: sel, r: e }))
+          .reduce((l, r) => ({ type: "bin", op: "||", l, r }));
+        const node = { type: "genif", cond, then: rest[i].body, else: chain };
+        chain = i === 0 ? node : { label: null, block: false, items: [node] };
+      }
+      return chain; }
+
+GenCaseArm
+  = DEFAULT _ ":"? _ body:GenBody { return { exprs: null, body }; }
+  / head:Expr tail:(_ "," _ Expr)* _ ":" _ body:GenBody
+    { return { exprs: [head, ...tail.map(t => t[3])], body }; }
 
 GenFor
   = FOR _ "(" _ gv:(GENVAR __)? init:ForAssign _ ";" _ cond:Expr _ ";" _ step:ForAssign _ ")" _ body:GenBody
