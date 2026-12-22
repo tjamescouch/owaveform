@@ -330,6 +330,18 @@ references (including indexed generate scopes) are supported.
   `unique`/`priority` in front is accepted and not checked. Not read: `$` as a
   bound, an array as a member of the set, and `casez`/`casex ... inside`. Icarus
   13.0 reads neither form; they are tested against their written-out spelling.
+- **Constant functions**: a function called in a constant expression (a
+  parameter's value, a range, a generate bound) is run at elaboration, on
+  constants. It may be declared after the line that calls it, in the module, an
+  enclosing generate block or a package. Read: blocking assignments to the
+  function's own variables (whole, a bit or a part), `if`, `case`, `for`,
+  `while`, `do`-`while`, `repeat`, `break`, `continue`, `return`, calls to other
+  constant functions and to itself, default arguments. A 4-state variable starts
+  as x. System tasks in it are ignored (13.4.3). Refused, with the function
+  named: reading or writing anything but its own variables and the parameters
+  in scope where it is declared; `casez`/`casex`; arrays, structs and enums as
+  its variables; more than 1,000,000 statements; calls more than 64 deep. A
+  `case` compares its subject with each label by `===`, pair by pair.
 - **Generate constructs** may be written with or without `generate ...
 endgenerate`: a `for`, `if` or `case` among module items is a generate
   construct, and the tree is the same either way. A generate `case` is read as

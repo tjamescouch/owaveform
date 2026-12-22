@@ -17,11 +17,14 @@ import type {
   Cast,
   CastTarget,
   Expr,
+  FunctionDecl,
   IntKind,
+  LValue,
   NetKind,
   Num,
   Range,
   Select,
+  Stmt,
   TypeSpec,
 } from '@owaveform/grammar';
 import {
@@ -98,6 +101,8 @@ export interface ResolvedDimsInfo {
 export interface ConstEnvHooks {
   resolveType?: (name: string) => ResolvedTypeInfo | undefined;
   resolveDims?: (name: string) => ResolvedDimsInfo | undefined;
+  /** A function a constant expression may call, with the environment it was declared in. */
+  resolveFunction?: (name: string) => { decl: FunctionDecl; env: ConstEnv } | undefined;
 }
 
 export type ConstEnv = ReadonlyMap<string, Constant | ParamEntry> & ConstEnvHooks;
@@ -1347,8 +1352,10 @@ function sizeConstUncached(e: Expr, mode: ConstMode, env: ConstEnv): ConstSize {
     }
     case 'pattern':
       throw new Error("assignment pattern '{...}' requires a target data type context");
-    case 'call':
-      throw new Error(`constant function call is not supported: ${e.name}`);
+    case 'call': {
+      const t = constFnReturnType(e.name, env);
+      return { width: t.width, signed: t.signed, mode };
+    }
     default: {
       const _exhaustive: never = e;
       throw new Error(
@@ -1412,6 +1419,8 @@ function mayHaveUnknownConst(e: Expr, env: ConstEnv): boolean {
     case 'sys':
       if (e.name === 'bits' || ARRAY_QUERY_FNS.has(e.name)) return false;
       return !!e.args?.some((a) => mayHaveUnknownConst(a, env));
+    case 'call':
+      return !!callConstFn(e, env).xbits;
     default:
       return false;
   }
@@ -1448,6 +1457,10 @@ function evalUnknownMask(e: Expr, W: number, S: boolean, env: ConstEnv): bigint 
   switch (e.type) {
     case 'str':
       return 0n;
+    case 'call': {
+      const c = callConstFn(e, env);
+      return c.xbits ? extendConst(c.xbits, c.width, W, c.signed && S) : 0n;
+    }
     case 'cast': {
       const c = sizeCastEval(e, env);
       if (c.twoState) return 0n;
@@ -1702,8 +1715,10 @@ export function evalInContext(e: Expr, W: number, S: boolean, env: ConstEnv): bi
     }
     case 'pattern':
       throw new Error("assignment pattern '{...}' requires a target data type context");
-    case 'call':
-      throw new Error(`constant function call is not supported: ${e.name}`);
+    case 'call': {
+      const c = callConstFn(e, env);
+      return extendConst(c.bits, c.width, W, c.signed && S);
+    }
     default: {
       const _exhaustive: never = e;
       throw new Error(
@@ -1718,6 +1733,294 @@ export function evalInContext(e: Expr, W: number, S: boolean, env: ConstEnv): bi
  * as used for ranges, generate conditions/steps, replication counts, and
  * self-determined subtrees).
  */
+// ---- constant functions (IEEE 1800-2017 13.4.3) ----
+//
+// A function called in a constant expression is run here, at elaboration, on
+// constants: its arguments, its locals and its result are `Constant`s, and each
+// expression in it is an ordinary constant expression over them. A function
+// that reads or writes anything but its own variables and the parameters in
+// scope where it is declared is refused, as is one that does not finish.
+
+const MAX_CONST_FN_STEPS = 1_000_000;
+const MAX_CONST_FN_DEPTH = 64;
+
+interface ConstFnVar {
+  c: Constant;
+  lsb: number;
+  twoState: boolean;
+}
+
+interface ConstFnRun {
+  name: string;
+  base: ConstEnv;
+  vars: Map<string, ConstFnVar>;
+  steps: { n: number };
+}
+
+type ConstFnFlow = 'next' | 'break' | 'continue' | 'return';
+
+let constFnDepth = 0;
+const constFnResults = new WeakMap<Expr, WeakMap<object, Constant>>();
+
+function lookupConstFn(name: string, env: ConstEnv): { decl: FunctionDecl; env: ConstEnv } {
+  const fn = env.resolveFunction?.(name);
+  if (!fn) throw new Error(`constant function call is not supported: ${name}`);
+  if (fn.decl.isVoid) throw new Error(`a void function has no value in a constant: ${name}`);
+  return fn;
+}
+
+function constFnPortType(
+  p: { dataType?: TypeSpec; range: Range | null; packedDims?: Range[]; signed?: boolean },
+  env: ConstEnv,
+): ResolvedTypeInfo {
+  return p.dataType
+    ? resolveTypeSpecInEnv(p.dataType, env)
+    : resolveKindAndRange('reg', !!p.signed, p.range, env, p.packedDims);
+}
+
+function constFnReturnType(name: string, env: ConstEnv): ResolvedTypeInfo {
+  const fn = lookupConstFn(name, env);
+  return constFnPortType(
+    {
+      dataType: fn.decl.retType,
+      range: fn.decl.range,
+      packedDims: fn.decl.packedDims,
+      signed: fn.decl.signed,
+    },
+    fn.env,
+  );
+}
+
+function constFnVar(t: ResolvedTypeInfo): ConstFnVar {
+  if (t.aggregate) throw new Error('a struct or union variable');
+  return {
+    // a 4-state variable starts as x, a 2-state one as 0
+    c: {
+      bits: 0n,
+      ...(t.twoState ? {} : { xbits: maskConst(t.width) }),
+      width: t.width,
+      signed: t.signed,
+      sized: true,
+    },
+    lsb: t.lsb,
+    twoState: t.twoState,
+  };
+}
+
+/** The environment a function's expressions see: its variables over where it was declared. */
+function constFnEnv(run: ConstFnRun): ConstEnv {
+  const { base, vars } = run;
+  // a new object each time: sizes are cached by environment, and the variables change
+  return {
+    get: (k: string) => {
+      const v = vars.get(k);
+      return v ? { c: v.c, lsb: v.lsb } : base.get(k);
+    },
+    has: (k: string) => vars.has(k) || base.has(k),
+    resolveType: base.resolveType,
+    resolveDims: base.resolveDims,
+    resolveFunction: base.resolveFunction,
+    get size() {
+      return base.size + vars.size;
+    },
+  } as unknown as ConstEnv;
+}
+
+function constFnAssign(run: ConstFnRun, l: LValue, expr: Expr): void {
+  if (l.path || l.steps || l.parts || (l.sels && l.sels.length > 0)) {
+    throw new Error(`an assignment to anything but a variable, a bit or a part of one`);
+  }
+  const v = run.vars.get(l.name);
+  if (!v) throw new Error(`an assignment to ${l.name}, which is not the function's own`);
+  const env = constFnEnv(run);
+  const W = v.c.width;
+  if (l.sel === null) {
+    v.c = storeParam(expr, env, { rangeWidth: W, declSigned: v.c.signed, twoState: v.twoState });
+    return;
+  }
+  if (l.sel.type !== 'bit' && l.sel.type !== 'part') {
+    throw new Error('an assignment to an indexed part select');
+  }
+  const { lo, width } = selectBounds(l.name, l.sel, v.lsb, env);
+  const rhs = storeParam(expr, env, { rangeWidth: width, twoState: v.twoState });
+  // bits of the select that fall outside the variable are not written
+  const lo0 = lo < 0n ? 0n : lo;
+  const hi = lo + BigInt(width) < BigInt(W) ? lo + BigInt(width) : BigInt(W);
+  if (hi <= lo0) return;
+  const hole = ((1n << (hi - lo0)) - 1n) << lo0;
+  const place = (x: bigint): bigint => (lo >= 0n ? x << lo : x >> -lo) & hole;
+  const xbits = ((v.c.xbits ?? 0n) & ~hole) | place(rhs.xbits ?? 0n);
+  const bits = (v.c.bits & ~hole) | place(rhs.bits);
+  v.c = { bits, ...(xbits ? { xbits } : {}), width: W, signed: v.c.signed, sized: true };
+}
+
+function constFnTrue(run: ConstFnRun, e: Expr): boolean {
+  // an x or z bit is not a 1: a condition that is all x and 0 is not taken
+  return evalConstant(e, constFnEnv(run)).bits !== 0n;
+}
+
+function constFnExec(run: ConstFnRun, s: Stmt | null): ConstFnFlow {
+  if (s === null) return 'next';
+  if (++run.steps.n > MAX_CONST_FN_STEPS) {
+    throw new Error(`did not finish in ${MAX_CONST_FN_STEPS} steps`);
+  }
+  switch (s.type) {
+    case 'block': {
+      const shadowed: [string, ConstFnVar | undefined][] = [];
+      try {
+        for (const d of s.decls ?? []) {
+          if (d.type !== 'decl' || d.kind === null || d.kind === 'enum' || d.enum) {
+            throw new Error('a declaration that is not a plain variable');
+          }
+          const env = constFnEnv(run);
+          const t = d.dataType
+            ? resolveTypeSpecInEnv(d.dataType, env)
+            : resolveKindAndRange(d.kind, !!d.signed, d.range, env, d.packedDims);
+          d.names.forEach((name, i) => {
+            if (d.dims?.[i] || d.mdims?.[i]) throw new Error(`an array (${name})`);
+            shadowed.push([name, run.vars.get(name)]);
+            run.vars.set(name, constFnVar(t));
+            const init = d.inits?.find((x) => x.name === name)?.init;
+            if (init) constFnAssign(run, { name, sel: null }, init);
+          });
+        }
+        for (const st of s.stmts) {
+          const flow = constFnExec(run, st);
+          if (flow !== 'next') return flow;
+        }
+        return 'next';
+      } finally {
+        for (const [name, was] of shadowed.reverse()) {
+          if (was) run.vars.set(name, was);
+          else run.vars.delete(name);
+        }
+      }
+    }
+    case 'ba':
+      constFnAssign(run, s.lv, s.expr);
+      return 'next';
+    case 'if':
+      return constFnExec(run, constFnTrue(run, s.cond) ? s.then : s.else);
+    case 'case': {
+      if (s.kind !== 'case') throw new Error(`a ${s.kind} statement`);
+      let dflt: Stmt | null = null;
+      for (const item of s.items) {
+        if (item.exprs === null) {
+          dflt = item.body;
+          continue;
+        }
+        for (const ex of item.exprs) {
+          if (constFnTrue(run, { type: 'bin', op: '===', l: s.subject, r: ex })) {
+            return constFnExec(run, item.body);
+          }
+        }
+      }
+      return constFnExec(run, dflt);
+    }
+    case 'for': {
+      constFnAssign(run, s.init.lv, s.init.expr);
+      while (constFnTrue(run, s.cond)) {
+        const flow = constFnExec(run, s.body);
+        if (flow === 'return') return flow;
+        if (flow === 'break') break;
+        for (const pre of s.stepPre ?? []) constFnExec(run, pre);
+        constFnAssign(run, s.step.lv, s.step.expr);
+      }
+      return 'next';
+    }
+    case 'while': {
+      while (constFnTrue(run, s.cond)) {
+        const flow = constFnExec(run, s.body);
+        if (flow === 'return') return flow;
+        if (flow === 'break') break;
+      }
+      return 'next';
+    }
+    case 'dowhile': {
+      do {
+        const flow = constFnExec(run, s.body);
+        if (flow === 'return') return flow;
+        if (flow === 'break') break;
+      } while (constFnTrue(run, s.cond));
+      return 'next';
+    }
+    case 'repeat': {
+      const n = evalConstant(s.count, constFnEnv(run));
+      // an unknown or negative count runs the body no times
+      const times = n.xbits ? 0n : constSignedValue(n);
+      for (let i = 0n; i < times; i++) {
+        const flow = constFnExec(run, s.body);
+        if (flow === 'return') return flow;
+        if (flow === 'break') break;
+      }
+      return 'next';
+    }
+    case 'break':
+      return 'break';
+    case 'continue':
+      return 'continue';
+    case 'return':
+      if (s.expr) constFnAssign(run, { name: run.name, sel: null }, s.expr);
+      return 'return';
+    case 'syscall':
+      // system tasks in a constant function are ignored (13.4.3)
+      return 'next';
+    default:
+      throw new Error(`a ${s.type === 'nba' ? 'nonblocking assignment' : s.type + ' statement'}`);
+  }
+}
+
+function runConstFn(e: Extract<Expr, { type: 'call' }>, env: ConstEnv): Constant {
+  const fn = lookupConstFn(e.name, env);
+  const { decl } = fn;
+  if (e.args.length > decl.inputs.length) {
+    throw new Error(`${e.name} takes ${decl.inputs.length} arguments, not ${e.args.length}`);
+  }
+  if (constFnDepth >= MAX_CONST_FN_DEPTH) {
+    throw new Error(
+      `constant function ${e.name} calls itself more than ${MAX_CONST_FN_DEPTH} deep`,
+    );
+  }
+  const vars = new Map<string, ConstFnVar>();
+  decl.inputs.forEach((inp, i) => {
+    const v = constFnVar(constFnPortType(inp, fn.env));
+    const arg = e.args[i] as Expr | undefined | null;
+    const from = arg ?? inp.defaultExpr;
+    if (!from) throw new Error(`${e.name}: no value for argument ${inp.name}`);
+    // an argument is read where the call is written, a default where the function is
+    v.c = storeParam(from, arg ? env : fn.env, {
+      rangeWidth: v.c.width,
+      declSigned: v.c.signed,
+      twoState: v.twoState,
+    });
+    vars.set(inp.name, v);
+  });
+  const ret = constFnVar(constFnReturnType(e.name, env));
+  vars.set(decl.name, ret);
+  const run: ConstFnRun = { name: decl.name, base: fn.env, vars, steps: { n: 0 } };
+  constFnDepth++;
+  try {
+    constFnExec(run, decl.body);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.startsWith('constant function ')) throw err;
+    throw new Error(`constant function ${e.name} cannot be run at elaboration: ${msg}`);
+  } finally {
+    constFnDepth--;
+  }
+  return vars.get(decl.name)!.c;
+}
+
+/** The value of a constant function call, run once for each expression and environment. */
+function callConstFn(e: Extract<Expr, { type: 'call' }>, env: ConstEnv): Constant {
+  const key = env as unknown as object;
+  let byEnv = constFnResults.get(e);
+  if (!byEnv) constFnResults.set(e, (byEnv = new WeakMap()));
+  let c = byEnv.get(key);
+  if (!c) byEnv.set(key, (c = runConstFn(e, env)));
+  return c;
+}
+
 function isOneBitBooleanConst(e: Expr): boolean {
   return (
     (e.type === 'un' && REDUCTION_OR_NOT.has(e.op)) ||
