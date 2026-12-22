@@ -1282,8 +1282,11 @@ Block
         stmts: stmts.map(s => s[0])
       }; }
 
+// `unique if`, `unique0 if` and `priority if` (IEEE 1800-2017 12.4.2) are
+// accepted and simulated as a plain `if`, as `unique case` is: the violation
+// reports the standard asks for are not made.
 IfStmt
-  = IF _ "(" _ c:Expr _ ")" _ t:Stmt f:(_ ELSE _ Stmt)?
+  = ((UNIQUE0 / UNIQUE / PRIORITY) __)? IF _ "(" _ c:Expr _ ")" _ t:Stmt f:(_ ELSE _ Stmt)?
     { return { type: "if", cond: c, then: t, else: f ? f[3] : null }; }
 
 CaseStmt
