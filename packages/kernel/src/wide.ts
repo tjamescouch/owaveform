@@ -296,6 +296,11 @@ export function evalBig(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): VXB {
         const r = ctx.K.sformatf((e.args ?? []) as never);
         return extB({ v: r.v, x: 0n }, r.w, W, false);
       }
+      // Only `$time` is left for the narrow evaluator. Anything else it does
+      // not know either, and with an operand wider than 32 bits (a string
+      // literal, as in `$fopen("out.txt")`) it would hand the call straight
+      // back here: say so instead of recursing until the stack runs out.
+      if (e.name !== 'time') throw new Error('unsupported system function: $' + e.name);
       const r = eval4(e, ctx);
       return { v: BigInt(r.v >>> 0), x: BigInt(r.x >>> 0) };
     }
