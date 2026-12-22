@@ -216,6 +216,25 @@ b101 "
     expect(menuBtn.getAttribute('aria-expanded')).toBe('false');
   });
 
+  it('lists the examples as menu items, and a click loads one and closes the menu', () => {
+    const importBtn = document.getElementById('importBtn')!;
+    const importMenu = document.getElementById('importMenu')!;
+    const items = importMenu.querySelectorAll<HTMLElement>('#exampleList [role=menuitem]');
+    const options = importMenu.querySelectorAll('#examples option[value]:not([value=""])');
+    expect(items.length).toBeGreaterThan(0);
+    expect(items.length).toBe(options.length);
+    // the select is the loader, not something to look at
+    expect((document.getElementById('examples') as HTMLSelectElement).hidden).toBe(true);
+
+    importBtn.click();
+    expect(importMenu.classList.contains('open')).toBe(true);
+    const status = document.getElementById('status')!;
+    status.textContent = '';
+    items[items.length - 1].click();
+    expect(importMenu.classList.contains('open')).toBe(false);
+    expect(status.textContent).not.toBe(''); // it ran
+  });
+
   // LAST: this one replaces the loaded design, so it runs after
   // every demo-inspecting test
   it('follows a share link into the open tab (hashchange reloads #src=)', async () => {
