@@ -740,8 +740,8 @@ FuncRet
     { return { isVoid: true, signed: false, range: null }; }
   / st:StructUnionType _ &Ident
     { return { signed: st.signed, range: null, retType: st }; }
-  / kind:IntKind _ sgn:(Signing __)? __
-    { return { signed: resolveSigned(sgn && sgn[0], true), range: null, retType: { t: "net", kind, signed: resolveSigned(sgn && sgn[0], true), range: null } }; }
+  / kind:IntKind sgn:(__ Signing)? __
+    { return { signed: resolveSigned(sgn && sgn[1], true), range: null, retType: { t: "net", kind, signed: resolveSigned(sgn && sgn[1], true), range: null } }; }
   / kind:NetKind _ sgn:(Signing __)? ranges:PackedRanges? __
     { const pr = packRangeProps(ranges);
       return { signed: resolveSigned(sgn && sgn[0], false), ...pr, retType: { t: "net", kind, signed: resolveSigned(sgn && sgn[0], false), ...pr } }; }
