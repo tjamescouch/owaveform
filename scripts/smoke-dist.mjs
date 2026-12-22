@@ -6,17 +6,24 @@ import { parse } from '../packages/grammar/dist/index.js';
 import { elaborate, simulate } from '../packages/kernel/dist/index.js';
 import * as synth from '../packages/synth/dist/index.js';
 import * as vcd from '../packages/vcd/dist/index.js';
-import { simulateProject } from '../packages/project/dist/index.js';
+import { simulateProject, synthesizeProject } from '../packages/project/dist/index.js';
 
 const src = `module t; reg [3:0] a; initial begin a = 4'd6; #1 $display("%0d", a * 7); $finish; end endmodule`;
+const rtlSrc = `module child(input [3:0] x, output [3:0] y); assign y = x + 4'd1; endmodule
+module top(input [3:0] a, output [3:0] b); child u0(.x(a), .y(b)); endmodule`;
 const { output } = simulate(elaborate(parse(src)));
 const proj = simulateProject({
   manifest: { version: 1, owaveform: '0.2.0', files: ['t.v'], top: 't' },
   files: { 't.v': src },
 });
+const synthProj = synthesizeProject({
+  manifest: { version: 1, owaveform: '0.2.0', files: ['rtl.v'], top: 'top' },
+  files: { 'rtl.v': rtlSrc },
+});
 if (
   output.join() !== '42' ||
   proj.sim.output.join() !== '42' ||
+  synthProj.sta.resources.luts <= 0 ||
   !Object.keys(synth).length ||
   !Object.keys(vcd).length
 ) {

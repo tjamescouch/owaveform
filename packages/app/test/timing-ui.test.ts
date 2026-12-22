@@ -189,17 +189,69 @@ describe('app static timing & gate-delay simulation UI', () => {
       'add64-proj',
     );
 
+    // Newly opened project starts with 0 displayed signals until user selects uut.sum
+    expect(document.querySelector('.sigRow[data-sig="uut.sum"]')).toBeNull();
+    w.__owaveformAddSignals(['uut.sum']);
+
     const sumRowRtl = document.querySelector('.sigRow[data-sig="uut.sum"]')!;
     expect(sumRowRtl).toBeTruthy();
     expect(sumRowRtl.querySelector('.w')!.textContent).toBe('[63:0]');
     expect(sumRowRtl.querySelector('.val')!.textContent).toBe('deadbeefcafebabe');
 
-    // Switch to picosecond Gate Timing: synthesized 64-bit carry chain settles to deadbeefcafebabe
+    // Switch to picosecond Gate Timing: selected uut.sum stays displayed and settles to deadbeefcafebabe
     w.__owaveformSetGateTiming(true, 100);
     const sumRowGate = document.querySelector('.sigRow[data-sig="uut.sum"]')!;
     expect(sumRowGate).toBeTruthy();
     expect(sumRowGate.querySelector('.w')!.textContent).toBe('[63:0]');
     expect(sumRowGate.querySelector('.val')!.textContent).toBe('deadbeefcafebabe');
+
+    w.__owaveformSetGateTiming(false, 100);
+    (document.getElementById('closeProject') as HTMLButtonElement).click();
+  });
+
+  it('synthesizes and runs Gate Timing across multiple connected modules in a multi-file testbench project', () => {
+    const w = window as any;
+    w.__owaveformSetGateTiming(false, 100);
+    w.__owaveformOpenProjectFiles(
+      {
+        'src/inc_stage.v': `module inc_stage(input clk, input rst, input [7:0] d, output reg [7:0] q);
+          always @(posedge clk) if (rst) q <= 8'd0; else q <= d + 8'd3;
+        endmodule`,
+        'src/xor_stage.v': `module xor_stage(input clk, input rst, input [7:0] a, output reg [7:0] y);
+          always @(posedge clk) if (rst) y <= 8'd0; else y <= a ^ 8'h5A;
+        endmodule`,
+        'tb/tb_chain.v': `module tb_chain;
+          reg clk = 0, rst = 1;
+          reg [7:0] x = 8'd10;
+          wire [7:0] mid_w, out_w;
+          inc_stage u_inc (.clk(clk), .rst(rst), .d(x), .q(mid_w));
+          xor_stage u_xor (.clk(clk), .rst(rst), .a(mid_w), .y(out_w));
+          always #5 clk = ~clk;
+          initial begin
+            #12 rst = 0;
+            #30 $finish;
+          end
+        endmodule`,
+      },
+      'chain-proj',
+    );
+
+    expect(document.getElementById('timingBar')!.hidden).toBe(false);
+    expect(document.getElementById('staResources')!.textContent).toMatch(
+      /^u_inc\+u_xor: \d+ LUT4 · 16 FF$/,
+    );
+
+    const synthSnap = w.__owaveformGetLastSynth();
+    expect(synthSnap).toBeTruthy();
+    expect(synthSnap.targetName).toBe('u_inc+u_xor');
+    expect(JSON.parse(synthSnap.mappedJson).modules['u_inc+u_xor']).toBeTruthy();
+
+    w.__owaveformAddSignals(['u_inc.q', 'u_xor.y']);
+    w.__owaveformSetGateTiming(true, 100);
+    const timing = w.__owaveformGetLastTiming();
+    expect(timing.timed.changes.has('u_inc.q')).toBe(true);
+    expect(timing.timed.changes.has('u_xor.y')).toBe(true);
+    expect(document.querySelector('.sigRow[data-sig="u_xor.y"]')).toBeTruthy();
 
     w.__owaveformSetGateTiming(false, 100);
     (document.getElementById('closeProject') as HTMLButtonElement).click();

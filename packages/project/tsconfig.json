@@ -5,5 +5,10 @@
     "outDir": "dist"
   },
   "include": ["src"],
-  "references": [{ "path": "../grammar" }, { "path": "../kernel" }, { "path": "../vcd" }]
+  "references": [
+    { "path": "../grammar" },
+    { "path": "../kernel" },
+    { "path": "../synth" },
+    { "path": "../vcd" }
+  ]
 }
