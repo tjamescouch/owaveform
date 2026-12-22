@@ -286,6 +286,13 @@ variables), named procedural blocks (`begin : blk`), constant bit-select
 sensitivity (`@(posedge count[3])`), `.port`/`.*` connections, and hierarchical
 references (including indexed generate scopes) are supported.
 
+- **Generate constructs** may be written with or without `generate ...
+endgenerate`: a `for`, `if` or `case` among module items is a generate
+  construct, and the tree is the same either way. A generate `case` is read as
+  the chain of `if`s that says the same: arms in the order written, each value
+  compared with `===`, `default` last wherever it is written. Two `default`
+  arms are refused.
+
 What still rejects at HEAD:
 
 - `real`, UDPs (`primitive`), `specify`, `automatic` tasks, unpacked
