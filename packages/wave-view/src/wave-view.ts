@@ -157,22 +157,22 @@ export class WaveView {
       'beforeend',
       `<div id="measure">
         <span id="dragMode" role="group" aria-label="Drag mode">
-          <button type="button" data-mode="zoom" class="on" title="drag selects a range to zoom into (shift-drag: pan)">ZOOM</button>
-          <button type="button" data-mode="pan" title="drag moves the view (shift-drag: zoom)">PAN</button>
+          <button type="button" data-mode="zoom" class="on" title="drag selects a range to zoom into (shift-drag: pan)">Zoom</button>
+          <button type="button" data-mode="pan" title="drag moves the view (shift-drag: zoom)">Pan</button>
         </span>
         <span id="readout">
-          <span><span class="lbl">CURSOR </span><span id="tCursor">—</span></span>
-          <span><span class="lbl">MARKER </span><span id="tMarker">—</span></span>
+          <span><span class="lbl">Cursor </span><span id="tCursor">—</span></span>
+          <span><span class="lbl">Marker </span><span id="tMarker">—</span></span>
           <span><span class="lbl">&Delta; </span><span id="tDelta">—</span></span>
         </span>
         <span id="touchBar">
           <button type="button" data-do="prev" aria-label="Previous edge of the selected signal">&#8249;</button>
           <button type="button" data-do="next" aria-label="Next edge of the selected signal">&#8250;</button>
-          <button type="button" data-do="mark" aria-label="Set or remove a marker at the cursor">MARK</button>
-          <button type="button" data-do="fit" aria-label="Fit the whole run">FIT</button>
-          <button type="button" data-do="focus" aria-label="Only the waveform" aria-pressed="false"><span class="enter">FOCUS</span><span class="leave">&#10005;</span></button>
+          <button type="button" data-do="mark" aria-label="Set or remove a marker at the cursor">Mark</button>
+          <button type="button" data-do="fit" aria-label="Fit the whole run">Fit</button>
+          <button type="button" data-do="focus" aria-label="Only the waveform" aria-pressed="false"><span class="enter">Focus</span><span class="leave">&#10005;</span></button>
         </span>
-        <span class="hint">wheel: zoom &middot; drag: zoom (shift: pan) &middot; click: marker &middot; n/p: next edge &middot; m: mark &middot; f: fit</span>
+        <span class="hint">Scroll to zoom &middot; drag to zoom in (Shift: pan) &middot; click sets the cursor &middot; <kbd>N</kbd>/<kbd>P</kbd> next/previous edge &middot; <kbd>M</kbd> mark &middot; <kbd>F</kbd> fit &middot; <kbd>H</kbd> hide</span>
       </div>
       <div id="waveBody">
         <div id="gutter">
