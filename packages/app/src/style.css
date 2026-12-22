@@ -11,6 +11,9 @@
   --blue: #86aeff;
   --pink: #ff5d7e;
   --mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --ui:
+    -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, 'Helvetica Neue', Arial,
+    sans-serif;
 }
 * {
   box-sizing: border-box;
@@ -42,21 +45,40 @@ header {
   z-index: 20;
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 8px 16px;
+  gap: 8px;
+  height: 44px;
+  padding: 0 12px;
   border-bottom: 1px solid var(--line);
   background: var(--panel);
   flex: none;
+  font-family: var(--ui);
+  font-size: 13px;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-right: 6px;
+}
+.brandMark {
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: var(--green);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 .wordmark {
-  font-weight: 700;
-  letter-spacing: 0.35em;
+  font-weight: 600;
   font-size: 14px;
+  letter-spacing: -0.01em;
   white-space: nowrap;
-  margin-right: 4px;
 }
-.wordmark .slash {
-  color: var(--green);
+.menubar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
 }
 .spacer {
   flex: 1;
@@ -120,44 +142,107 @@ button .caret {
   font-size: 10px;
   margin-left: 2px;
 }
-#menuBtn {
-  padding: 6px 11px;
-  color: var(--dim);
+/* the menubar's own buttons: text, no box until pointed at */
+header button {
+  font-family: var(--ui);
+  letter-spacing: 0;
 }
-#menuBtn:hover,
-#menuBtn[aria-expanded='true'] {
+button.menuTop {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 9px;
+  background: transparent;
   color: var(--ink);
+  border-radius: 6px;
+  font-size: 13px;
+  font-weight: 500;
+}
+button.menuTop:hover,
+button.menuTop[aria-expanded='true'] {
+  background: var(--panel2);
+  filter: none;
+}
+/* a drawn chevron: the glyph is a different shape in every font */
+button.menuTop .caret {
+  width: 6px;
+  height: 6px;
+  margin: 0 2px 3px 1px;
+  border: solid var(--dim);
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+  font-size: 0;
+}
+.menuTop .mtIcon {
+  display: none;
+}
+#run {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 14px 6px 11px;
+  border-radius: 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+#run svg {
+  width: 11px;
+  height: 11px;
+  fill: currentColor;
 }
 #status {
-  font-size: 11px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-left: 6px;
+  padding: 3px 10px 3px 9px;
+  font-size: 12px;
   color: var(--dim);
+  border: 1px solid var(--line);
+  border-radius: 999px;
   min-width: 0;
-  max-width: 40vw;
+  max-width: 44vw;
+  white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
 }
-#status.ok {
-  color: var(--green);
+#status:empty {
+  display: none;
+}
+#status::before {
+  content: '';
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--faint);
+}
+#status.ok::before {
+  background: var(--green);
 }
 #status.err {
   color: var(--pink);
+  border-color: rgba(255, 93, 126, 0.35);
+}
+#status.err::before {
+  background: var(--pink);
 }
 #tabs {
   display: flex;
+  gap: 2px;
+  padding: 2px;
+  background: var(--bg);
   border: 1px solid var(--line);
-  border-radius: 4px;
-  overflow: hidden;
+  border-radius: 7px;
   margin-right: 4px;
 }
 #tabs button {
   background: transparent;
   color: var(--dim);
-  border-radius: 0;
-  padding: 6px 10px;
-  font-size: 11px;
+  border-radius: 5px;
+  padding: 4px 11px;
+  font-size: 12px;
   font-weight: 500;
-  letter-spacing: 0.08em;
 }
 #tabs button:hover {
   color: var(--ink);
@@ -167,10 +252,11 @@ body[data-view='wave'] #tabs [data-view='wave'],
 body[data-view='code'] #tabs [data-view='code'],
 body[data-view='split'] #tabs [data-view='split'] {
   background: var(--panel2);
-  color: var(--blue);
+  color: var(--ink);
+  box-shadow: 0 0 0 1px var(--line);
 }
 
-/* ---------- dropdown menus (IMPORT & More) ---------- */
+/* ---------- dropdown menus (Open & Options) ---------- */
 .menuWrap {
   position: relative;
   display: flex;
@@ -179,15 +265,18 @@ body[data-view='split'] #tabs [data-view='split'] {
   display: none;
   position: absolute;
   top: calc(100% + 6px);
-  right: 0;
-  width: 268px;
-  padding: 6px;
+  left: 0;
+  width: 284px;
+  padding: 5px;
   flex-direction: column;
-  gap: 2px;
+  gap: 1px;
   background: var(--panel2);
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.65);
+  border: 1px solid var(--faint);
+  border-radius: 9px;
+  box-shadow:
+    0 12px 32px rgba(0, 0, 0, 0.55),
+    0 2px 6px rgba(0, 0, 0, 0.4);
+  font-family: var(--ui);
   z-index: 30;
 }
 .menuPanel.open {
@@ -197,21 +286,24 @@ button.menuItem {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 2px;
+  gap: 1px;
   width: 100%;
-  padding: 8px 10px;
+  padding: 7px 10px;
   background: transparent;
   color: var(--ink);
   border: none;
-  border-radius: 5px;
+  border-radius: 6px;
   text-align: left;
-  font-weight: 500;
-  letter-spacing: 0.02em;
+  font-family: var(--ui);
+  font-weight: 400;
+  letter-spacing: 0;
   white-space: normal;
 }
-button.menuItem:hover {
-  background: rgba(134, 174, 255, 0.1);
+button.menuItem:hover,
+button.menuItem:focus-visible {
+  background: rgba(134, 174, 255, 0.14);
   filter: none;
+  outline: none;
 }
 .menuItem .miRow {
   display: flex;
@@ -220,50 +312,61 @@ button.menuItem:hover {
   width: 100%;
 }
 .menuItem .miTitle {
-  font-size: 12px;
-  font-weight: 500;
+  font-size: 13px;
   color: var(--ink);
 }
 .menuItem .miSub {
-  font-size: 10.5px;
-  font-weight: 400;
+  font-size: 11.5px;
   color: var(--dim);
-  letter-spacing: 0;
 }
 .menuItem kbd {
-  font: inherit;
-  font-size: 10px;
+  font-family: var(--ui);
+  font-size: 11px;
   color: var(--dim);
   background: var(--panel);
   border: 1px solid var(--line);
-  border-radius: 3px;
-  padding: 1px 5px;
+  border-radius: 4px;
+  padding: 0 6px;
 }
 .menuSep {
   height: 1px;
   background: var(--line);
-  margin: 4px 4px;
+  margin: 4px 0;
 }
-.menuField {
+.menuLabel {
+  padding: 5px 10px 3px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--dim);
+}
+#exampleList {
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  padding: 6px 10px;
-}
-.menuField label,
-.menuCtrl label {
-  font-size: 10.5px;
-  color: var(--dim);
-  letter-spacing: 0.06em;
+  gap: 1px;
+  max-height: 40vh;
+  overflow-y: auto;
 }
 .menuCtrl {
   justify-content: space-between;
-  padding: 6px 10px;
+  padding: 4px 10px;
+}
+.menuCtrl label {
+  font-size: 13px;
+  color: var(--ink);
+  letter-spacing: 0;
+}
+.menuCtrl input[type='number'] {
+  width: 84px;
+  padding: 4px 8px;
+  border-radius: 5px;
+  font-family: var(--mono);
+  font-size: 12px;
+  text-align: right;
 }
 .menuHint {
-  padding: 4px 10px 6px;
-  font-size: 10px;
-  color: var(--faint);
+  padding: 4px 10px 5px;
+  font-size: 11.5px;
+  color: var(--dim);
   line-height: 1.4;
 }
 #touchBar {
@@ -744,21 +847,6 @@ body.focus #timingBar {
   z-index: 2;
 }
 
-/* ---------- phase 4: examples select ---------- */
-#examples {
-  width: 100%;
-  background: var(--bg);
-  color: var(--ink);
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  padding: 6px 8px;
-  font: inherit;
-  font-size: 11.5px;
-}
-#examples:focus-visible {
-  outline: 1px solid var(--blue);
-}
-
 /* ---------- project panel (multi-file folders & zips) ---------- */
 #projectBar {
   flex: none;
@@ -883,7 +971,9 @@ body.focus #timingBar {
     gap: 6px;
     padding: 5px 8px;
   }
-  .wordmark,
+  .brand,
+  .menuTop .mtLabel,
+  #menuBtn .caret,
   #dragbar,
   #dragMode,
   #measure .lbl,
@@ -896,7 +986,6 @@ body.focus #timingBar {
     display: none;
   }
   button,
-  #examples,
   input[type='number'] {
     min-height: 36px;
     touch-action: manipulation;
@@ -917,9 +1006,17 @@ body.focus #timingBar {
   }
   .menuPanel {
     top: 100%;
-    right: 8px;
+    left: 8px;
     width: min(300px, calc(100vw - 16px));
-    border-radius: 0 0 8px 8px;
+    border-radius: 0 0 9px 9px;
+  }
+  .menuTop .mtIcon {
+    display: inline;
+    font-size: 18px;
+    line-height: 1;
+  }
+  #status::before {
+    display: none;
   }
   /* the status says its piece and goes; trouble stays until it is tapped */
   #status {

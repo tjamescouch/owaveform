@@ -841,6 +841,24 @@ const examplesEl = document.getElementById('examples') as HTMLSelectElement;
 examplesEl.innerHTML =
   '<option value="">Choose an example…</option>' +
   EXAMPLES.map((e, i) => `<option value="${i}">${e.name}</option>`).join('');
+// The menu lists the examples as items; the select stays as the one place
+// that loads one, so a click here goes through its change handler.
+const exampleListEl = document.getElementById('exampleList')!;
+EXAMPLES.forEach((e, i) => {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'menuItem';
+  b.setAttribute('role', 'menuitem');
+  const title = document.createElement('span');
+  title.className = 'miTitle';
+  title.textContent = e.name;
+  b.append(title);
+  b.addEventListener('click', () => {
+    examplesEl.value = String(i);
+    examplesEl.dispatchEvent(new Event('change'));
+  });
+  exampleListEl.append(b);
+});
 examplesEl.addEventListener('change', () => {
   const ex = EXAMPLES[Number(examplesEl.value)];
   if (!ex) return;
