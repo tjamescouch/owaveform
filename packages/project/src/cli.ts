@@ -1,25 +1,45 @@
 /*
  * CLI entry point for multi-file owaveform projects:
  *   pnpm project <owaveform.json|dir> [--top <mod>] [--tb <mod>] [--max-time <n>] [--diff-icarus]
+ *   pnpm project <owaveform.json|dir> --synth [--top <mod>] [--dut <inst>] [--mhz <n>]
+ *                                     [--emit-verilog <file|->] [--emit-mapped <file|->] [--emit-json <file|->]
  */
+import { writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { loadProjectFromDisk } from './fs.js';
 import { diffProjectWithIcarus } from './icarus.js';
-import { simulateProject } from './index.js';
+import { simulateProject, synthesizeProject } from './index.js';
 
 function usage(): never {
   console.error(
-    'Usage: pnpm project <owaveform.json|dir> [--top <module>] [--tb <module>] [--max-time <n>] [--diff-icarus]',
+    'Usage: pnpm project <owaveform.json|dir> [--top <module>] [--tb <module>] [--max-time <n>] [--diff-icarus]\n' +
+      '       pnpm project <owaveform.json|dir> --synth [--top <module>] [--dut <inst>] [--mhz <n>]\n' +
+      '                                         [--emit-verilog <file|->] [--emit-mapped <file|->] [--emit-json <file|->]',
   );
   process.exit(2);
+}
+
+function writeOut(dest: string, content: string, baseDir: string): void {
+  if (dest === '-') {
+    process.stdout.write(content.endsWith('\n') ? content : content + '\n');
+    return;
+  }
+  const full = resolve(baseDir, dest);
+  writeFileSync(full, content.endsWith('\n') ? content : content + '\n', 'utf8');
 }
 
 function main(): void {
   const args = process.argv.slice(2);
   let target: string | undefined;
   let top: string | undefined;
+  let dutInst: string | undefined;
   let maxTime = 1_000_000;
+  let targetMhz = 100;
   let diffIcarus = false;
+  let doSynth = false;
+  let emitVerilogPath: string | undefined;
+  let emitMappedPath: string | undefined;
+  let emitJsonPath: string | undefined;
 
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
@@ -27,12 +47,34 @@ function main(): void {
     else if (a === '--top' || a === '--tb') {
       top = args[++i];
       if (!top) usage();
+    } else if (a === '--dut') {
+      dutInst = args[++i];
+      if (!dutInst) usage();
+      doSynth = true;
     } else if (a === '--max-time') {
       const n = Number(args[++i]);
       if (!Number.isFinite(n) || n <= 0) usage();
       maxTime = n;
+    } else if (a === '--mhz') {
+      const n = Number(args[++i]);
+      if (!Number.isFinite(n) || n <= 0) usage();
+      targetMhz = n;
     } else if (a === '--diff-icarus') {
       diffIcarus = true;
+    } else if (a === '--synth') {
+      doSynth = true;
+    } else if (a === '--emit-verilog') {
+      emitVerilogPath = args[++i];
+      if (!emitVerilogPath) usage();
+      doSynth = true;
+    } else if (a === '--emit-mapped') {
+      emitMappedPath = args[++i];
+      if (!emitMappedPath) usage();
+      doSynth = true;
+    } else if (a === '--emit-json') {
+      emitJsonPath = args[++i];
+      if (!emitJsonPath) usage();
+      doSynth = true;
     } else if (a.startsWith('-')) {
       console.error(`unknown option: ${a}`);
       usage();
@@ -45,8 +87,31 @@ function main(): void {
 
   if (!target) usage();
 
-  const resolvedTarget = resolve(process.env.INIT_CWD || process.cwd(), target);
+  const baseCwd = process.env.INIT_CWD || process.cwd();
+  const resolvedTarget = resolve(baseCwd, target);
   const disk = loadProjectFromDisk(resolvedTarget);
+
+  if (doSynth) {
+    const res = synthesizeProject(disk, { top, dutInst, targetMhz });
+    const r = res.sta.resources;
+    const stdoutBusy = emitVerilogPath === '-' || emitMappedPath === '-' || emitJsonPath === '-';
+    const log = stdoutBusy ? console.error : console.log;
+    const parts = [`${r.luts} LUT4`, `${r.ffs} FF`];
+    if (r.muls > 0) parts.push(`${r.muls} DSP`);
+    if (r.brams > 0) parts.push(`${r.brams} BRAM`);
+    const fmaxStr =
+      res.sta.fmaxMhz !== null
+        ? `fmax ${res.sta.fmaxMhz.toFixed(1)} MHz`
+        : `${r.maxLogicLevels} LUT lvl`;
+    const fromTb = res.extractedFromTestbench ? ` (extracted from ${res.compiled.rootModule})` : '';
+    log(
+      `SYNTH ${res.targetName}${fromTb} [${res.compiled.reachableFiles.length} files]: ${parts.join(' · ')} · ${fmaxStr}`,
+    );
+    if (emitVerilogPath) writeOut(emitVerilogPath, res.toVerilog(), baseCwd);
+    if (emitMappedPath) writeOut(emitMappedPath, res.toMappedVerilog(), baseCwd);
+    if (emitJsonPath) writeOut(emitJsonPath, res.toMappedJson(), baseCwd);
+    return;
+  }
 
   if (diffIcarus) {
     const res = diffProjectWithIcarus(disk, { top, maxTime });

@@ -115,6 +115,9 @@ importers:
       '@owaveform/kernel':
         specifier: workspace:*
         version: link:../kernel
+      '@owaveform/synth':
+        specifier: workspace:*
+        version: link:../synth
       '@owaveform/vcd':
         specifier: workspace:*
         version: link:../vcd

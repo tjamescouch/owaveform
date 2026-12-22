@@ -19,6 +19,7 @@
   "dependencies": {
     "@owaveform/grammar": "workspace:*",
     "@owaveform/kernel": "workspace:*",
+    "@owaveform/synth": "workspace:*",
     "@owaveform/vcd": "workspace:*"
   },
   "devDependencies": {

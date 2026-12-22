@@ -252,4 +252,100 @@ describe('testbench-driven DUT extraction and picosecond gate timing', () => {
     expect(valueAt(qCh, 28_000)).toBe(2);
     expect(valueAt(qCh, 38_000)).toBe(3);
   });
+
+  it('extracts and synthesizes multiple connected DUT modules wired directly inside a testbench while skipping behavioral monitors', () => {
+    const src = `
+      module gray_enc #(parameter W = 4) (
+        input clk,
+        input rst,
+        input en,
+        output reg [W-1:0] bin_o,
+        output [W-1:0] gray_o
+      );
+        always @(posedge clk) begin
+          if (rst) bin_o <= 0;
+          else if (en) bin_o <= bin_o + 1'b1;
+        end
+        assign gray_o = bin_o ^ (bin_o >> 1);
+      endmodule
+
+      module accum_pipe #(parameter W = 4) (
+        input clk,
+        input rst,
+        input [W-1:0] x_i,
+        output reg [W+3:0] sum_o
+      );
+        always @(posedge clk) begin
+          if (rst) sum_o <= 0;
+          else sum_o <= sum_o + x_i;
+        end
+      endmodule
+
+      module behav_mon (input clk, input [7:0] val);
+        always @(posedge clk) begin
+          if (val === 8'hFF) $display("sat");
+        end
+      endmodule
+
+      module multi_dut_tb;
+        localparam WIDTH = 4;
+        reg clk = 0;
+        reg rst_n = 0;
+        reg en = 0;
+        wire rst = ~rst_n;
+        wire [WIDTH-1:0] bin_w;
+        wire [WIDTH-1:0] gray_w;
+        wire [WIDTH+3:0] total_w;
+
+        gray_enc #(.W(WIDTH)) u_enc (
+          .clk(clk),
+          .rst(rst),
+          .en(en),
+          .bin_o(bin_w),
+          .gray_o(gray_w)
+        );
+
+        accum_pipe #(.W(WIDTH)) u_acc (
+          .clk(clk),
+          .rst(rst),
+          .x_i(gray_w),
+          .sum_o(total_w)
+        );
+
+        behav_mon u_mon (.clk(clk), .val(total_w));
+
+        always #5 clk = ~clk;
+        initial begin
+          rst_n = 0; en = 0;
+          #12 rst_n = 1; en = 1;
+          #50 en = 0;
+          #10 $display("BIN=%0d TOTAL=%0d", bin_w, total_w);
+          $finish;
+        end
+      endmodule
+    `;
+
+    const ast = parse(src);
+    const tbDesign = elaborate(ast, 'multi_dut_tb');
+    const sim = simulate(tbDesign);
+    expect(sim.output).toEqual(['BIN=5 TOTAL=19']);
+    if (hasIcarus()) {
+      expect(runIcarus(src)).toEqual(['BIN=5 TOTAL=19']);
+    }
+
+    const extracted = extractTestbenchDut(ast, tbDesign, sim, { periodPs: 10_000 })!;
+    expect(extracted).not.toBeNull();
+    expect(extracted.instName).toBe('');
+    expect(extracted.instNames).toEqual(['u_enc', 'u_acc']);
+    expect(extracted.moduleName).toBe('u_enc+u_acc');
+    expect(extracted.sta.resources.ffs).toBe(12); // 4-bit bin_o + 8-bit sum_o
+
+    const timed = simulateExtractedDutTimed(extracted);
+    expect(timed.violations).toEqual([]);
+    expect(timed.changes.has('u_enc.bin_o')).toBe(true);
+    expect(timed.changes.has('u_acc.sum_o')).toBe(true);
+    expect(timed.changes.has('total_w')).toBe(true);
+    expect(valueAt(timed.changes.get('u_enc.bin_o')!, timed.endTimePs)).toBe(5);
+    expect(valueAt(timed.changes.get('total_w')!, timed.endTimePs)).toBe(19);
+  });
 });

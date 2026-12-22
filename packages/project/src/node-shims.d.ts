@@ -4,6 +4,7 @@
 declare const process: {
   argv: string[];
   env: Record<string, string | undefined>;
+  stdout: { write(s: string): boolean };
   cwd(): string;
   exit(code?: number): never;
 };
