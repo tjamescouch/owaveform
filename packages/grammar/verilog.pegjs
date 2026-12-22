@@ -1294,8 +1294,19 @@ Primary
 AssignPattern
   = "'{" _ count:Expr _ "{" _ head:Expr tail:(_ "," _ Expr)* _ "}" _ "}"
     { return { type: "pattern", repeat: count, items: [head, ...tail.map(t => t[3])] }; }
+  / "'{" _ head:PatternKeyed tail:(_ "," _ PatternKeyed)* _ "}"
+    { const all = [head, ...tail.map(t => t[3])];
+      return { type: "pattern", keys: all.map(k => k.key), items: all.map(k => k.value) }; }
   / "'{" _ head:Expr tail:(_ "," _ Expr)* _ "}"
     { return { type: "pattern", items: [head, ...tail.map(t => t[3])] }; }
+
+// `key: value` in an assignment pattern (IEEE 1800-2017 10.9): `default`, a
+// member name or an index. The key is null for `default`. A pattern is keyed
+// throughout or not at all; `a ? b : c` has no `:` left over, so it stays a
+// positional item.
+PatternKeyed
+  = DEFAULT _ ":" _ value:Expr { return { key: null, value }; }
+  / key:Expr _ ":" _ value:Expr { return { key, value }; }
 
 HierChain
   = head:FirstHierStep tail:(_ "." _ HierStep)*

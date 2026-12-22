@@ -172,6 +172,17 @@ settle…`) and moves on instead of hanging.
 - `$monitor` prints at the end of any time step in which a monitored argument value
   changed; `$time` in the argument list formats but does not trigger (LRM §17.1.4).
   One active monitor set per `$monitor` call; `$monitoron/off` are not implemented.
+- **Keyed assignment patterns** (IEEE 1800-2017 10.9): `'{default: e}`,
+  `'{name: e}` on a packed struct and `'{index: e}` on a packed or unpacked
+  array (or the bits of a vector), with `default` for whatever is not named. A
+  default reaches the leaves: a member or element that is itself a struct or an
+  array takes it as its own default. An index key is a constant. Refused by
+  name: a member that does not exist, a member or index given twice, one left
+  without a value when there is no default, an index outside the range, two
+  defaults, and a keyed pattern on a packed union. A type as a key
+  (`'{int: 0}`) is not supported: it is refused as a member or constant that
+  does not exist. A pattern is keyed throughout or not at all. Icarus 13.0 does
+  not read keyed patterns; they are tested against their positional spelling.
 - **Attribute instances** (`(* keep *)`, `(* ram_style = "block" *)`) are read
   as white space wherever they stand and have no effect, in simulation and in
   synthesis.

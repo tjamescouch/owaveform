@@ -66,6 +66,7 @@ import {
   intKindProps,
   isPure2StateConst,
   lowerConstPackedPattern,
+  keyedArrayItems,
   lowerPackedPatternAST,
   maskConst,
   resolveCastTargetInEnv,
@@ -2256,6 +2257,7 @@ function cloneRtExpr(e: RtExpr): RtExpr {
       return scrub({
         type: 'pattern',
         ...(e.repeat ? { repeat: cloneRtExpr(e.repeat) as Expr } : {}),
+        ...(e.keys ? { keys: e.keys } : {}),
         items: e.items.map((it) => cloneRtExpr(it) as Expr),
       });
     case 'call':
@@ -2950,7 +2952,28 @@ function elaboratePass2(
     return undefined;
   }
 
-  function expandPatternItems(curScope: LexScope, pat: AssignPattern): Expr[] {
+  /**
+   * The items of a pattern over an unpacked array, in the array's own order.
+   * `shape` is the dimension it fills: a keyed pattern (`'{default: e}`,
+   * `'{2: a, default: e}`) is laid out over it. `rows` says the elements are
+   * themselves rows, so a default is handed down as a default.
+   */
+  function expandPatternItems(
+    curScope: LexScope,
+    pat: AssignPattern,
+    shape: { left: number; right: number },
+    rows = false,
+  ): Expr[] {
+    if (pat.keys) {
+      return keyedArrayItems(
+        pat,
+        shape.left,
+        shape.right,
+        (e) => constAt(curScope, e),
+        rows,
+        'unpacked array',
+      );
+    }
     if (!pat.repeat) return pat.items;
     const n = constAt(curScope, pat.repeat);
     if (!Number.isInteger(n) || n < 1 || n > 1024) {
@@ -3505,7 +3528,7 @@ function elaboratePass2(
     const { base, ops } = resolved;
 
     if (base.kind === 'mem' && ops.length === 0) {
-      const items = expandPatternItems(curScope, rhs);
+      const items = expandPatternItems(curScope, rhs, base);
       const count = Math.abs(base.left - base.right) + 1;
       if (items.length !== count) {
         throw errWithLoc(
@@ -3565,7 +3588,12 @@ function elaboratePass2(
     }
 
     if (base.kind === 'mem2d' && ops.length === 0) {
-      const rows = expandPatternItems(curScope, rhs);
+      const rows = expandPatternItems(
+        curScope,
+        rhs,
+        { left: base.left0, right: base.right0 },
+        true,
+      );
       const count0 = Math.abs(base.left0 - base.right0) + 1;
       const count1 = Math.abs(base.left1 - base.right1) + 1;
       if (rows.length !== count0) {
@@ -3585,7 +3613,10 @@ function elaboratePass2(
             loc,
           );
         }
-        const cols = expandPatternItems(curScope, rowExpr);
+        const cols = expandPatternItems(curScope, rowExpr, {
+          left: base.left1,
+          right: base.right1,
+        });
         if (cols.length !== count1) {
           throw errWithLoc(
             `2D unpacked array '${lv.name}' row assignment pattern expects ${count1} elements, got ${cols.length}`,
@@ -3623,7 +3654,7 @@ function elaboratePass2(
       ops[0].kind === 'sel' &&
       ops[0].sel.type === 'bit'
     ) {
-      const cols = expandPatternItems(curScope, rhs);
+      const cols = expandPatternItems(curScope, rhs, { left: base.left1, right: base.right1 });
       const count1 = Math.abs(base.left1 - base.right1) + 1;
       if (cols.length !== count1) {
         throw errWithLoc(
@@ -3676,7 +3707,7 @@ function elaboratePass2(
           `unpacked array '${act.name}' initializer must be an assignment pattern '{...}'`,
         );
       }
-      const items = expandPatternItems(curScope, act.expr);
+      const items = expandPatternItems(curScope, act.expr, ent);
       const count = Math.abs(ent.left - ent.right) + 1;
       if (items.length !== count) {
         throw new Error(
@@ -3704,7 +3735,12 @@ function elaboratePass2(
           `2D unpacked array '${act.name}' initializer must be an assignment pattern '{...}'`,
         );
       }
-      const rows = expandPatternItems(curScope, act.expr);
+      const rows = expandPatternItems(
+        curScope,
+        act.expr,
+        { left: ent.left0, right: ent.right0 },
+        true,
+      );
       const count0 = Math.abs(ent.left0 - ent.right0) + 1;
       const count1 = Math.abs(ent.left1 - ent.right1) + 1;
       if (rows.length !== count0) {
@@ -3721,7 +3757,10 @@ function elaboratePass2(
             `2D unpacked array '${act.name}' row #${r + 1} must be an assignment pattern`,
           );
         }
-        const cols = expandPatternItems(curScope, rowExpr);
+        const cols = expandPatternItems(curScope, rowExpr, {
+          left: ent.left1,
+          right: ent.right1,
+        });
         if (cols.length !== count1) {
           throw new Error(
             `2D unpacked array '${act.name}' row initializer expects ${count1} elements, got ${cols.length}`,

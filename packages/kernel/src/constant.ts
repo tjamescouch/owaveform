@@ -495,6 +495,95 @@ export function resolveKindAndRange(
   };
 }
 
+/** `'{default: e}`: what a default becomes for a member that is itself an aggregate. */
+function defaultPattern(e: Expr): Expr {
+  return e.type === 'pattern' ? e : { type: 'pattern', keys: [null], items: [e] };
+}
+
+/**
+ * The items of a keyed pattern over an array, in the array's own order (its
+ * left bound first): `'{default: e}`, `'{2: a, default: e}`. `inner` says
+ * whether an element is itself an aggregate, so that a default is handed down
+ * as a default and not as one value (IEEE 1800-2017 10.9.1).
+ */
+export function keyedArrayItems(
+  pat: AssignPattern,
+  left: number,
+  right: number,
+  evalIndex: (e: Expr) => number,
+  inner: boolean,
+  what: string,
+): Expr[] {
+  const count = Math.abs(left - right) + 1;
+  const step = left <= right ? 1 : -1;
+  const slots: (Expr | undefined)[] = new Array(count).fill(undefined);
+  let dflt: Expr | undefined;
+  pat.keys!.forEach((key, k) => {
+    const item = pat.items[k];
+    if (key === null) {
+      if (dflt) throw new Error(`${what} assignment pattern has more than one default`);
+      dflt = item;
+      return;
+    }
+    const idx = evalIndex(key);
+    const pos = (idx - left) * step;
+    if (!Number.isInteger(pos) || pos < 0 || pos >= count) {
+      throw new Error(`${what} assignment pattern index ${idx} is outside [${left}:${right}]`);
+    }
+    if (slots[pos]) throw new Error(`${what} assignment pattern gives index ${idx} twice`);
+    slots[pos] = item;
+  });
+  return slots.map((it, pos) => {
+    if (it) return it;
+    if (!dflt) {
+      throw new Error(
+        `${what} assignment pattern has no value for index ${left + pos * step} and no default`,
+      );
+    }
+    return inner ? defaultPattern(dflt) : dflt;
+  });
+}
+
+function isAggregate(t: ResolvedTypeInfo): boolean {
+  return !!t.fields || !!t.elem;
+}
+
+/** The items of a keyed pattern over a packed struct, in member order. */
+function keyedStructItems(pat: AssignPattern, fields: ResolvedFieldInfo[]): Expr[] {
+  const given = new Map<string, Expr>();
+  let dflt: Expr | undefined;
+  pat.keys!.forEach((key, k) => {
+    const item = pat.items[k];
+    if (key === null) {
+      if (dflt) throw new Error('packed struct assignment pattern has more than one default');
+      dflt = item;
+      return;
+    }
+    if (key.type !== 'id') {
+      throw new Error('a packed struct assignment pattern is keyed by member name or default');
+    }
+    if (!fields.some((f) => f.name === key.name)) {
+      throw new Error(
+        `packed struct assignment pattern names '${key.name}', which is not a member`,
+      );
+    }
+    if (given.has(key.name)) {
+      throw new Error(`packed struct assignment pattern gives member '${key.name}' twice`);
+    }
+    given.set(key.name, item);
+  });
+  return fields.map((f) => {
+    const it = given.get(f.name);
+    if (it) return it;
+    if (!dflt) {
+      throw new Error(
+        `packed struct assignment pattern has no value for member '${f.name}' and no default`,
+      );
+    }
+    return isAggregate(f.type) ? defaultPattern(dflt) : dflt;
+  });
+}
+
 export function lowerPackedPatternAST(
   pat: AssignPattern,
   target: ResolvedTypeInfo,
@@ -502,7 +591,24 @@ export function lowerPackedPatternAST(
   mapLeaf: (e: Expr, leafTarget: ResolvedTypeInfo) => Expr,
 ): Expr {
   let expanded: Expr[];
-  if (pat.repeat) {
+  if (pat.keys) {
+    if (target.aggregate === 'union') {
+      throw new Error('a packed union assignment pattern cannot be keyed');
+    }
+    if (target.aggregate === 'struct' && target.fields) {
+      expanded = keyedStructItems(pat, target.fields);
+    } else {
+      const d = target.dims[0] ?? { left: target.lsb + target.width - 1, right: target.lsb };
+      expanded = keyedArrayItems(
+        pat,
+        d.left,
+        d.right,
+        evalCount,
+        !!target.elem && isAggregate(target.elem),
+        target.elem ? 'packed array' : 'packed vector',
+      );
+    }
+  } else if (pat.repeat) {
     const n = evalCount(pat.repeat);
     if (!Number.isInteger(n) || n < 1 || n > 1024) {
       throw new Error(`invalid assignment pattern replication count: ${n}`);
@@ -1839,6 +1945,8 @@ export function substConstExpr(e: Expr, env: ConstEnv): Expr {
       return {
         type: 'pattern',
         ...(e.repeat ? { repeat: substConstExpr(e.repeat, env) } : {}),
+        // a key is a member name or an index, read where the target is known
+        ...(e.keys ? { keys: e.keys } : {}),
         items: e.items.map((it) => substConstExpr(it, env)),
       };
     case 'call':
