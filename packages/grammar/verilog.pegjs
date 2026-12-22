@@ -2,6 +2,27 @@
   function binfold(head, tail) {
     return tail.reduce((l, t) => ({ type: "bin", op: t[1], l, r: t[3] }), head);
   }
+  // `e inside {a, [lo:hi]}` (IEEE 1800-2017 11.4.13) as the expression that
+  // says the same: `(e ==? a) || (e >= lo && e <= hi)`. A value is compared
+  // with `==?`, so its x and z bits are don't-cares; the `||` gives 1 if any
+  // member matches, otherwise x if a comparison was x, otherwise 0. Each term
+  // gets its own copy of `e`.
+  function insideExpr(e, items) {
+    const copy = () => JSON.parse(JSON.stringify(e));
+    return items
+      .map(it => it.range
+        ? { type: "bin", op: "&&",
+            l: { type: "bin", op: ">=", l: copy(), r: it.range[0] },
+            r: { type: "bin", op: "<=", l: copy(), r: it.range[1] } }
+        : { type: "bin", op: "==?", l: copy(), r: it.value })
+      .reduce((l, r) => ({ type: "bin", op: "||", l, r }));
+  }
+  // a relational chain: `<`, `<=`, `>`, `>=` and `inside`, left to right
+  function relfold(head, tail) {
+    return tail.reduce(
+      (l, t) => t.inside ? insideExpr(l, t.inside) : { type: "bin", op: t[1], l, r: t[3] },
+      head);
+  }
   function resolveSigned(sgn, dflt) {
     return sgn ? sgn === "signed" : dflt;
   }
@@ -1132,6 +1153,7 @@ Conn
 Stmt
   = Block
   / IfStmt
+  / CaseInsideStmt
   / CaseStmt
   / ForStmt
   / ForeachStmt
@@ -1297,6 +1319,27 @@ CaseStmt
       // the violation checks are a stated boundary (SEMANTICS.md)
       return { type: "case", kind, check: q ? q[0] : null, subject, items: items.map(i => i[0]), loc: location() }; }
 
+// `case (e) inside` (IEEE 1800-2017 12.5.4): each arm is a set, as after
+// `inside`. It is read as the chain of `if (e inside {...})` that says the
+// same, arms in the order written and `default` last wherever it is written.
+CaseInsideStmt
+  = ((UNIQUE0 / UNIQUE / PRIORITY) __)? CASE _ "(" _ subject:Expr _ ")" _ "inside" !IdChar _ arms:(CaseInsideItem _)+ ENDCASE
+    { const as = arms.map(a => a[0]);
+      const dflts = as.filter(a => a.set === null);
+      if (dflts.length > 1) error("a case has more than one default");
+      let chain = dflts.length ? dflts[0].body : null;
+      const rest = as.filter(a => a.set !== null);
+      if (rest.length === 0) return chain;
+      for (let i = rest.length - 1; i >= 0; i--) {
+        chain = { type: "if", cond: insideExpr(subject, rest[i].set), then: rest[i].body, else: chain };
+      }
+      return chain; }
+
+CaseInsideItem
+  = DEFAULT _ ":"? _ s:Stmt { return { set: null, body: s }; }
+  / head:InsideItem tail:(_ "," _ InsideItem)* _ ":" _ s:Stmt
+    { return { set: [head, ...tail.map(t => t[3])], body: s }; }
+
 CaseItem
   = DEFAULT _ ":"? _ s:Stmt { return { exprs: null, body: s }; }
   / head:Expr tail:(_ "," _ Expr)* _ ":" _ s:Stmt
@@ -1353,7 +1396,18 @@ BitOr  = head:BitXor tail:(_ $("|" !"|") _ BitXor)* { return binfold(head, tail)
 BitXor = head:BitAnd tail:(_ $("^~" / "~^" / "^") _ BitAnd)* { return binfold(head, tail); }
 BitAnd = head:Equality tail:(_ $("&" !"&") _ Equality)* { return binfold(head, tail); }
 Equality = head:Relational tail:(_ $("===" / "!==" / "==?" / "!=?" / "==" / "!=") _ Relational)* { return binfold(head, tail); }
-Relational = head:Shift tail:(_ $("<=" / ">=" / ("<" !"<") / (">" !">")) _ Shift)* { return binfold(head, tail); }
+Relational = head:Shift tail:(_ $("<=" / ">=" / ("<" !"<") / (">" !">")) _ Shift / InsideTail)* { return relfold(head, tail); }
+
+// `inside` binds like the relational operators it stands among
+InsideTail
+  = _ "inside" !IdChar _ set:InsideSet { return { inside: set }; }
+
+InsideSet
+  = "{" _ head:InsideItem tail:(_ "," _ InsideItem)* _ "}" { return [head, ...tail.map(t => t[3])]; }
+
+InsideItem
+  = "[" _ lo:Expr _ ":" _ hi:Expr _ "]" { return { range: [lo, hi] }; }
+  / value:Expr { return { value }; }
 Shift = head:Additive tail:(_ $(">>>" / "<<<" / "<<" / ">>") _ Additive)* { return binfold(head, tail); }
 Additive = head:Mult tail:(_ $("+" / "-") _ Mult)* { return binfold(head, tail); }
 Mult = head:Power tail:(_ $("*" !"*" / "/" / "%") _ Power)* { return binfold(head, tail); }
