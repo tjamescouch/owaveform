@@ -25,6 +25,7 @@ import type {
   Design as AstDesign,
   EnumTypeSpec,
   Expr,
+  FunctionDecl,
   GateInst,
   GenBody,
   GenIf,
@@ -161,6 +162,8 @@ interface LexScope {
   children: Map<string, LexScope>;
   params: Map<string, ParamEntry>;
   paramEnv: ConstEnv;
+  /** Functions declared here, by name, for calls in constant expressions. */
+  constFns: Map<string, FunctionDecl>;
   typedefs: Map<string, TypeSpec>;
   /** Resolved packed type metadata per declared signal, memory element, or parameter. */
   types: Map<string, ResolvedTypeInfo>;
@@ -298,6 +301,23 @@ class LexicalParamEnv {
     return undefined;
   };
 
+  resolveFunction = (name: string): { decl: FunctionDecl; env: ConstEnv } | undefined => {
+    const found = (s: LexScope, sym: string) => {
+      const decl = s.constFns.get(sym);
+      return decl ? { decl, env: s.paramEnv } : undefined;
+    };
+    const q = splitQualName(name);
+    if (q) return found(getPackageScope(this.scope, q.pkg), q.sym);
+    for (let s: LexScope | null = this.scope; s !== null; s = s.lexicalParent) {
+      const f = found(s, name);
+      if (f) return f;
+      if (s.params.has(name)) return undefined;
+      const impPkg = findImportedPackageInScope(s, name);
+      if (impPkg) return found(impPkg, name);
+    }
+    return undefined;
+  };
+
   resolveDims = (name: string): ResolvedDimsInfo | undefined => {
     const q = splitQualName(name);
     if (q) {
@@ -328,6 +348,7 @@ function overlayEnv(base: ConstEnv, key: string, entry: ParamEntry): ConstEnv {
     has: (k: string) => k === key || base.has(k),
     resolveType: base.resolveType,
     resolveDims: base.resolveDims,
+    resolveFunction: base.resolveFunction,
     get size() {
       return base.size + 1;
     },
@@ -352,6 +373,7 @@ function createScope(
     children: new Map(),
     params: new Map(),
     paramEnv: new Map(),
+    constFns: new Map(),
     typedefs: new Map(),
     types: new Map(),
     dims: new Map(),
@@ -1057,6 +1079,8 @@ function instantiatePass1(
   }
   const nextStack = new Set(stack).add(mod.name);
   const modScope = createScope('module', path, modUnitScopes.get(mod) ?? null, mod.name, packages);
+  // before the header's parameters, which may call a function of the body
+  registerConstFns(modScope, mod.items);
 
   for (const imp of mod.imports ?? []) {
     applyImportDecl(modScope, imp);
@@ -1553,6 +1577,12 @@ function resolveSubroutinePortType(
   };
 }
 
+function registerConstFns(scope: LexScope, items: readonly GenItem[]): void {
+  for (const item of items) {
+    if (item.type === 'function') scope.constFns.set(item.name, item);
+  }
+}
+
 function elaborateItemsPass1(
   items: GenItem[],
   scope: LexScope,
@@ -1597,6 +1627,9 @@ function elaborateItemsPass1(
       }
     }
   };
+
+  // a function may be called in a constant before the line that declares it
+  registerConstFns(scope, items);
 
   for (const item of items) {
     switch (item.type) {
