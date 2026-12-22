@@ -671,6 +671,49 @@ ForStmt
   / FOR _ "(" _ init:ForAssign _ ";" _ cond:Expr _ ";" _ step:ForAssign _ ")" _ body:Stmt
     { return { type: "for", init, cond, step, body, loc: location() }; }
 
+// `foreach (a[i, j]) stmt` (IEEE 1800-2017 12.7.3) is read as the nest of
+// `for` loops that says the same, one for each index named, each running from
+// its dimension's left bound to its right bound. The bounds are the array
+// query functions, so the loop needs nothing the elaborator does not have:
+//
+//   begin int i;
+//     for (i = $left(a, 1); i >= $low(a, 1) && i <= $high(a, 1); i = i - $increment(a, 1)) stmt
+//   end
+//
+// An index left out (`foreach (a[, j])`) is not looped over.
+ForeachStmt
+  = "foreach" !IdChar _ "(" _ arr:Ident _ "[" _ head:Ident? tail:(_ "," _ Ident?)* _ "]" _ ")" _ body:Stmt
+    { const vars = [head, ...tail.map(t => t[3])];
+      if (vars.every(v => !v)) error("foreach needs at least one loop variable");
+      const named = vars.filter(v => v);
+      if (new Set(named).size !== named.length) error("foreach names a loop variable twice");
+      if (named.includes(arr)) error("a foreach loop variable cannot have the array's name");
+      const loc = location();
+      const int = (n) => ({ type: "num", width: 32, value: n, signed: true, unsized: true });
+      let stmt = body;
+      for (let d = vars.length; d >= 1; d--) {
+        const name = vars[d - 1];
+        if (!name) continue;
+        const q = (fn) => ({ type: "sys", name: fn, args: [{ type: "id", name: arr }, int(d)] });
+        const v = { type: "id", name };
+        const lv = { name, sel: null };
+        stmt = {
+          type: "block",
+          decls: [{ type: "decl", dir: null, kind: "int", signed: true, range: null, names: [name] }],
+          stmts: [{
+            type: "for",
+            init: { lv, expr: q("left") },
+            cond: { type: "bin", op: "&&",
+                    l: { type: "bin", op: ">=", l: v, r: q("low") },
+                    r: { type: "bin", op: "<=", l: v, r: q("high") } },
+            step: { lv, expr: { type: "bin", op: "-", l: v, r: q("increment") } },
+            body: stmt,
+            loc
+          }]
+        };
+      }
+      return stmt; }
+
 ForVarInit
   = kind:IntKind __ sgn:(Signing __)? name:Ident _ "=" _ e:Expr
     { return {
@@ -1091,6 +1134,7 @@ Stmt
   / IfStmt
   / CaseStmt
   / ForStmt
+  / ForeachStmt
   / DoWhileStmt
   / WhileStmt
   / RepeatStmt

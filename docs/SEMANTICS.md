@@ -312,6 +312,12 @@ variables), named procedural blocks (`begin : blk`), constant bit-select
 sensitivity (`@(posedge count[3])`), `.port`/`.*` connections, and hierarchical
 references (including indexed generate scopes) are supported.
 
+- **`foreach (a[i, j]) stmt`** is read as the nest of `for` loops that says the
+  same, one for each index named, each from its dimension's left bound to its
+  right bound (`$left`, `$low`, `$high`, `$increment`), over unpacked and
+  packed dimensions. An index left out (`foreach (a[, j])`) is not looped
+  over. The array is named by a plain identifier: a hierarchical name or a
+  struct member is not read.
 - **Generate constructs** may be written with or without `generate ...
 endgenerate`: a `for`, `if` or `case` among module items is a generate
   construct, and the tree is the same either way. A generate `case` is read as
