@@ -264,6 +264,9 @@ FSMs and case qualifiers):
 - **`unique` / `unique0` / `priority`** case qualifiers: parsed and
   carried on the AST, simulated as a plain `case` — the runtime
   violation checks are a stated boundary, not an emulated one.
+  The same qualifiers on an `if` (`unique if`, `unique0 if`, `priority if`)
+  are accepted and simulated as a plain `if`; they are not carried on the AST,
+  so synthesis sees a plain `if` too.
 - **Contextual keywords** (F121): the SystemVerilog words `logic`,
   `bit`, `int`, `typedef`, `enum`, `unique`, `unique0` and `priority`
   stay legal as identifiers, because they are ordinary names in
