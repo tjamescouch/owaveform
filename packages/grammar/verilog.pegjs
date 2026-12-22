@@ -333,7 +333,7 @@ IntKind
   / BYTE { return "byte"; }
   / INT { return "int"; }
 
-Item = ImportDecl / ParamItem / TypedefDecl / Decl / AssignStmt / AlwaysBlock / InitialBlock / FunctionDecl / TaskDecl / GenvarDecl / GenerateBlock / GateInst / Instantiation / TypedDecl
+Item = ImportDecl / ParamItem / TypedefDecl / Decl / AssignStmt / AlwaysBlock / InitialBlock / FunctionDecl / TaskDecl / GenvarDecl / GenerateBlock / ConcurrentAssert / GateInst / Instantiation / TypedDecl
 
 GenvarDecl
   = GENVAR __ names:IdentList _ ";"
@@ -1069,8 +1069,42 @@ Stmt
   / DelayStmt
   / SysTaskStmt
   / AssignOrIncStmt
+  / AssertStmt
   / TaskCallStmt
   / ";" { return { type: "block", stmts: [] }; }
+
+// Immediate assertions (IEEE 1800-2017 16.3): `assert (e);`, `assert (e) pass;
+// else fail;`, `assume` the same, and `cover (e) pass;`. Each is the `if` that
+// says the same, so an x or z condition fails like a 0. With no `else`, a
+// failed assert or assume reports through `$error`. The deferred forms
+// (`assert #0 (e)`, `assert final (e)`) are read as immediate ones.
+AssertStmt
+  = ("assert" / "assume" / "cover") !IdChar __ "property" !IdChar
+    { error("concurrent assertions (assert property, assume property, cover property) are not supported"); }
+  / kind:("assert" / "assume") !IdChar _ AssertDeferral? "(" _ c:Expr _ ")" _ act:AssertAction
+    { const line = location().start.line;
+      const fail = act.fail || {
+        type: "syscall",
+        name: "error",
+        args: [{ type: "str", value: `${kind === "assert" ? "Assertion" : "Assumption"} failed (line ${line})` }],
+        loc: location()
+      };
+      return { type: "if", cond: c, then: act.pass, else: fail }; }
+  / "cover" !IdChar _ AssertDeferral? "(" _ c:Expr _ ")" _ pass:Stmt
+    { return { type: "if", cond: c, then: pass, else: null }; }
+
+// among module items an assertion is a concurrent one: refuse it by name
+ConcurrentAssert
+  = ("assert" / "assume" / "cover" / "restrict") !IdChar __ "property" !IdChar
+    { error("concurrent assertions (assert property, assume property, cover property) are not supported"); }
+
+AssertDeferral
+  = "#" _ "0" !IdChar _
+  / "final" !IdChar _
+
+AssertAction
+  = ELSE _ fail:Stmt { return { pass: { type: "block", stmts: [] }, fail }; }
+  / pass:Stmt fail:(_ ELSE _ Stmt)? { return { pass, fail: fail ? fail[3] : null }; }
 
 AssignOrIncStmt
   = op:("++" { return "+"; } / "--" { return "-"; }) _ lv:LValue _ ";"
