@@ -197,7 +197,18 @@ export type Change = [
   wideX?: WidePlane,
 ];
 
+/** A signal of a simulated design, as a waveform writer needs it. */
+export interface SimSignal {
+  name: string;
+  width: number;
+  /** declared lowest index of a vector, absent when 0 */
+  lsb?: number;
+  signed: boolean;
+}
+
 export interface SimResult {
+  /** Every signal in declaration order, with its width: the `signals` that `writeVcd` takes. */
+  signals: SimSignal[];
   /** Dense per-time-unit value arrays (viewer compat; D4 change lists below). */
   trace: Map<string, number[]>;
   /** Change lists: per-signal [time, value, xmask] entries. */
@@ -211,6 +222,11 @@ export interface SimResult {
   steps: number;
   endTime: number;
   finished: boolean;
+  /**
+   * What `JSON.stringify` writes: the same fields, with `trace` and `changes`
+   * as plain objects keyed by signal name. (A `Map` stringifies as `{}`.)
+   */
+  toJSON(): Record<string, unknown>;
 }
 
 /** One $display argument: value, xmask, static width (for x digits), and

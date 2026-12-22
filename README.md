@@ -115,6 +115,19 @@ pnpm bench            # perf budgets
 pnpm diffuzz -n 100   # differential fuzz vs Icarus Verilog 13.0 (v13_0)
 ```
 
+From a script, a run can be written out as a VCD or as JSON:
+
+```js
+import { parse } from '@owaveform/grammar';
+import { elaborate, simulate } from '@owaveform/kernel';
+import { writeVcd } from '@owaveform/vcd';
+
+const sim = simulate(elaborate(parse(source)));
+// sim.signals: every signal with its width; sim.changes: Map of [time, value, xmask] per signal
+const vcd = writeVcd({ signals: sim.signals, changes: sim.changes, endTime: sim.endTime });
+const json = JSON.stringify(sim); // trace and changes as objects keyed by signal name
+```
+
 Differential tests pin **Icarus Verilog 13.0 (`v13_0`)** and refuse older builds.
 On macOS, `brew install icarus-verilog` installs 13.0; on Ubuntu/Linux (`apt` ships
 12.0), build tag `v13_0` from source (`sudo apt-get install -y autoconf gperf bison flex build-essential && git clone --depth 1 --branch v13_0 https://github.com/steveicarus/iverilog.git /tmp/iverilog && cd /tmp/iverilog && sh autoconf.sh && ./configure && make -j"$(nproc)" && sudo make install`).
