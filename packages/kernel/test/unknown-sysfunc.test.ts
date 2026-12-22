@@ -20,13 +20,13 @@ describe('unknown system functions', () => {
       );
     });
     it(`refuses an unknown function of a wide vector by name (${how})`, () => {
-      expect(() => runOurs(tb('fd = $countones(w);'), interpret)).toThrow(
-        'unsupported system function: $countones',
+      expect(() => runOurs(tb('fd = $fgetc(w);'), interpret)).toThrow(
+        'unsupported system function: $fgetc',
       );
     });
     it(`refuses an unknown function of a narrow value as before (${how})`, () => {
-      expect(() => runOurs(tb("fd = $countones(8'd3);"), interpret)).toThrow(
-        'unsupported system function: $countones',
+      expect(() => runOurs(tb("fd = $fgetc(8'd3);"), interpret)).toThrow(
+        'unsupported system function: $fgetc',
       );
     });
     it(`still reads $time into a wide variable (${how})`, () => {

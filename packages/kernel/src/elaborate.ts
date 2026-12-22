@@ -66,6 +66,7 @@ import {
   intKindProps,
   isPure2StateConst,
   lowerConstPackedPattern,
+  BIT_VECTOR_FNS,
   keyedArrayItems,
   lowerPackedPatternAST,
   maskConst,
@@ -2552,6 +2553,61 @@ function elaboratePass2(
     return { type: 'plus', base: indexAt(curScope, sel.base, off, locals), width: numNode(w) };
   }
 
+  /**
+   * `$countones(v)`, `$onehot(v)`, `$onehot0(v)` and `$isunknown(v)` (IEEE
+   * 1800-2017 20.9) written out in operators the evaluators and synthesis
+   * already have, so that none of them needs a case of its own:
+   *
+   *   $countones(v)  the sum over v's bits of (((v >> i) & 1) === 1 ? 1 : 0),
+   *                  an int; an x or z bit is not `=== 1`, so it is not counted
+   *   $onehot(v)     $countones(v) == 1
+   *   $onehot0(v)    $countones(v) <= 1
+   *   $isunknown(v)  (^v) === 1'bx: a reduction is x exactly when a bit is
+   */
+  function lowerBitVectorFn(
+    curScope: LexScope,
+    e: Extract<Expr, { type: 'sys' }>,
+    locals?: Locals,
+  ): Expr {
+    if (e.args?.length !== 1 || e.args[0].type === 'str') {
+      throw new Error(`$${e.name} takes one argument, a vector`);
+    }
+    const v = e.args[0];
+    if (e.name === 'isunknown') {
+      const x1 = constToNum({ bits: 0n, xbits: 1n, width: 1, signed: false, sized: true });
+      return { type: 'bin', op: '===', l: { type: 'un', op: '^', e: v }, r: x1 };
+    }
+    const width = evalBitsInScope(curScope, { type: 'sys', name: 'bits', args: [v] }, locals);
+    if (width > 1024) {
+      throw new Error(`$${e.name} of a ${width}-bit value is not supported (limit 1024 bits)`);
+    }
+    const int = (n: number): Expr => ({
+      type: 'num',
+      width: 32,
+      value: n,
+      signed: true,
+      unsized: true,
+    });
+    let ones: Expr = int(0);
+    for (let i = 0; i < width; i++) {
+      const bit: Expr = {
+        type: 'bin',
+        op: '&',
+        l: { type: 'bin', op: '>>', l: v, r: int(i) },
+        r: int(1),
+      };
+      const term: Expr = {
+        type: 'cond',
+        c: { type: 'bin', op: '===', l: bit, r: int(1) },
+        t: int(1),
+        f: int(0),
+      };
+      ones = i === 0 ? term : { type: 'bin', op: '+', l: ones, r: term };
+    }
+    if (e.name === 'countones') return ones;
+    return { type: 'bin', op: e.name === 'onehot' ? '==' : '<=', l: ones, r: int(1) };
+  }
+
   function makeSigned32Num(val: number): Expr {
     return constToNum({
       bits: BigInt.asUintN(32, BigInt(val)),
@@ -3375,6 +3431,9 @@ function elaboratePass2(
               idx === 0 && a.type === 'str' ? a : (cloneExprIn(curScope, a, locals) as Expr),
             ),
           });
+        }
+        if (BIT_VECTOR_FNS.has(e.name)) {
+          return cloneExprIn(curScope, lowerBitVectorFn(curScope, e, locals), locals, expectedType);
         }
         const clonedArgs = e.args?.map((a) => cloneExprIn(curScope, a, locals) as Expr);
         if (e.name === 'clog2' && clonedArgs?.length === 1 && isPure2StateConst(clonedArgs[0])) {

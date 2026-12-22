@@ -197,8 +197,14 @@ property`, sequences, properties) are refused by name.
   synthesis.
 - `$dumpfile`/`$dumpvars`/`$timeformat` are accepted and ignored. Unknown `$tasks`
   warn once and are ignored. `$display` inside functions is ignored.
+- **`$countones`, `$onehot`, `$onehot0`, `$isunknown`** (IEEE 1800-2017 20.9)
+  work at run time and in constants (`localparam`, a range). An x or z bit is
+  never counted as a one. At run time each is written out in operators at
+  elaboration (`$countones(v)` is a sum over `v`'s bits of `(((v >> i) & 1) ===
+1)`), and synthesis, which does not take `===`, refuses them: write the adder tree by hand for a design that is to be
+  synthesized.
 - An unknown system **function** (one whose value is used: `fd = $fopen("out.txt")`,
-  `$countones(v)`) is refused by name, `unsupported system function: $fopen`, in
+  `$fgetc(fd)`) is refused by name, `unsupported system function: $fopen`, in
   both evaluators and whatever the width of its arguments. There is no file
   system here, so `$fopen` is refused and not faked.
 

@@ -108,6 +108,20 @@ export function maskConst(w: number): bigint {
   return w <= 0 ? 0n : (1n << BigInt(w)) - 1n;
 }
 
+/** `$countones`, `$onehot`, `$onehot0`, `$isunknown` (IEEE 1800-2017 20.9). */
+export const BIT_VECTOR_FNS = new Set(['countones', 'onehot', 'onehot0', 'isunknown']);
+
+/** Their value for a constant: x and z bits are never counted as ones. */
+export function bitVectorFn(name: string, bits: bigint, xbits: bigint, width: number): bigint {
+  const m = (1n << BigInt(width)) - 1n;
+  const x = xbits & m;
+  if (name === 'isunknown') return x !== 0n ? 1n : 0n;
+  let ones = 0n;
+  for (let v = bits & m & ~x; v !== 0n; v &= v - 1n) ones++;
+  if (name === 'countones') return ones;
+  return (name === 'onehot' ? ones === 1n : ones <= 1n) ? 1n : 0n;
+}
+
 export function clog2BigInt(v: bigint): number {
   if (v <= 1n) return 0;
   return (v - 1n).toString(2).length;
@@ -1323,6 +1337,12 @@ function sizeConstUncached(e: Expr, mode: ConstMode, env: ConstEnv): ConstSize {
         evalArrayQueryInEnv(e, env);
         return { width: 32, signed: true, mode };
       }
+      if (BIT_VECTOR_FNS.has(e.name) && e.args?.length === 1) {
+        sizeConst(e.args[0], SIZED, env);
+        return e.name === 'countones'
+          ? { width: 32, signed: true, mode }
+          : { width: 1, signed: false, mode };
+      }
       throw new Error(`unsupported constant system function: $${e.name}`);
     }
     case 'pattern':
@@ -1672,6 +1692,11 @@ export function evalInContext(e: Expr, W: number, S: boolean, env: ConstEnv): bi
       if (ARRAY_QUERY_FNS.has(e.name)) {
         const n = BigInt.asUintN(32, BigInt(evalArrayQueryInEnv(e, env)));
         return extendConst(n, 32, W, S);
+      }
+      if (BIT_VECTOR_FNS.has(e.name) && e.args?.length === 1) {
+        const sub = evalConstant(e.args[0], env, SIZED);
+        const n = bitVectorFn(e.name, sub.bits, sub.xbits ?? 0n, sub.width);
+        return e.name === 'countones' ? extendConst(n, 32, W, S) : extendConst(n, 1, W, false);
       }
       throw new Error(`unsupported constant system function: $${e.name}`);
     }
