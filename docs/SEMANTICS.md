@@ -330,6 +330,9 @@ references (including indexed generate scopes) are supported.
   `unique`/`priority` in front is accepted and not checked. Not read: `$` as a
   bound, an array as a member of the set, and `casez`/`casex ... inside`. Icarus
   13.0 reads neither form; they are tested against their written-out spelling.
+- **System tasks inside a function** (`$display` and the rest) are ignored,
+  whether the function is called at run time or in a constant. At run time the
+  standard prints; this is gap 30 of `docs/SV-GAPS.md`.
 - **Constant functions**: a function called in a constant expression (a
   parameter's value, a range, a generate bound) is run at elaboration, on
   constants. It may be declared after the line that calls it, in the module, an

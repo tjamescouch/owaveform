@@ -5,7 +5,7 @@ order the gaps are closed in.
 
 ## How it is measured
 
-`packages/project/test/sv-gaps/probes.txt` holds 238 small self-checking
+`packages/project/test/sv-gaps/probes.txt` holds 239 small self-checking
 programs, one feature each. `packages/project/test/sv-gaps.test.ts` runs every
 one (about a second) and compares what happened with
 `packages/project/test/sv-gaps/status.json`:
@@ -80,12 +80,13 @@ One pull request each; the probe names are the ones in `probes.txt`.
 
 ### 2. Wrong answers
 
-| #   | gap                                                                                                              | probes                                                                                      |
-| --- | ---------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
-| 17  | a released tristate net reads `x`, not `z`                                                                       | `wire-z-readback`, `inout-port`, `inout-released`, `tristate-bus`, `tristate-bus-display-z` |
-| 18  | two conflicting drivers give the last one's value, not `x` (documented in SEMANTICS.md; it hides a design error) | `multiple-drivers-x`                                                                        |
-| 19  | `%m` prints literally                                                                                            | `display-m`, `display-formats`                                                              |
-| 20  | `$strobe` is ignored with a warning; `$error`/`$warning`/`$info` reach the warnings and not the console          | `strobe`                                                                                    |
+| #   | gap                                                                                                                 | probes                                                                                      |
+| --- | ------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| 17  | a released tristate net reads `x`, not `z`                                                                          | `wire-z-readback`, `inout-port`, `inout-released`, `tristate-bus`, `tristate-bus-display-z` |
+| 18  | two conflicting drivers give the last one's value, not `x` (documented in SEMANTICS.md; it hides a design error)    | `multiple-drivers-x`                                                                        |
+| 19  | `%m` prints literally                                                                                               | `display-m`, `display-formats`                                                              |
+| 20  | `$strobe` is ignored with a warning; `$error`/`$warning`/`$info` reach the warnings and not the console             | `strobe`                                                                                    |
+| 30  | a system task inside a function (`$display` while debugging one) is dropped without a word; found while doing gap 7 | `display-in-function`                                                                       |
 
 ### 3. Plain Verilog testbenches
 

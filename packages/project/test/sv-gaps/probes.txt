@@ -963,3 +963,7 @@ module tb; reg [63:0] t; initial begin #5 t = $time; $display("%0d", t); $finish
 ### real-literal-in-expr | types
 //EXPECT: 3
 module tb; initial begin $display("%0d", 2 * 1.5); $finish; end endmodule
+### display-in-function | tasks
+//EXPECT: in f 2
+//EXPECT: 3
+module tb; function automatic int f(int v); $display("in f %0d", v); return v + 1; endfunction int q; initial begin q = f(2); $display("%0d", q); $finish; end endmodule
