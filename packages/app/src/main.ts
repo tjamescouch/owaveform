@@ -599,7 +599,7 @@ function displaySimResult(
     const lines = [...sim.output, ...violLines];
     if (lines.length) {
       consoleEl.textContent = lines.join('\n');
-      consoleEl.insertAdjacentHTML('afterbegin', '<span class="consoleHead">CONSOLE</span>');
+      consoleEl.insertAdjacentHTML('afterbegin', '<span class="consoleHead">Console</span>');
       consoleEl.className = 'show';
     } else {
       consoleEl.className = '';
@@ -652,7 +652,7 @@ function displaySimResult(
   if (wasTimingHidden !== timingBarEl.hidden) waveView.resize();
   if (sim.output.length) {
     consoleEl.textContent = sim.output.join('\n');
-    consoleEl.insertAdjacentHTML('afterbegin', '<span class="consoleHead">CONSOLE</span>');
+    consoleEl.insertAdjacentHTML('afterbegin', '<span class="consoleHead">Console</span>');
     consoleEl.className = 'show';
   } else {
     consoleEl.className = '';
