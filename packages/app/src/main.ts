@@ -738,14 +738,19 @@ function runProject(cycles: number): void {
   }
 }
 
+/**
+ * The longest run the app will start. The kernel does 100,000 cycles of the
+ * counter example in under a second and holds about 125 MB of signal changes
+ * for it; a million takes 12 s and 1.9 GB, which a browser tab should not be
+ * asked for. Raising this needs a more compact change store and a worker.
+ */
+const MAX_CYCLES = 100_000;
+
 function run(): void {
-  const cycles = Math.max(
-    1,
-    Math.min(
-      4000,
-      parseInt((document.getElementById('cycles') as HTMLInputElement).value, 10) || 96,
-    ),
-  );
+  const field = document.getElementById('cycles') as HTMLInputElement;
+  const cycles = Math.max(1, Math.min(MAX_CYCLES, parseInt(field.value, 10) || 96));
+  // the field shows what will run, not what was typed past the limit
+  if (field.value !== '' && Number(field.value) !== cycles) field.value = String(cycles);
   if (activeProject) {
     runProject(cycles);
     return;
@@ -803,6 +808,7 @@ function run(): void {
 document.getElementById('run')!.addEventListener('click', run);
 document.getElementById('fit')!.addEventListener('click', () => waveView.fit());
 const cyclesEl = document.getElementById('cycles') as HTMLInputElement;
+cyclesEl.max = String(MAX_CYCLES);
 cyclesEl.addEventListener('change', () => run());
 cyclesEl.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') {
