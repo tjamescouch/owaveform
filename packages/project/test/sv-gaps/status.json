@@ -231,9 +231,9 @@
   "tristate-bus": "wrong",
   "tristate-bus-display-z": "wrong",
   "fopen-min": "refused",
-  "function-integer-return": "refused",
+  "function-integer-return": "ok",
   "rtl-fifo": "ok",
-  "function-integer-old-style": "refused",
+  "function-integer-old-style": "ok",
   "fatal-stops": "ok",
   "time-var": "ok",
   "real-literal-in-expr": "refused"

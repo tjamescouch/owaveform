@@ -275,6 +275,33 @@ describe('grammar Phase 1: sensitivity, memories, functions', () => {
     expect((m.items[1] as Decl).dims![0]).toBeNull();
   });
 
+  it('parses a function returning an integer kind, with its signedness', () => {
+    const fn = (decl: string) => wrap(decl).items.find((i) => i.type === 'function');
+    // `function integer f` was a syntax error: the rule asked for white space twice
+    expect(fn('function integer f(input integer a); f = a; endfunction')).toMatchObject({
+      name: 'f',
+      signed: true,
+      retType: { t: 'net', kind: 'integer', signed: true },
+    });
+    expect(fn('function integer f; input integer a; f = a; endfunction')).toMatchObject({
+      name: 'f',
+      retType: { t: 'net', kind: 'integer', signed: true },
+    });
+    expect(fn('function int unsigned g(input int a); return a; endfunction')).toMatchObject({
+      name: 'g',
+      retType: { t: 'net', kind: 'int', signed: false },
+    });
+    expect(fn('function automatic longint h(input int a); return a; endfunction')).toMatchObject({
+      name: 'h',
+      automatic: true,
+      retType: { t: 'net', kind: 'longint', signed: true },
+    });
+    // a name that merely starts with a kind is still a name
+    expect(
+      fn('function [3:0] integerish(input [3:0] a); integerish = a; endfunction'),
+    ).toMatchObject({ name: 'integerish' });
+  });
+
   it('parses function declarations and calls', () => {
     const m = wrap(`function [7:0] gray;
       input [7:0] v;
