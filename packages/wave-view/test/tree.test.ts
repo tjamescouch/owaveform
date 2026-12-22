@@ -8,6 +8,23 @@ const names = (r: ReturnType<typeof rows>) =>
   r.map((x) => (x.kind === 'scope' ? `[${x.path}]` : x.sig.name));
 
 describe('tree rows', () => {
+  it('gives a hidden signal no row, and a scope with nothing left no header', () => {
+    const hidden = new Set(['rst', 'dut.s0.q']);
+    const r = rows(SIGS, { collapsed: new Set(), filter: '', hidden });
+    expect(names(r)).toEqual(['clk', '[dut]', 'dut.a', 'dut.b', '[dut.s1]', 'dut.s1.q']);
+    expect(visibleSignals(r).map((x) => x.name)).not.toContain('rst');
+    // a filter does not bring it back
+    expect(names(rows(SIGS, { collapsed: new Set(), filter: 'rst', hidden }))).toEqual([]);
+  });
+
+  it('lists hidden signals, marked, when asked to show them', () => {
+    const hidden = new Set(['rst', 'dut.s0.q']);
+    const r = rows(SIGS, { collapsed: new Set(), filter: '', hidden, showHidden: true });
+    expect(names(r)).toEqual(names(rows(SIGS, { collapsed: new Set(), filter: '' })));
+    const marked = r.filter((x) => x.kind === 'signal' && x.hidden).map((x) => names([x])[0]);
+    expect(marked).toEqual(['rst', 'dut.s0.q']);
+  });
+
   it('builds scope headers from dotted names in order', () => {
     const r = rows(SIGS, { collapsed: new Set(), filter: '' });
     expect(names(r)).toEqual([
