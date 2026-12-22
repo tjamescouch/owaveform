@@ -588,10 +588,16 @@ export interface Cast {
 export type Expr =
   Num | Id | Sel | Unary | Binary | Cond | Concat | Repl | AssignPattern | Call | Sys | Cast | Str;
 
-/** SystemVerilog positional or replicated assignment pattern `'{e0, e1}` / `'{N{e}}`. */
+/**
+ * SystemVerilog assignment pattern: positional `'{e0, e1}`, replicated
+ * `'{N{e}}`, or keyed `'{default: e}` / `'{name: e}` / `'{index: e}`. A keyed
+ * pattern has one key for each item: null for `default`, otherwise the member
+ * name (an `id`) or the index expression.
+ */
 export interface AssignPattern {
   type: 'pattern';
   repeat?: Expr;
+  keys?: (Expr | null)[];
   items: Expr[];
 }
 
