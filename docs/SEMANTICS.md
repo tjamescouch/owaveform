@@ -181,6 +181,17 @@ settle…`) and moves on instead of hanging.
   ones, so a glitch in an `always_comb` reports where a deferred assertion
   would wait for the values to settle. Concurrent assertions (`assert
 property`, sequences, properties) are refused by name.
+- **Keyed assignment patterns** (IEEE 1800-2017 10.9): `'{default: e}`,
+  `'{name: e}` on a packed struct and `'{index: e}` on a packed or unpacked
+  array (or the bits of a vector), with `default` for whatever is not named. A
+  default reaches the leaves: a member or element that is itself a struct or an
+  array takes it as its own default. An index key is a constant. Refused by
+  name: a member that does not exist, a member or index given twice, one left
+  without a value when there is no default, an index outside the range, two
+  defaults, and a keyed pattern on a packed union. A type as a key
+  (`'{int: 0}`) is not supported: it is refused as a member or constant that
+  does not exist. A pattern is keyed throughout or not at all. Icarus 13.0 does
+  not read keyed patterns; they are tested against their positional spelling.
 - **Attribute instances** (`(* keep *)`, `(* ram_style = "block" *)`) are read
   as white space wherever they stand and have no effect, in simulation and in
   synthesis.
@@ -294,6 +305,13 @@ unpacked memories, left-hand concatenations (`{a, b} = expr` and
 variables), named procedural blocks (`begin : blk`), constant bit-select
 sensitivity (`@(posedge count[3])`), `.port`/`.*` connections, and hierarchical
 references (including indexed generate scopes) are supported.
+
+- **Generate constructs** may be written with or without `generate ...
+endgenerate`: a `for`, `if` or `case` among module items is a generate
+  construct, and the tree is the same either way. A generate `case` is read as
+  the chain of `if`s that says the same: arms in the order written, each value
+  compared with `===`, `default` last wherever it is written. Two `default`
+  arms are refused.
 
 What still rejects at HEAD:
 
