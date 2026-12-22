@@ -216,6 +216,26 @@ b101 "
     expect(menuBtn.getAttribute('aria-expanded')).toBe('false');
   });
 
+  it('runs past the old 4,000-cycle limit, and clamps at the new one', () => {
+    const cycles = document.getElementById('cycles') as HTMLInputElement;
+    const status = document.getElementById('status')!;
+    const before = cycles.value;
+    expect(cycles.max).toBe('100000');
+
+    cycles.value = '20000';
+    cycles.dispatchEvent(new Event('change'));
+    expect(status.textContent).toContain('20000 cyc');
+
+    // asking for more than the limit runs the limit, and says so
+    cycles.value = '5000000';
+    cycles.dispatchEvent(new Event('change'));
+    expect(status.textContent).toContain('100000 cyc');
+    expect(cycles.value).toBe('100000');
+
+    cycles.value = before;
+    cycles.dispatchEvent(new Event('change'));
+  });
+
   it('lists the examples as menu items, and a click loads one and closes the menu', () => {
     const importBtn = document.getElementById('importBtn')!;
     const importMenu = document.getElementById('importMenu')!;
