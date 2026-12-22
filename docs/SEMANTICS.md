@@ -321,6 +321,15 @@ references (including indexed generate scopes) are supported.
   packed dimensions. An index left out (`foreach (a[, j])`) is not looped
   over. The array is named by a plain identifier: a hierarchical name or a
   struct member is not read.
+- **`inside`** (`e inside {a, [lo:hi]}`) is read as the expression that says the
+  same, `(e ==? a) || (e >= lo && e <= hi)`: a value's x and z bits are
+  don't-cares, and the result is 1 if any member matches, otherwise x if a
+  comparison was x, otherwise 0. `e` is evaluated once for each comparison.
+  **`case (e) inside`** is the chain of `if (e inside {...})` that says the
+  same, arms in the order written, `default` last wherever it is written; a
+  `unique`/`priority` in front is accepted and not checked. Not read: `$` as a
+  bound, an array as a member of the set, and `casez`/`casex ... inside`. Icarus
+  13.0 reads neither form; they are tested against their written-out spelling.
 - **Generate constructs** may be written with or without `generate ...
 endgenerate`: a `for`, `if` or `case` among module items is a generate
   construct, and the tree is the same either way. A generate `case` is read as
