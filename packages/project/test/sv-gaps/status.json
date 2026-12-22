@@ -236,5 +236,6 @@
   "function-integer-old-style": "ok",
   "fatal-stops": "ok",
   "time-var": "ok",
-  "real-literal-in-expr": "refused"
+  "real-literal-in-expr": "refused",
+  "display-in-function": "wrong"
 }
