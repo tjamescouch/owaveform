@@ -97,11 +97,43 @@ describe('vectors with a lowest index other than 0 (F154)', () => {
     expect(d.signals.get('w')!.lsb).toBeUndefined();
   });
 
+  it('bit-select and part-select on 1D and 2D memory words (read and write)', () => {
+    agree(
+      `module tb;
+        reg [7:0] m [0:3];
+        reg [8:1] m1 [1:2];
+        reg [63:0] wide [0:3];
+        reg [7:0] m2 [0:1][0:1];
+        reg [1:0] blk;
+        reg [15:0] out16;
+        initial begin
+          m[1] = 8'hA5;
+          m1[1] = 8'b1011_0010;
+          wide[2] = 64'h1122_3344_5566_7788;
+          m2[1][0] = 8'h5C;
+          blk = 2'd1;
+          $display("%h %b %h %h", m[1][3:0], m[1][7], m1[1][8:5], m2[1][0][7:4]);
+          $display("%h", wide[2][16*blk +: 16]);
+          m[1][0] = 1'b0;
+          m[1][7:4] <= 4'h3;
+          m1[1][8:5] <= 4'hC;
+          wide[2][16*blk +: 16] <= 16'hCAFE;
+          m2[1][0][3:0] <= 4'h9;
+          #1 $display("%h %b %h %h", m[1], m1[1], wide[2], m2[1][0]);
+          blk = 2'bxx;
+          wide[2][16*blk +: 16] <= 16'h0000;
+          #1 $display("%h", wide[2]);
+          $finish;
+        end
+      endmodule`,
+      ['5 1 b 5', '5566', '34 11000010 11223344cafe7788 59', '11223344cafe7788'],
+    );
+  });
+
   it('what is not supported is refused by name', () => {
     const run = (decl: string, stmt: string) => () =>
       runOurs(`module tb; ${decl} reg [7:0] r; initial begin ${stmt} $finish; end endmodule`);
-    expect(run('reg [7:0] m [0:3];', 'r = m[1][3:0];')).toThrow(/select of a memory word.*m/);
-    expect(run('reg [7:0] m [0:3];', 'm[1][0] = 1;')).toThrow(/part of a memory word.*m/);
+    expect(run('reg [7:0] m [0:3];', "{r, m[1][0]} = 9'd0;")).toThrow(/part of a memory word.*m/);
     expect(run('reg [7:0] v;', 'r = v[7:4][1];')).toThrow(/too many selects on v/);
     expect(run('reg [7:0] v;', 'v[7:4][1] = 1;')).toThrow(/too many selects on v/);
     expect(run('reg [8:1] v;', 'r = v[1:4];')).toThrow(/reversed/);

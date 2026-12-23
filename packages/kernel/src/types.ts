@@ -47,6 +47,8 @@ export interface Signal {
    * xmask mirror word 0 */
   wide: Uint32Array | null;
   wideX: Uint32Array | null;
+  /** high-impedance plane for wide tristate nets/regs (allocated lazily) */
+  wideZ?: Uint32Array | null;
   /** wakeups registered by processes and continuous assigns */
   listeners: Listener[];
 }
@@ -170,6 +172,8 @@ export interface KernelApi {
   wr?: (cur: number, width: number, lo: number, w: number, v: number) => number;
   /** runtime $sformatf helper returning packed ASCII bytes and bit width */
   sformatf?: (args: (RtExpr | Str)[]) => { v: bigint; w: number };
+  /** runtime $random / $random(seed) helper returning a signed 32-bit integer */
+  random?: (seedSig?: string, seedVal?: number) => number;
   /** module-level variable/memory writes performed inside void/side-effecting functions */
   writeSig?: (name: string, val: bigint, x?: bigint) => void;
   writeSigSlice?: (name: string, lo: bigint, w: number, val: bigint, x?: bigint) => void;

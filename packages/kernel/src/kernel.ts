@@ -52,6 +52,7 @@ import {
   caseIsWide,
   caseMatchBig,
   evalBig,
+  evalZBig,
   hasWide,
   indexOf,
   insertPlanes,
@@ -102,6 +103,7 @@ export class Kernel {
   private monitors: { fmt: string; args: RtExpr[]; lastVals: DisplayArg[] | null }[] = [];
   private combLoopWarned = false;
   private unknownTasks = new Set<string>();
+  private rngSeed = 0;
   private ctx: EvalCtx;
   /** above zero while an expression is evaluated a second time (see evalWithZ) */
   private mutedFnTasks = 0;
@@ -128,6 +130,26 @@ export class Kernel {
       }
     }
     this.K.sformatf = (args) => this.strToPlanes(this.formatArgs(args));
+    this.K.random = (seedSig?: string, seedVal?: number) => {
+      if (this.mutedFnTasks) return 0;
+      const step = (s: number): number => {
+        const s0 = (s | 0) === 0 ? 259341593 : s | 0;
+        return (Math.imul(69069, s0) + 1) | 0;
+      };
+      if (seedSig !== undefined) {
+        const sig = this.S[seedSig];
+        if (sig) {
+          const next = step(sig.value);
+          this.writeSignal(sig, next >>> 0, 0);
+          return next;
+        }
+      }
+      if (seedVal !== undefined) {
+        return step(seedVal);
+      }
+      this.rngSeed = step(this.rngSeed);
+      return this.rngSeed;
+    };
     this.K.syscall = (name, args, fnCtx) => {
       // format with the function's own context, so its arguments and locals
       // are what the task prints
@@ -239,8 +261,19 @@ export class Kernel {
       // every whole-signal assign resolves through the z-aware path so high
       // impedance propagates through plain copies (e.g. port connections)
       if (sig.wide) {
-        if (drivers.length > 1 || drivers.some((a) => hasZLiteral(a.expr, true)))
-          throw new Error(`tristate drivers on wide signal ${sig.name} are not supported`);
+        if (
+          drivers.length > 1 ||
+          sig.dir === 'inout' ||
+          drivers.some((a) => hasZLiteral(a.expr, true))
+        ) {
+          const net = new WideTristateNet(this, sig, drivers.length);
+          drivers.forEach((a, i) => {
+            const proc = new WideTristateDriverProc(this, net, i, a.expr);
+            listenAssign(a, proc);
+          });
+          net.resolve();
+          continue;
+        }
         const a = drivers[0];
         const proc = new ContAssignProc(this, a.lv, a.expr);
         listenAssign(a, proc);
@@ -338,6 +371,16 @@ export class Kernel {
     }
   }
 
+  /** BigInt z-plane evaluation for wide (>32-bit) tristate drivers */
+  evalWithZBig(e: RtExpr, W?: number, S?: boolean): bigint {
+    this.mutedFnTasks++;
+    try {
+      return evalZBig(e, this.ctx, W, S);
+    } finally {
+      this.mutedFnTasks--;
+    }
+  }
+
   /** context of an assignment to `lv` (see the width calculus in eval.ts) */
   assignCtx(lv: RtLValue, expr: RtExpr): [number, boolean] {
     return assignCtx(lv, expr, this.ctx);
@@ -392,13 +435,14 @@ export class Kernel {
     // does, not only at initialization (F118)
     const x = sig.twoState ? 0 : rawX;
     const v = (value & m & ~rawX) >>> 0;
-    if (sig.value === v && sig.xmask === x) return;
+    if (sig.value === v && sig.xmask === x && sig.zmask === 0) return;
     const oldV = sig.value,
       oldU = sig.xmask | sig.zmask;
     sig.value = v;
     sig.xmask = x;
-    this.recordChange(sig.name, v, x | sig.zmask);
-    this.wake(sig, oldV, oldU, v, x | sig.zmask);
+    sig.zmask = 0;
+    this.recordChange(sig.name, v, x);
+    this.wake(sig, oldV, oldU, v, x);
   }
 
   /** tristate resolution result: value (x/z bits already 0) + xmask + zmask */
@@ -438,7 +482,8 @@ export class Kernel {
   /** whole write of a wide signal */
   private writePlanes(sig: Signal, r: VXB): void {
     const words = sig.wide!,
-      xs = sig.wideX!;
+      xs = sig.wideX!,
+      zs = sig.wideZ ?? null;
     const oldV = words[0] >>> 0,
       oldU = xs[0] >>> 0;
     const needWide = sig.listeners.some(
@@ -453,14 +498,55 @@ export class Kernel {
     for (let i = 0; i < words.length; i++) {
       const nv = low32(v),
         nx = low32(x);
-      if (words[i] !== nv || xs[i] !== nx) {
+      if (words[i] !== nv || xs[i] !== nx || (zs && zs[i] !== 0)) {
         words[i] = nv;
         xs[i] = nx;
+        if (zs) zs[i] = 0;
         changed = true;
       }
       v >>= 32n;
       x >>= 32n;
     }
+    sig.zmask = 0;
+    if (changed) this.wideChanged(sig, oldV, oldU, oldWide, oldWideX);
+  }
+
+  /** wide tristate resolution result: value (x/z bits already 0) + xmask + zmask */
+  writeWideResolved(sig: Signal, value: bigint, xmask: bigint, zmask: bigint): void {
+    const words = sig.wide!,
+      xs = sig.wideX!;
+    const zs = sig.wideZ ?? (sig.wideZ = new Uint32Array(words.length));
+    const oldV = words[0] >>> 0,
+      oldU = xs[0] >>> 0;
+    const needWide = sig.listeners.some(
+      (l) => (l.edge !== null || l.bit !== undefined) && (l.bit ?? 0) >= 32,
+    );
+    const oldWide = needWide ? words.slice() : null;
+    const oldWideX = needWide ? xs.slice() : null;
+    const m = maskB(sig.width);
+    const rawZ = zmask & m;
+    const rawX = xmask & m & ~rawZ;
+    const z = sig.twoState ? 0n : rawZ;
+    const x = sig.twoState ? 0n : rawX;
+    let v = value & ~rawZ & ~rawX & m;
+    let u = x | z;
+    let zp = z;
+    let changed = false;
+    for (let i = 0; i < words.length; i++) {
+      const nv = low32(v),
+        nu = low32(u),
+        nz = low32(zp);
+      if (words[i] !== nv || xs[i] !== nu || zs[i] !== nz) {
+        words[i] = nv;
+        xs[i] = nu;
+        zs[i] = nz;
+        changed = true;
+      }
+      v >>= 32n;
+      u >>= 32n;
+      zp >>= 32n;
+    }
+    sig.zmask = zs[0] >>> 0;
     if (changed) this.wideChanged(sig, oldV, oldU, oldWide, oldWideX);
   }
 
@@ -487,6 +573,30 @@ export class Kernel {
   /** evaluate an assignment's right side now and return the write */
   private prepare(lv: RtLValue, expr: RtExpr): (nba: boolean) => void {
     const [W, S] = this.assignCtx(lv, expr);
+    const wholeSig = !lv.parts && !lv.mem && !lv.sel ? this.S[lv.name] : undefined;
+    if (wholeSig && hasZLiteral(expr, true)) {
+      if (!wholeSig.wide && !this.isWide(expr, W)) {
+        const r = this.eval4(expr, W, S);
+        const z = this.evalWithZ(expr, W, S).z;
+        const x = (r.x & ~z) >>> 0;
+        return (nba) => {
+          const commit = () => this.writeResolved(wholeSig, r.v, x, z);
+          if (nba) this.nba.push(commit);
+          else commit();
+        };
+      }
+      const r = evalBig(expr, this.ctx, W, S);
+      const z = this.evalWithZBig(expr, W, S);
+      const x = r.x & ~z;
+      return (nba) => {
+        const commit = () =>
+          wholeSig.wide
+            ? this.writeWideResolved(wholeSig, r.v, x, z)
+            : this.writeResolved(wholeSig, low32(r.v), low32(x), low32(z));
+        if (nba) this.nba.push(commit);
+        else commit();
+      };
+    }
     if (!lv.parts && !this.isWide(expr, W)) {
       const r = this.eval4(expr, W, S);
       return (nba) => (nba ? this.scheduleNBA(lv, r.v, r.x) : this.writeLValue(lv, r.v, r.x));
@@ -1093,10 +1203,16 @@ export class Kernel {
         }
         return 'normal';
       }
-      case 'delay':
-        yield { kind: 'delay', ticks: s.n };
+      case 'delay': {
+        let ticks = s.n;
+        if (s.expr) {
+          const r = eval4(s.expr, this.ctx);
+          ticks = r.x !== 0 ? 0 : r.v >>> 0;
+        }
+        yield { kind: 'delay', ticks };
         if (s.stmt) return yield* this.exec(s.stmt);
         return 'normal';
+      }
       case 'event': {
         if (s.sens === '*') {
           const reads = s.stmt ? collectReads(s.stmt, this.design, new Set()) : new Set<string>();
@@ -1379,11 +1495,81 @@ class TristateNet {
     let z = full;
     for (const s of this.slots) {
       const drive = (~s.z & full) >>> 0;
-      value = ((value & ~drive) | (s.v & drive)) >>> 0;
-      x = ((x & ~drive) | (s.x & drive)) >>> 0;
+      const driven = (~z & full) >>> 0;
+      const both = (driven & drive) >>> 0;
+      const conflict = (both & ((value ^ s.v) | x | s.x)) >>> 0;
+      x = ((x & ~drive) | (s.x & drive) | conflict) >>> 0;
+      value = (((value & ~drive) | (s.v & drive)) & ~x) >>> 0;
       z = (z & s.z) >>> 0;
     }
     this.kernel.writeResolved(this.sig, value, x, z);
+  }
+}
+
+/** resolution state for a wide (>32-bit) net with tristate / multiple whole-signal drivers */
+class WideTristateNet {
+  slots: { v: bigint; x: bigint; z: bigint }[];
+
+  get sigName(): string {
+    return this.sig.name;
+  }
+
+  constructor(
+    private kernel: Kernel,
+    private sig: Signal,
+    nDrivers: number,
+  ) {
+    const full = maskB(sig.width);
+    this.slots = Array.from({ length: nDrivers }, () => ({ v: 0n, x: 0n, z: full }));
+  }
+
+  resolve(): void {
+    const full = maskB(this.sig.width);
+    let value = 0n;
+    let x = 0n;
+    let z = full;
+    for (const s of this.slots) {
+      const drive = ~s.z & full;
+      const driven = ~z & full;
+      const both = driven & drive;
+      const conflict = both & ((value ^ s.v) | x | s.x);
+      x = ((x & ~drive) | (s.x & drive) | conflict) & full;
+      value = ((value & ~drive) | (s.v & drive)) & ~x & full;
+      z = z & s.z & full;
+    }
+    this.kernel.writeWideResolved(this.sig, value, x, z);
+  }
+}
+
+class WideTristateDriverProc implements Wakeable {
+  queued = false;
+  private readonly cw: number;
+  private readonly cs: boolean;
+
+  constructor(
+    private kernel: Kernel,
+    private net: WideTristateNet,
+    private index: number,
+    private expr: RtExpr,
+  ) {
+    [this.cw, this.cs] = kernel.assignCtx({ name: net.sigName, sel: null }, expr);
+  }
+
+  run(): void {
+    const r = evalBig(
+      this.expr,
+      (this.kernel as unknown as { ctx: EvalCtx }).ctx,
+      this.cw,
+      this.cs,
+    );
+    const z = this.kernel.evalWithZBig(this.expr, this.cw, this.cs);
+    const x = r.x & ~z;
+    const slot = this.net.slots[this.index];
+    if (slot.v === r.v && slot.x === x && slot.z === z) return;
+    slot.v = r.v;
+    slot.x = x;
+    slot.z = z;
+    this.net.resolve();
   }
 }
 

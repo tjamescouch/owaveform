@@ -486,6 +486,8 @@ export interface CaseItem {
 export interface Delay {
   type: 'delay';
   n: number;
+  /** Optional delay expression from `#(expr)` or `#ident` (folded to `n` when constant). */
+  expr?: Expr;
   stmt: Stmt | null;
 }
 

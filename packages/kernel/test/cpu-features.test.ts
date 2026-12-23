@@ -4,6 +4,14 @@ import { describe, it, expect } from 'vitest';
 import { parse, preprocess } from '@owaveform/grammar';
 import { elaborate, simulate } from '../src/index.js';
 import type { SimOptions, SimResult } from '../src/index.js';
+import { hasIcarus, runIcarus, runOurs } from './icarus.js';
+
+const oracle = hasIcarus();
+function agreeIcarus(src: string, want: string[]): void {
+  expect(runOurs(src)).toEqual(want);
+  expect(runOurs(src, true)).toEqual(want);
+  if (oracle) expect(runIcarus(src)).toEqual(want);
+}
 
 function run(src: string, opts: SimOptions = {}): SimResult {
   return simulate(elaborate(parse(src)), { cycles: 32, resetCycles: 2, ...opts });
@@ -203,5 +211,93 @@ describe('preprocessor integration', () => {
     );
     const sim = run(pre.source);
     expect(sim.output).toEqual(['x=4']);
+  });
+});
+
+describe('Harvard-CPU extended features (06–10: caches, tournament BP, DMA)', () => {
+  it('supports 64-bit wide tristate buses and procedural reg z-drivers vs Icarus', () => {
+    agreeIcarus(
+      `module cache_drv(input en, input [63:0] line, inout [63:0] bus, output [63:0] seen);
+        assign seen = bus;
+        assign bus = en ? line : 64'hz;
+      endmodule
+      module dma_drv(input clk, input en, input [63:0] edata, output reg [63:0] data);
+        always @(posedge clk) begin
+          if (en) data <= edata;
+          else data <= 64'bz;
+        end
+      endmodule
+      module tb;
+        reg clk, c_en, d_en;
+        reg [63:0] cline, edata;
+        wire [63:0] bus, seen;
+        cache_drv uc(.en(c_en), .line(cline), .bus(bus), .seen(seen));
+        dma_drv ud(.clk(clk), .en(d_en), .edata(edata), .data(bus));
+        initial clk = 0;
+        always #5 clk = ~clk;
+        initial begin
+          c_en = 0; d_en = 0;
+          cline = 64'hDEADBEEF_CAFEBABE;
+          edata = 64'h11223344_55667788;
+          @(posedge clk); #1;
+          c_en = 1; #1 $display("cache=%h seen=%h", bus, seen);
+          c_en = 0; d_en = 1; @(posedge clk); #1 $display("dma=%h seen=%h", bus, seen);
+          d_en = 0; @(posedge clk); #1;
+          c_en = 1; #1 $display("cache2=%h", bus);
+          $finish;
+        end
+      endmodule`,
+      [
+        'cache=deadbeefcafebabe seen=deadbeefcafebabe',
+        'dma=1122334455667788 seen=1122334455667788',
+        'cache2=deadbeefcafebabe',
+      ],
+    );
+  });
+
+  it('supports parenthesized, parameter, and runtime delay expressions vs Icarus', () => {
+    agreeIcarus(
+      `module tb;
+        localparam P = 5;
+        integer d;
+        initial begin
+          #(P);
+          $display("t1=%0t", $time);
+          #(2 * P) $display("t2=%0t", $time);
+          #P $display("t3=%0t", $time);
+          d = 7;
+          #(d);
+          $display("t4=%0t", $time);
+          $finish;
+        end
+      endmodule`,
+      ['t1=5', 't2=15', 't3=20', 't4=27'],
+    );
+  });
+
+  it('supports $random and $random(seed) deterministically across compiled and interpreted modes', () => {
+    const src = `module tb;
+      reg [63:0] wide0, wide1;
+      integer s, r0, r1;
+      initial begin
+        wide0 = $random;
+        wide1 = $random;
+        s = 42;
+        r0 = $random(s);
+        r1 = $random(s);
+        $display("%h %h %0d %0d %0d", wide0, wide1, r0, r1, s);
+        $finish;
+      end
+    endmodule`;
+    const compiled = runOurs(src);
+    const interpreted = runOurs(src, true);
+    expect(compiled).toEqual(interpreted);
+    expect(compiled).toHaveLength(1);
+    const [w0, w1, r0, r1, sAfter] = compiled[0].split(' ');
+    expect(w0).toMatch(/^[0-9a-f]{16}$/);
+    expect(w1).toMatch(/^[0-9a-f]{16}$/);
+    expect(w0).not.toBe(w1);
+    expect(r0).not.toBe(r1);
+    expect(sAfter).toBe(r1);
   });
 });

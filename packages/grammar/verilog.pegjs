@@ -1345,9 +1345,14 @@ CaseItem
   / head:Expr tail:(_ "," _ Expr)* _ ":" _ s:Stmt
     { return { exprs: [head, ...tail.map(t => t[3])], body: s }; }
 
+DelayValue
+  = n:$[0-9]+ { return { n: parseInt(n, 10) }; }
+  / "(" _ e:Expr _ ")" { return { n: 0, expr: e }; }
+  / id:Ident { return { n: 0, expr: { type: "id", name: id } }; }
+
 DelayStmt
-  = "#" _ n:$[0-9]+ _ ";" { return { type: "delay", n: parseInt(n, 10), stmt: null }; }
-  / "#" _ n:$[0-9]+ _ s:Stmt { return { type: "delay", n: parseInt(n, 10), stmt: s }; }
+  = "#" _ v:DelayValue _ ";" { return { type: "delay", ...v, stmt: null }; }
+  / "#" _ v:DelayValue _ s:Stmt { return { type: "delay", ...v, stmt: s }; }
 
 SysTaskStmt
   = "$" name:$([a-zA-Z_][a-zA-Z0-9_$]*) _ args:SysArgs? _ ";"

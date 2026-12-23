@@ -19,6 +19,7 @@ import {
   maskOf,
   numSignExtends,
   resolvedCastInfo,
+  selBounds,
   selfSigned,
   selfWidth,
   type EvalCtx,
@@ -296,6 +297,23 @@ export function evalBig(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): VXB {
         const r = ctx.K.sformatf((e.args ?? []) as never);
         return extB({ v: r.v, x: 0n }, r.w, W, false);
       }
+      if (e.name === 'random' && ctx.K.random) {
+        const arg = e.args?.[0];
+        let val: number;
+        if (!arg) {
+          val = ctx.K.random();
+        } else if (arg.type === 'id' && ctx.L && arg.name in ctx.L) {
+          val = ctx.K.random(undefined, ctx.L[arg.name]);
+          ctx.L[arg.name] = val >>> 0;
+          if (ctx.LBIG && arg.name in ctx.LBIG) ctx.LBIG[arg.name] = BigInt(val >>> 0);
+          if (ctx.LVX && arg.name in ctx.LVX) ctx.LVX[arg.name] = { v: BigInt(val >>> 0), x: 0n };
+        } else if (arg.type === 'id' && ctx.S[arg.name]) {
+          val = ctx.K.random(arg.name);
+        } else {
+          val = ctx.K.random(undefined, low32(evalBig(arg, ctx, 32, true).v));
+        }
+        return extB({ v: BigInt(val >>> 0), x: 0n }, 32, W, sx);
+      }
       // Only `$time` is left for the narrow evaluator. Anything else it does
       // not know either, and with an operand wider than 32 bits (a string
       // literal, as in `$fopen("out.txt")`) it would hand the call straight
@@ -400,4 +418,97 @@ export function caseMatchBig(
 /** the 32-bit view of a wide result, for the number-typed evaluators */
 export function narrow(r: VXB, W: number): { v: number; x: number } {
   return { v: (low32(r.v) & maskOf(W)) >>> 0, x: (low32(r.x) & maskOf(W)) >>> 0 };
+}
+
+/**
+ * BigInt z-plane evaluation for wide (>32-bit) tristate drivers and procedural z writes.
+ * Mirrors `evalZ` in `eval.ts` for z-transparent shapes (literals, signals, selects,
+ * ternaries, concats/replications, casts, and $signed/$unsigned).
+ */
+export function evalZBig(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): bigint {
+  if (W === undefined) {
+    W = selfWidth(e, ctx);
+    S = selfSigned(e, ctx);
+  }
+  const sx = S === true;
+  const extZ = (z: bigint, fromW: number, signExt = sx): bigint => {
+    const m = maskB(W!);
+    if (fromW >= W!) return z & m;
+    const masked = z & maskB(fromW);
+    if (!signExt || fromW <= 0) return masked;
+    const sb = 1n << BigInt(fromW - 1);
+    return masked & sb ? masked | (m ^ maskB(fromW)) : masked;
+  };
+  switch (e.type) {
+    case 'num': {
+      const f = e.fill;
+      if (f) return f === 'z' ? maskB(W) : 0n;
+      const zw = e.wideZ ? wordsToBig(e.wideZ) : BigInt((e.zmask ?? 0) >>> 0);
+      return extZ(zw, e.width, numSignExtends(e, sx));
+    }
+    case 'id': {
+      if (ctx.L && e.name in ctx.L) return 0n;
+      const s = ctx.S[e.name];
+      if (!s) return 0n;
+      const zs = s.wide ? (s.wideZ ? wordsToBig(s.wideZ) : 0n) : BigInt(s.zmask >>> 0);
+      return extZ(zs, s.width);
+    }
+    case 'sel': {
+      const s = ctx.S[e.name];
+      if (!s) return 0n;
+      const zs = s.wide ? (s.wideZ ? wordsToBig(s.wideZ) : 0n) : BigInt(s.zmask >>> 0);
+      if (zs === 0n) return 0n;
+      const at = selBounds(e.sel as never, ctx);
+      if (!at) return 0n;
+      const [lo, sw] = at;
+      if (lo >= BigInt(s.width) || lo + BigInt(sw) <= 0n) return 0n;
+      const shifted = lo >= 0n ? zs >> lo : zs << -lo;
+      return extZ(shifted & maskB(sw), sw);
+    }
+    case 'cond': {
+      const c = evalBig(e.c, ctx);
+      const t = truthB(c);
+      if (t === true) return evalZBig(e.t, ctx, W, S);
+      if (t === false) return evalZBig(e.f, ctx, W, S);
+      return evalZBig(e.t, ctx, W, S) & evalZBig(e.f, ctx, W, S);
+    }
+    case 'concat': {
+      let z = 0n;
+      for (const p of e.parts) {
+        const pw = selfWidth(p, ctx);
+        const pz = evalZBig(p, ctx, pw, false) & maskB(pw);
+        z = (z << BigInt(pw)) | pz;
+      }
+      return z & maskB(W);
+    }
+    case 'repl': {
+      const count = constPos(e.count);
+      let unit = 0n;
+      let unitW = 0;
+      for (const p of e.parts) {
+        const pw = selfWidth(p, ctx);
+        const pz = evalZBig(p, ctx, pw, false) & maskB(pw);
+        unit = (unit << BigInt(pw)) | pz;
+        unitW += pw;
+      }
+      let z = 0n;
+      for (let i = 0; i < count; i++) z = (z << BigInt(unitW)) | unit;
+      return z & maskB(W);
+    }
+    case 'cast': {
+      const info = resolvedCastInfo(e, ctx);
+      if (info.twoState) return 0n;
+      const inner = evalZBig(e.expr, ctx, info.tw, info.outS);
+      return extZ(inner, info.tw, info.outS && sx);
+    }
+    case 'sys':
+      if ((e.name === 'signed' || e.name === 'unsigned') && e.args?.length === 1) {
+        const c = exprSysCastSize(e.name, e.args[0], ctx);
+        const inner = evalZBig(e.args[0], ctx, c.castW, c.innerS);
+        return extZ(inner, c.castW, c.outS && sx);
+      }
+      return 0n;
+    default:
+      return 0n;
+  }
 }

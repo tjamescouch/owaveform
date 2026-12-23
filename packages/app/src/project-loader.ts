@@ -156,7 +156,39 @@ export function buildLoadedProject(
     const orderedSourceFiles = orderFilesByPackages(sourceFiles, files);
     const tbs = allModules.filter((m) => detectedTbs.has(m));
     const nonTbs = allModules.filter((m) => !detectedTbs.has(m));
-    const top = nonTbs[0] ?? tbs[0] ?? 'top';
+    // Prefer an uninstantiated top-level module over alphabetical leaf modules
+    // (e.g. pick `cpu` over `ALU`), breaking ties by number of instantiated
+    // submodules so the richest hierarchy root wins (e.g. `cpu` over standalone
+    // peripherals like `DMA` / `external_device`).
+    const instantiated = new Set<string>();
+    const childCount = new Map<string, number>();
+    if (nonTbs.length > 1) {
+      const modBodyRe = /\bmodule\s+([a-zA-Z_][a-zA-Z0-9_$]*)\b[\s\S]*?\bendmodule\b/g;
+      for (const f of orderedSourceFiles) {
+        const clean = stripComments(files.get(f) ?? '');
+        let mm: RegExpExecArray | null;
+        while ((mm = modBodyRe.exec(clean)) !== null) {
+          const owner = mm[1];
+          const body = mm[0];
+          let count = childCount.get(owner) ?? 0;
+          for (const cand of nonTbs) {
+            if (cand === owner) continue;
+            const instRe = new RegExp(
+              `\\b${cand.replace(/\$/g, '\\$')}\\s+(?:#\\s*\\([^)]*\\)\\s*)?[a-zA-Z_][a-zA-Z0-9_$]*\\s*\\(`,
+            );
+            if (instRe.test(body)) {
+              instantiated.add(cand);
+              count++;
+            }
+          }
+          childCount.set(owner, count);
+        }
+      }
+    }
+    const uninstantiatedNonTbs = nonTbs.filter((m) => !instantiated.has(m));
+    const topCandidates = uninstantiatedNonTbs.length ? uninstantiatedNonTbs : nonTbs;
+    topCandidates.sort((a, b) => (childCount.get(b) ?? 0) - (childCount.get(a) ?? 0));
+    const top = topCandidates[0] ?? tbs[0] ?? 'top';
     manifest = {
       version: 1,
       owaveform: OWAVEFORM_VERSION,
