@@ -90,6 +90,14 @@
     for (let i = 0; i < n; i++) out.push(Number((v >> BigInt(32 * i)) & 0xffffffffn));
     return out;
   }
+  // A call's arguments as written: each by position or by name, any left out.
+  function callArgs(raw) {
+    const out = { args: raw.map(a => (a && a.expr) || { type: "num", width: 1, value: 0 }) };
+    if (raw.some(a => !a || !a.expr)) out.omitted = raw.map(a => !a || !a.expr);
+    if (raw.some(a => a && a.name !== null)) out.argNames = raw.map(a => (a ? a.name : null));
+    return out;
+  }
+
   function decimalNum(digits) {
     const clean = digits.replace(/_/g, "");
     const big = BigInt(clean);
@@ -1266,6 +1274,7 @@ VoidCastStmt
           ...(e.path ? { path: e.path } : {}),
           args: e.args,
           ...(e.omitted ? { omitted: e.omitted } : {}),
+          ...(e.argNames ? { argNames: e.argNames } : {}),
           voidCast: true,
           loc: location()
         };
@@ -1285,6 +1294,7 @@ TaskCallStmt
         ...(h.path ? { path: h.path } : {}),
         args: cal ? cal.args : [],
         ...(cal && cal.omitted ? { omitted: cal.omitted } : {}),
+        ...(cal && cal.argNames ? { argNames: cal.argNames } : {}),
         loc: location()
       }; }
   / h:HierChain _ ";"
@@ -1459,7 +1469,8 @@ Primary
           name: h.name,
           ...(h.path ? { path: h.path } : {}),
           args: cal ? cal.args : [],
-          ...(cal && cal.omitted ? { omitted: cal.omitted } : {})
+          ...(cal && cal.omitted ? { omitted: cal.omitted } : {}),
+          ...(cal && cal.argNames ? { argNames: cal.argNames } : {})
         };
       }
       if (!h.sels.length) return { type: "id", name: h.name, ...p };
@@ -1496,17 +1507,15 @@ HierStep
     { return { name, sels: sels.map(s => s[1]) }; }
 
 CallArgList
-  = head:Expr? tail:(_ "," _ Expr?)+
-    { const raw = [head, ...tail.map(t => t[3])];
-      if (raw.some(a => a === null)) {
-        return {
-          args: raw.map(a => a || { type: "num", width: 1, value: 0 }),
-          omitted: raw.map(a => a === null)
-        };
-      }
-      return { args: raw }; }
-  / e:Expr
-    { return { args: [e] }; }
+  = head:CallArg? tail:(_ "," _ CallArg?)+
+    { return callArgs([head, ...tail.map(t => t[3])]); }
+  / a:CallArg
+    { return callArgs([a]); }
+
+// An argument by position, or by name: `.b(20)`, and `.b()` to leave it out.
+CallArg
+  = "." _ n:Ident _ "(" _ e:Expr? _ ")" { return { name: n, expr: e }; }
+  / e:Expr { return { name: null, expr: e }; }
 
 ExprList
   = head:Expr tail:(_ "," _ Expr)* { return [head, ...tail.map(t => t[3])]; }

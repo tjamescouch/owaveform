@@ -59,6 +59,7 @@ import type {
   Signal,
 } from './types.js';
 import {
+  BIT_VECTOR_FNS,
   builtinTypeInfo,
   constPosition,
   constToNum,
@@ -66,11 +67,11 @@ import {
   evalConstant,
   intKindProps,
   isPure2StateConst,
-  lowerConstPackedPattern,
-  BIT_VECTOR_FNS,
   keyedArrayItems,
+  lowerConstPackedPattern,
   lowerPackedPatternAST,
   maskConst,
+  orderCallArgs,
   resolveCastTargetInEnv,
   resolveKindAndRange,
   resolveTypeSpecInEnv,
@@ -80,8 +81,8 @@ import {
   strToNum,
   substConstExpr,
   substConstTypeSpec,
-  type ConstEnv,
   type Constant,
+  type ConstEnv,
   type DimBounds,
   type ParamEntry,
   type ResolvedDimsInfo,
@@ -3441,15 +3442,20 @@ function elaboratePass2(
         if (fn.isVoid) {
           throw new Error(`void function '${e.name}' cannot be used in an expression`);
         }
-        if (e.args.length > fn.inputs.length) {
+        const call = orderCallArgs(
+          `function ${e.name}`,
+          fn.inputs.map((inp) => inp.name),
+          e,
+        );
+        if (call.args.length > fn.inputs.length) {
           throw new Error(
-            `function ${e.name} expects at most ${fn.inputs.length} arguments, got ${e.args.length}`,
+            `function ${e.name} expects at most ${fn.inputs.length} arguments, got ${call.args.length}`,
           );
         }
         const filledArgs: Expr[] = [];
         for (let i = 0; i < fn.inputs.length; i++) {
           const inp = fn.inputs[i];
-          const omitted = i >= e.args.length || !!e.omitted?.[i];
+          const omitted = i >= call.args.length || !!call.omitted?.[i];
           if (omitted) {
             if (!inp.defaultExpr) {
               throw new Error(
@@ -3461,7 +3467,7 @@ function elaboratePass2(
             filledArgs.push(
               cloneExprIn(
                 curScope,
-                e.args[i],
+                call.args[i],
                 locals,
                 inp.typeInfo as ResolvedTypeInfo | undefined,
               ) as Expr,
@@ -4370,15 +4376,20 @@ function elaboratePass2(
         if (routine.kind === 'fn') {
           const fn = out.functions.get(routine.flat);
           if (!fn) throw new Error('unknown function: ' + s.name);
-          if (s.args.length > fn.inputs.length) {
+          const call = orderCallArgs(
+            `function ${s.name}`,
+            fn.inputs.map((inp) => inp.name),
+            s,
+          );
+          if (call.args.length > fn.inputs.length) {
             throw new Error(
-              `function ${s.name} expects at most ${fn.inputs.length} arguments, got ${s.args.length}`,
+              `function ${s.name} expects at most ${fn.inputs.length} arguments, got ${call.args.length}`,
             );
           }
           const filledArgs: Expr[] = [];
           for (let i = 0; i < fn.inputs.length; i++) {
             const inp = fn.inputs[i];
-            const omitted = i >= s.args.length || !!s.omitted?.[i];
+            const omitted = i >= call.args.length || !!call.omitted?.[i];
             if (omitted) {
               if (!inp.defaultExpr) {
                 throw new Error(
@@ -4390,7 +4401,7 @@ function elaboratePass2(
               filledArgs.push(
                 cloneExprIn(
                   curScope,
-                  s.args[i],
+                  call.args[i],
                   locals,
                   inp.typeInfo as ResolvedTypeInfo | undefined,
                 ) as Expr,
@@ -4414,16 +4425,21 @@ function elaboratePass2(
         }
         const task = out.tasks?.get(routine.flat);
         if (!task) throw new Error('unknown task: ' + s.name);
-        if (s.args.length > task.ports.length) {
+        const call = orderCallArgs(
+          `task ${s.name}`,
+          task.ports.map((p) => p.name ?? ''),
+          s,
+        );
+        if (call.args.length > task.ports.length) {
           throw new Error(
-            `task ${s.name} expects ${task.ports.length} arguments, got ${s.args.length}`,
+            `task ${s.name} expects ${task.ports.length} arguments, got ${call.args.length}`,
           );
         }
         const args: Expr[] = [];
         const outLvs: (RtLValue | null)[] = [];
         for (let i = 0; i < task.ports.length; i++) {
           const p = task.ports[i];
-          const omitted = i >= s.args.length || !!s.omitted?.[i];
+          const omitted = i >= call.args.length || !!call.omitted?.[i];
           if (omitted) {
             if (p.dir === 'input' && p.defaultExpr) {
               args.push(cloneRtExpr(p.defaultExpr) as Expr);
@@ -4434,7 +4450,7 @@ function elaboratePass2(
               `task ${s.name} expects ${task.ports.length} arguments, got ${s.args.length}`,
             );
           }
-          const a = s.args[i];
+          const a = call.args[i];
           if (p.dir === 'input') {
             args.push(
               cloneExprIn(curScope, a, locals, p.typeInfo as ResolvedTypeInfo | undefined) as Expr,
