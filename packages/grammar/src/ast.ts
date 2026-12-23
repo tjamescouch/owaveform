@@ -6,7 +6,7 @@ export interface Loc {
   end: { offset: number; line: number; column: number };
 }
 
-export type TopItem = Module | PackageDecl | ImportDecl;
+export type TopItem = Module | PackageDecl | PackageItem;
 
 export interface Design {
   type: 'design';

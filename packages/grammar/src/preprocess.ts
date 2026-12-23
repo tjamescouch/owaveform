@@ -591,7 +591,7 @@ function preprocessInternal(
   const cond: { active: boolean; taken: boolean }[] = [];
   const emitting = () => cond.every((c) => c.active);
 
-  const substitute = (line: string, depth = 0, startInBlock = false): string => {
+  const substitute = (line: string, depth = 0, startInBlock = false, lineNum = 1): string => {
     if (depth > MAX_MACRO_DEPTH) {
       warnings.push('maximum macro expansion depth exceeded');
       return line;
@@ -649,6 +649,16 @@ function preprocessInternal(
       }
       if (ch === '`') {
         const m = /^`([a-zA-Z_][a-zA-Z0-9_$]*)/.exec(line.slice(i));
+        if (m && m[1] === '__FILE__') {
+          res += JSON.stringify(file);
+          i += m[0].length;
+          continue;
+        }
+        if (m && m[1] === '__LINE__') {
+          res += String(lineNum);
+          i += m[0].length;
+          continue;
+        }
         if (m && defines.has(m[1])) {
           const macroName = m[1];
           const rawDef = defines.get(macroName)!;
@@ -688,12 +698,12 @@ function preprocessInternal(
               }
             }
             const instantiated = instantiateFnBody(fnDef.body, bindings);
-            res += substitute(instantiated, depth + 1);
+            res += substitute(instantiated, depth + 1, false, lineNum);
             i = parsed.endIdx;
             continue;
           }
           // Object-like macro: rescan substituted text
-          res += substitute(rawDef, depth + 1);
+          res += substitute(rawDef, depth + 1, false, lineNum);
           i += m[0].length;
           continue;
         }
@@ -868,7 +878,7 @@ function preprocessInternal(
 
     const startInBlock = blockComment;
     blockComment = scanBlockCommentState(combinedLine, startInBlock);
-    const expanded = substitute(combinedLine, 0, startInBlock);
+    const expanded = substitute(combinedLine, 0, startInBlock, lineNum);
     const totalLines = extraLines + 1;
     if (extraLines === 0 && !expanded.includes('\n')) {
       out.push(expanded);

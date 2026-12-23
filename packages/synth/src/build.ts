@@ -2052,6 +2052,8 @@ function execEdge(b: Builder, proc: ProcDef): void {
       return;
     }
     if (lv.mem) {
+      if (lv.memSlice)
+        throw new SynthError(`memory subfield write to '${lv.name}' is not synthesizable`);
       if (!lv.sel || lv.sel.type !== 'bit')
         throw new SynthError(`memory write to '${lv.name}' without a word index`);
       b.memWrites.push({

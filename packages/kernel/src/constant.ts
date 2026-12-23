@@ -1311,7 +1311,14 @@ function sizeConstUncached(e: Expr, mode: ConstMode, env: ConstEnv): ConstSize {
     }
     case 'concat': {
       let w = 0;
-      for (const p of e.parts) w += sizeConst(p, SIZED, env).width;
+      for (const p of e.parts) {
+        if (p.type === 'repl') {
+          const countC = evalConstant(p.count, env);
+          const n = countC.signed ? Number(constSignedValue(countC)) : Number(countC.bits);
+          if (n === 0) continue;
+        }
+        w += sizeConst(p, SIZED, env).width;
+      }
       return { width: checkWidth(w, 'concatenation'), signed: false, mode };
     }
     case 'repl': {
@@ -1665,6 +1672,11 @@ export function evalInContext(e: Expr, W: number, S: boolean, env: ConstEnv): bi
     case 'concat': {
       let out = 0n;
       for (const p of e.parts) {
+        if (p.type === 'repl') {
+          const countC = evalConstant(p.count, env);
+          const n = countC.signed ? Number(constSignedValue(countC)) : Number(countC.bits);
+          if (n === 0) continue;
+        }
         const sub = evalConstant(p, env);
         out = (out << BigInt(sub.width)) | (sub.bits & maskConst(sub.width));
       }
@@ -2447,7 +2459,7 @@ export function evalFoldedLosslessDisplay(
   if (folded.type === 'num' && folded.fromConst) {
     return evalDisplayConstant(folded);
   }
-  if (!hasLossless) return null;
+  if (!hasLossless && !carriesLosslessValue(folded, new Map())) return null;
   const raw = evalInContext(folded, w, signed, new Map());
   const fit = signed
     ? Math.min(w, minSignedBits(BigInt.asIntN(w, raw)))

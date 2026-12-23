@@ -59,6 +59,7 @@ import {
   isTrue,
   low32,
   maskB,
+  readMem,
   signalPlanes,
   type VXB,
 } from './wide.js';
@@ -175,6 +176,10 @@ export class Kernel {
       const mem = this.M[name];
       if (mem) this.writeMemory(mem, idx, val);
     };
+    this.K.writeMemSlice = (name, idx, lsb, w, val) => {
+      const mem = this.M[name];
+      if (mem) this.writeMemorySlice(mem, idx, lsb, w, val);
+    };
     this.ctx = { S: this.S, M: this.M, K: this.K, design };
     this.K.fnNeeds4 = computeFnNeeds4(design);
     for (const [n, fn] of design.functions) {
@@ -250,6 +255,7 @@ export class Kernel {
           collectReads(sel.lsb!, design, reads);
         } else collectReads(sel.base!, design, reads);
       }
+      if (lv.memSlice) collectReads(lv.memSlice.lsb, design, reads);
     };
     const listenAssign = (a: (typeof design.assigns)[number], proc: Wakeable) => {
       const reads = collectReads(a.expr, design, new Set());
@@ -632,6 +638,14 @@ export class Kernel {
       const mem = this.M[lv.name];
       const idx = this.index((lv.sel as { idx: RtExpr }).idx);
       if (idx === null) return;
+      if (lv.memSlice) {
+        const lsb = indexOf(lv.memSlice.lsb, this.ctx);
+        if (lsb === null) return;
+        const w = lv.memSlice.width;
+        const val = r.v & ~r.x;
+        commit(() => this.writeMemorySlice(mem, idx, lsb, w, val));
+        return;
+      }
       commit(() => this.writeMemory(mem, idx, r.v & ~r.x)); // memories stay 2-state
       return;
     }
@@ -727,6 +741,14 @@ export class Kernel {
     for (const l of mem.listeners) if (l.edge === null) this.enqueue(l.wake);
   }
 
+  writeMemorySlice(mem: Memory, idx: number, lsb: bigint, width: number, value: bigint): void {
+    const i = idx - mem.base;
+    if (i < 0 || i >= mem.size) return;
+    const cur = readMem(mem, BigInt(idx));
+    const next = insertPlanes({ v: cur, x: 0n }, mem.width, lsb, width, { v: value, x: 0n }).v;
+    this.writeMemory(mem, idx, next);
+  }
+
   writeLValue(lv: RtLValue, value: number, xmask = 0): void {
     if (lv.parts) {
       this.writeBig(lv, { v: BigInt(value >>> 0), x: BigInt(xmask >>> 0) }, false);
@@ -736,6 +758,12 @@ export class Kernel {
       const mem = this.M[lv.name];
       const idx = this.index((lv.sel as { idx: RtExpr }).idx);
       if (idx === null) return;
+      if (lv.memSlice) {
+        const lsb = indexOf(lv.memSlice.lsb, this.ctx);
+        if (lsb === null) return;
+        this.writeMemorySlice(mem, idx, lsb, lv.memSlice.width, BigInt((value & ~xmask) >>> 0));
+        return;
+      }
       this.writeMemory(mem, idx, value); // memories stay 2-state: x folds to 0
       return;
     }
@@ -800,6 +828,14 @@ export class Kernel {
       const mem = this.M[lv.name];
       const idx = this.index((lv.sel as { idx: RtExpr }).idx);
       if (idx === null) return;
+      if (lv.memSlice) {
+        const lsb = indexOf(lv.memSlice.lsb, this.ctx);
+        if (lsb === null) return;
+        const w = lv.memSlice.width;
+        const val = BigInt((value & ~xmask) >>> 0);
+        this.nba.push(() => this.writeMemorySlice(mem, idx, lsb, w, val));
+        return;
+      }
       this.nba.push(() => this.writeMemory(mem, idx, value));
       return;
     }

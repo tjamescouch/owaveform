@@ -369,6 +369,7 @@ function fnAssignSrc(lv: RtLValue, expr: RtExpr, sc: CompileScope): string {
   const name = lv.name;
   if (!(sc.locals && name in sc.locals)) {
     if (lv.mem) {
+      if (lv.memSlice) throw new Error('not compilable: memory slice write in function');
       const mw = sc.design.memories.get(name)?.width ?? 32;
       if (mw > 32) throw new Error('not compilable: wide memory write in function');
       const idxExpr = (lv.sel as SelLike).idx;
