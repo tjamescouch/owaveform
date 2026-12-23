@@ -118,4 +118,18 @@ describe('preprocessor', () => {
     expect(ast.modules[1].name).toBe('after_m');
     expect(ast.modules[1].loc?.start.line).toBe(18);
   });
+
+  it('expands predefined `__FILE__ and `__LINE__ macros including inside macro bodies', () => {
+    const src = [
+      '`define LOC(tag) $display("%s:%s:%0d", tag, `__FILE__, `__LINE__)',
+      'module m;',
+      '  initial begin',
+      '    `LOC("hi");',
+      '  end',
+      'endmodule',
+    ].join('\n');
+    const r = preprocess(src, { file: 'gpu/assert.sv' });
+    expect(r.warnings).toEqual([]);
+    expect(r.source).toContain('$display("%s:%s:%0d", "hi", "gpu/assert.sv", 4)');
+  });
 });

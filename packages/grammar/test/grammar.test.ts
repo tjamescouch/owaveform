@@ -409,3 +409,32 @@ describe('grammar performance (F48)', () => {
     expect(d).toBeTruthy();
   });
 });
+
+describe('$unit top-level declarations and implicit-direction task/function ports', () => {
+  it('parses file-scope parameter, typedef, and function before modules', () => {
+    const d = parse(`
+      parameter W = 16;
+      typedef logic [W-1:0] word_t;
+      function automatic word_t inc(word_t x);
+        return x + 1;
+      endfunction
+      module m(input word_t a, output word_t y);
+        assign y = inc(a);
+      endmodule
+    `);
+    expect(d.topItems?.length).toBe(4);
+    expect(d.modules.map((m) => m.name)).toEqual(['m']);
+  });
+
+  it('parses implicit-direction ranged ports in tasks and functions', () => {
+    const m = wrap(`
+      task check([7:0] a, signed [7:0] b);
+        $display("%0d %0d", a, b);
+      endtask
+      function [7:0] add8([7:0] x, [7:0] y);
+        add8 = x + y;
+      endfunction
+    `);
+    expect(m.items.length).toBe(2);
+  });
+});

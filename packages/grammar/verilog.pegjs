@@ -185,7 +185,7 @@ Start
 TopItem
   = Module
   / PackageDecl
-  / ImportDecl
+  / PackageItem
 
 EndLabel
   = _ ":" _ name:Ident { return name; }
@@ -906,6 +906,13 @@ FuncPortItem
     { const s = resolveSigned(sgn && sgn[0], false);
       const pr = packRangeProps(ranges);
       return { hasInput: true, name, signed: s, ...pr, dataType: { t: "net", kind, signed: s, ...pr }, ...(dflt ? { defaultExpr: dflt[3] } : {}) }; }
+  / sgn:Signing _ ranges:PackedRanges? _ name:Ident dflt:(_ "=" _ Expr)?
+    { const s = sgn === "signed";
+      const pr = packRangeProps(ranges);
+      return { hasInput: true, name, signed: s, ...pr, ...(pr.packedDims ? { dataType: { t: "net", kind: "logic", signed: s, ...pr } } : {}), ...(dflt ? { defaultExpr: dflt[3] } : {}) }; }
+  / ranges:PackedRanges _ name:Ident dflt:(_ "=" _ Expr)?
+    { const pr = packRangeProps(ranges);
+      return { hasInput: true, name, signed: false, ...pr, ...(pr.packedDims ? { dataType: { t: "net", kind: "logic", signed: false, ...pr } } : {}), ...(dflt ? { defaultExpr: dflt[3] } : {}) }; }
   / tname:TypeIdent _ ranges:PackedRanges _ name:Ident dflt:(_ "=" _ Expr)?
     { const pr = packRangeProps(ranges);
       return { hasInput: true, name, signed: false, ...pr, dataType: { t: "ref", name: tname, ...pr }, ...(dflt ? { defaultExpr: dflt[3] } : {}) }; }
@@ -1018,6 +1025,13 @@ TaskPortItem
     { const s = resolveSigned(sgn && sgn[0], false);
       const pr = packRangeProps(ranges);
       return { hasDir: true, dir: "input", name, signed: s, ...pr, dataType: { t: "net", kind, signed: s, ...pr }, ...(dflt ? { defaultExpr: dflt[3] } : {}) }; }
+  / sgn:Signing _ ranges:PackedRanges? _ name:Ident dflt:(_ "=" _ Expr)?
+    { const s = sgn === "signed";
+      const pr = packRangeProps(ranges);
+      return { hasDir: true, dir: "input", name, signed: s, ...pr, ...(pr.packedDims ? { dataType: { t: "net", kind: "logic", signed: s, ...pr } } : {}), ...(dflt ? { defaultExpr: dflt[3] } : {}) }; }
+  / ranges:PackedRanges _ name:Ident dflt:(_ "=" _ Expr)?
+    { const pr = packRangeProps(ranges);
+      return { hasDir: true, dir: "input", name, signed: false, ...pr, ...(pr.packedDims ? { dataType: { t: "net", kind: "logic", signed: false, ...pr } } : {}), ...(dflt ? { defaultExpr: dflt[3] } : {}) }; }
   / tname:TypeIdent _ ranges:PackedRanges _ name:Ident dflt:(_ "=" _ Expr)?
     { const pr = packRangeProps(ranges);
       return { hasDir: true, dir: "input", name, signed: false, ...pr, dataType: { t: "ref", name: tname, ...pr }, ...(dflt ? { defaultExpr: dflt[3] } : {}) }; }
