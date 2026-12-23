@@ -73,15 +73,23 @@ describe('review fixes F275 & F279', () => {
     });
   }
 
-  it('F275: genuine wide tristate drivers still reject with a clear error', () => {
+  it('F275: genuine wide tristate drivers resolve cleanly across >32-bit buses', () => {
     const src = `module top;
   logic en;
   logic [39:0] d;
   wire [39:0] y;
   assign y = en ? d : 40'bz;
+  initial begin
+    en = 0; d = 40'hAB_CDEF_1234;
+    #1 en = 1;
+    #1 $display("y=%h", y);
+    $finish;
+  end
 endmodule`;
-    expect(() => simulate(elaborate(parse(src)))).toThrow(
-      /tristate drivers on wide signal y are not supported/,
-    );
+    expect(runOurs(src, false)).toEqual(['y=abcdef1234']);
+    expect(runOurs(src, true)).toEqual(['y=abcdef1234']);
+    if (hasIcarus()) {
+      expect(runIcarus(src, '-g2012')).toEqual(['y=abcdef1234']);
+    }
   });
 });

@@ -194,7 +194,7 @@ export function exprSigned(
     case 'call':
       return !!ctx.design.functions.get(e.name)?.signed;
     case 'sys':
-      if (e.name === 'signed' || e.name === 'clog2') return true;
+      if (e.name === 'signed' || e.name === 'clog2' || e.name === 'random') return true;
       if (e.name === 'unsigned') return false;
       return false;
     default:
@@ -421,7 +421,7 @@ function exprSizeUncached(e: RtExpr, mode: ConstMode, ctx: WidthCtx): ConstSize 
         const nextMode = c.lossless ? (Math.max(mode, LOSSLESS) as ConstMode) : mode;
         return { width: c.castW, signed: c.outS, mode: nextMode };
       }
-      if (e.name === 'clog2') {
+      if (e.name === 'clog2' || e.name === 'random') {
         return { width: 32, signed: true, mode };
       }
       if (e.name === 'sformatf') {
@@ -1027,6 +1027,22 @@ export function evalExpr(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): numb
       if (e.name === 'sformatf' && ctx.K.sformatf) {
         const r = ctx.K.sformatf((e.args ?? []) as never);
         return ext(low32(r.v), Math.min(r.w, 32), W, false);
+      }
+      if (e.name === 'random' && ctx.K.random) {
+        const arg = e.args?.[0];
+        let val: number;
+        if (!arg) {
+          val = ctx.K.random();
+        } else if (arg.type === 'id' && ctx.L && arg.name in ctx.L) {
+          val = ctx.K.random(undefined, ctx.L[arg.name]);
+          ctx.L[arg.name] = val >>> 0;
+          if (ctx.LBIG && arg.name in ctx.LBIG) ctx.LBIG[arg.name] = BigInt(val >>> 0);
+        } else if (arg.type === 'id' && ctx.S[arg.name]) {
+          val = ctx.K.random(arg.name);
+        } else {
+          val = ctx.K.random(undefined, evalExpr(arg, ctx, 32, true));
+        }
+        return ext(val >>> 0, 32, W, sx);
       }
       if (e.name === 'time') return ctx.K.time >>> 0;
       throw new Error('unsupported system function: $' + e.name);
@@ -2242,6 +2258,23 @@ export function eval4(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): VX {
       if (e.name === 'sformatf' && ctx.K.sformatf) {
         const r = ctx.K.sformatf((e.args ?? []) as never);
         return ext4({ v: low32(r.v), x: 0 }, Math.min(r.w, 32), W, false);
+      }
+      if (e.name === 'random' && ctx.K.random) {
+        const arg = e.args?.[0];
+        let val: number;
+        if (!arg) {
+          val = ctx.K.random();
+        } else if (arg.type === 'id' && ctx.L && arg.name in ctx.L) {
+          val = ctx.K.random(undefined, ctx.L[arg.name]);
+          ctx.L[arg.name] = val >>> 0;
+          if (ctx.LBIG && arg.name in ctx.LBIG) ctx.LBIG[arg.name] = BigInt(val >>> 0);
+          if (ctx.LVX && arg.name in ctx.LVX) ctx.LVX[arg.name] = { v: BigInt(val >>> 0), x: 0n };
+        } else if (arg.type === 'id' && ctx.S[arg.name]) {
+          val = ctx.K.random(arg.name);
+        } else {
+          val = ctx.K.random(undefined, eval4(arg, ctx, 32, true).v);
+        }
+        return ext4({ v: val >>> 0, x: 0 }, 32, W, sx);
       }
       return { v: evalExpr(e, ctx), x: 0 };
   }

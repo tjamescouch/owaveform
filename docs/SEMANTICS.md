@@ -116,8 +116,10 @@ documented here. The seed differential corpus lives in
 
 - Time wheel + delta cycles with a simplified stratified queue: **active region →
   NBA region → next delta**. No inactive (`#0`) or monitor regions.
-- Behavioral processes are single-threaded: a process suspended at a `#n` delay
-  ignores its sensitivity triggers until it completes (LRM-conformant).
+- Behavioral processes are single-threaded: a process suspended at a `#n`, `#(expr)`,
+  or `#param` delay control ignores its sensitivity triggers until it completes
+  (LRM-conformant). Constant `#(expr)` / `#param` delays fold at elaboration;
+  runtime expressions evaluate as unsigned ticks (`x` yields `0`).
 - Edge detection watches bit 0 of a whole-signal sensitivity item (`@(posedge clk)`)
   or the constant bit-select named in `@(posedge count[3])` / `@(negedge s[0])`,
   over the {0, 1, x} lattice (z counts as x): posedge = 0→1, 0→x, x→1; negedge
@@ -368,11 +370,22 @@ What still rejects at HEAD:
   delays (`a = #5 b`), `defparam`.
 - `inout` ports must connect to plain signal identifiers (aliased to one net);
   slices and expressions on `inout` connections are rejected.
-- Selecting bits from a plain 1D-vector memory word (`m[i][3:0]`, read or
-  written) is refused by name: read the word into a signal, then select
-  (member/element projections on unpacked arrays of packed `struct`/`union` or
-  multi-dimensional packed elements are lowered cleanly). Two selects on a 1D
-  vector (`v[7:4][1]`) and part-selects with reversed bounds are refused.
+- **Tristate resolution**: continuous `assign` drivers on nets up to 1024 bits
+  (including `inout` ports and wide `>32`-bit buses) and procedural whole-signal
+  assignments carrying `z` literals (`reg <= 64'bz`) preserve a `z` plane and
+  resolve per bit (`z` floats, opposing `0`/`1` resolves to `x`).
+- **`$random` / `$random(seed)`**: deterministic 32-bit signed Marsaglia LCG
+  (`s = 69069 * (s == 0 ? 259341593 : s) + 1`, updating a signal/local `seed`
+  argument in place), identical across compiled and interpreted modes. Its
+  exact sequence differs from Icarus Verilog's floating-point `rtl_dist_uniform`
+  scaling.
+- **Bit/part-selects on memory words**: constant and dynamic bit-selects,
+  part-selects (`[msb:lsb]`), and indexed part-selects (`[base +: w]` /
+  `[base -: w]`) are supported on 1D and 2D memory words for both reads and
+  standalone writes (with X dynamic offsets acting as a no-op on writes);
+  partial memory-word slices inside LHS concatenations (`{a, m[i][0]}`) remain
+  refused. Two selects on a 1D vector (`v[7:4][1]`) and part-selects with
+  reversed bounds are refused.
 - Part-select widths (`+:` / `-:`) and `part` `[msb:lsb]` bounds must be constant
   after parameter folding.
 - Mixed edge and level sensitivity (`@(posedge clk or a)`) is rejected.

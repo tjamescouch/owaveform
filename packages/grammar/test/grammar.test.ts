@@ -241,11 +241,47 @@ describe('grammar Phase 1: initial, delays, system tasks', () => {
     expect(blk.stmts[3] as SysCall).toMatchObject({ type: 'syscall', name: 'finish' });
   });
 
-  it('parses $display with strings and $time in expressions', () => {
+  it('parses parenthesized and parameter delay expressions', () => {
+    const m = wrap(`localparam D = 10;
+      initial begin
+        #(10);
+        #(2 * D) clk = 1;
+        #D clk = 0;
+        $finish;
+      end`);
+    const init = m.items[1] as Initial;
+    const blk = init.body as Block;
+    expect(blk.stmts[0] as Delay).toMatchObject({
+      type: 'delay',
+      expr: { type: 'num', value: 10 },
+      stmt: null,
+    });
+    expect(blk.stmts[1] as Delay).toMatchObject({
+      type: 'delay',
+      expr: { type: 'bin', op: '*' },
+      stmt: { type: 'ba' },
+    });
+    expect(blk.stmts[2] as Delay).toMatchObject({
+      type: 'delay',
+      expr: { type: 'id', name: 'D' },
+      stmt: { type: 'ba' },
+    });
+  });
+
+  it('parses $display with strings and $time/$random in expressions', () => {
     const m = wrap(`initial begin
+      x = $random;
+      y = $random(seed);
       $display("count=%d at %t", count, $time);
     end`);
-    const call = ((m.items[0] as Initial).body as Block).stmts[0] as SysCall;
+    const blk = (m.items[0] as Initial).body as Block;
+    expect((blk.stmts[0] as { expr: unknown }).expr).toMatchObject({ type: 'sys', name: 'random' });
+    expect((blk.stmts[1] as { expr: unknown }).expr).toMatchObject({
+      type: 'sys',
+      name: 'random',
+      args: [{ type: 'id', name: 'seed' }],
+    });
+    const call = blk.stmts[2] as SysCall;
     expect(call.name).toBe('display');
     expect(call.args[0]).toMatchObject({ type: 'str', value: 'count=%d at %t' });
     expect(call.args[2]).toMatchObject({ type: 'sys', name: 'time' });

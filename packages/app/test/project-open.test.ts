@@ -366,4 +366,32 @@ endpackage : z_pkg
     expect(document.getElementById('status')!.className).toBe('ok');
     expect(hooks.__owaveformGetLastSim().output).toEqual(['sv_y=29']);
   });
+
+  it('picks the uninstantiated top-level module over alphabetical leaf modules in plain folders', () => {
+    const hooks = window as any;
+    const cpuPlainFolder: Record<string, string> = {
+      'ALU.v': `module ALU(input [7:0] a, input [7:0] b, output [7:0] y);
+  assign y = a + b;
+endmodule
+`,
+      'DMA.v': `module DMA(input clk, output reg br);
+  always @(posedge clk) br <= 0;
+endmodule
+`,
+      'RF.v': `module RF(input clk, output [7:0] q);
+  assign q = 8'd5;
+endmodule
+`,
+      'cpu.v': `module cpu(input clk, output [7:0] out);
+  wire [7:0] r;
+  RF rf(.clk(clk), .q(r));
+  ALU alu(.a(r), .b(8'd3), .y(out));
+endmodule
+`,
+    };
+    hooks.__owaveformOpenProjectFiles(cpuPlainFolder, 'cpu-plain');
+    expect(document.getElementById('status')!.className).toBe('ok');
+    const rootSel = document.getElementById('projectRoot') as HTMLSelectElement;
+    expect(rootSel.value).toBe('cpu');
+  });
 });

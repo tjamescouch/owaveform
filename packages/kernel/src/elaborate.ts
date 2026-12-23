@@ -3073,6 +3073,19 @@ function elaboratePass2(
     return items;
   }
 
+  function memWordTypeInfo(flat: string, typeInfo?: ResolvedTypeInfo): ResolvedTypeInfo {
+    if (typeInfo) return typeInfo;
+    const mem = out.memories.get(flat);
+    const width = mem?.width ?? 32;
+    return {
+      width,
+      lsb: 0,
+      signed: mem?.signed ?? false,
+      twoState: false,
+      dims: [{ left: width - 1, right: 0 }],
+    };
+  }
+
   function extractMemWordSubfield(wordExpr: RtExpr, wordW: number, proj: PackedProjection): RtExpr {
     const sliceW = proj.resultType.width;
     let base: Expr = { type: 'sys', name: 'unsigned', args: [wordExpr as Expr] };
@@ -3080,6 +3093,7 @@ function elaboratePass2(
       if (proj.constOffset < 0 || proj.constOffset >= wordW) {
         return constToNum({
           bits: 0n,
+          ...(proj.resultType.twoState ? {} : { xbits: maskConst(sliceW) }),
           width: sliceW,
           signed: proj.resultType.signed,
           sized: true,
@@ -3112,12 +3126,15 @@ function elaboratePass2(
     rhsExpr: RtExpr,
   ): RtExpr {
     const sliceW = proj.resultType.width;
-    const offExpr = buildOffsetExpr(proj.constOffset, proj.dynOffsets);
     const oldUnsigned: Expr = {
       type: 'sys',
       name: 'unsigned',
       args: [{ type: 'memread', name: memFlat, idx: cloneRtExpr(idxExpr) } as unknown as Expr],
     };
+    if (proj.dynOffsets.length === 0 && (proj.constOffset < 0 || proj.constOffset >= wordW)) {
+      return scrub(oldUnsigned);
+    }
+    const offExpr = buildOffsetExpr(proj.constOffset, proj.dynOffsets);
     const maskOnes = constToNum({
       bits: maskConst(sliceW),
       width: wordW,
@@ -3161,12 +3178,28 @@ function elaboratePass2(
       isConstNode(offExpr) && constPos(offExpr) === 0
         ? widenedVal
         : { type: 'bin', op: '<<', l: widenedVal, r: cloneRtExpr(offExpr) as Expr };
-    return scrub({
+    const merged: Expr = {
       type: 'bin',
       op: '|',
       l: cleared,
       r: shiftedVal,
-    });
+    };
+    if (proj.dynOffsets.length > 0) {
+      const x1 = constToNum({ bits: 0n, xbits: 1n, width: 1, signed: false, sized: true });
+      const offUnknown: Expr = {
+        type: 'bin',
+        op: '===',
+        l: { type: 'un', op: '^', e: cloneRtExpr(offExpr) as Expr },
+        r: x1,
+      };
+      return scrub({
+        type: 'cond',
+        c: offUnknown,
+        t: cloneRtExpr(oldUnsigned) as Expr,
+        f: merged,
+      });
+    }
+    return scrub(merged);
   }
 
   function cloneRefReadIn(curScope: LexScope, ref: RefLike, locals?: Locals): RtExpr {
@@ -3242,13 +3275,9 @@ function elaboratePass2(
       const idx2d = mem2dIndex(curScope, base, [ops[0].sel, ops[1].sel], locals, ref.name);
       const wordRead: RtExpr = { type: 'memread', name: base.flat, idx: idx2d };
       if (ops.length === 2) return wordRead;
-      if (isPlain1DType(base.typeInfo)) {
-        throw new Error(
-          `select of a memory word is not supported: ${ref.name} (read the word into a signal first)`,
-        );
-      }
-      const proj = projectPackedOps(curScope, base.typeInfo!, ops.slice(2), ref.name, locals);
-      const wordW = out.memories.get(base.flat)?.width ?? base.typeInfo!.width;
+      const wordType = memWordTypeInfo(base.flat, base.typeInfo);
+      const proj = projectPackedOps(curScope, wordType, ops.slice(2), ref.name, locals);
+      const wordW = out.memories.get(base.flat)?.width ?? wordType.width;
       return extractMemWordSubfield(wordRead, wordW, proj);
     }
 
@@ -3265,13 +3294,9 @@ function elaboratePass2(
         idx: cloneExprIn(curScope, ops[0].sel.idx, locals),
       };
       if (ops.length === 1) return wordRead;
-      if (isPlain1DType(base.typeInfo)) {
-        throw new Error(
-          `select of a memory word is not supported: ${ref.name} (read the word into a signal first)`,
-        );
-      }
-      const proj = projectPackedOps(curScope, base.typeInfo!, ops.slice(1), ref.name, locals);
-      const wordW = out.memories.get(base.flat)?.width ?? base.typeInfo!.width;
+      const wordType = memWordTypeInfo(base.flat, base.typeInfo);
+      const proj = projectPackedOps(curScope, wordType, ops.slice(1), ref.name, locals);
+      const wordW = out.memories.get(base.flat)?.width ?? wordType.width;
       return extractMemWordSubfield(wordRead, wordW, proj);
     }
 
@@ -3531,11 +3556,12 @@ function elaboratePass2(
       if (ops.length === 2) {
         return { lv: wordLv, targetType: base.typeInfo };
       }
-      if (!allowMemSubfield || isPlain1DType(base.typeInfo)) {
+      if (!allowMemSubfield) {
         throw new Error(`writing part of a memory word is not supported: ${lv.name}`);
       }
-      const proj = projectPackedOps(curScope, base.typeInfo!, ops.slice(2), lv.name, locals);
-      const wordW = out.memories.get(base.flat)?.width ?? base.typeInfo!.width;
+      const wordType = memWordTypeInfo(base.flat, base.typeInfo);
+      const proj = projectPackedOps(curScope, wordType, ops.slice(2), lv.name, locals);
+      const wordW = out.memories.get(base.flat)?.width ?? wordType.width;
       return {
         lv: wordLv,
         targetType: proj.resultType,
@@ -3556,11 +3582,12 @@ function elaboratePass2(
       if (ops.length === 1) {
         return { lv: wordLv, targetType: base.typeInfo };
       }
-      if (!allowMemSubfield || isPlain1DType(base.typeInfo)) {
+      if (!allowMemSubfield) {
         throw new Error(`writing part of a memory word is not supported: ${lv.name}`);
       }
-      const proj = projectPackedOps(curScope, base.typeInfo!, ops.slice(1), lv.name, locals);
-      const wordW = out.memories.get(base.flat)?.width ?? base.typeInfo!.width;
+      const wordType = memWordTypeInfo(base.flat, base.typeInfo);
+      const proj = projectPackedOps(curScope, wordType, ops.slice(1), lv.name, locals);
+      const wordW = out.memories.get(base.flat)?.width ?? wordType.width;
       return {
         lv: wordLv,
         targetType: proj.resultType,
@@ -4433,13 +4460,30 @@ function elaboratePass2(
           outLvs: (RtLValue | null)[];
         };
       }
-      case 'delay':
-        return {
-          ...s,
-          stmt: s.stmt
-            ? cloneStmtIn(curScope, s.stmt, locals, activeFn, loopDepth, routineKind)
-            : null,
-        };
+      case 'delay': {
+        const stmt = s.stmt
+          ? cloneStmtIn(curScope, s.stmt, locals, activeFn, loopDepth, routineKind)
+          : null;
+        if (s.expr) {
+          let folded: number | null = null;
+          try {
+            const v = constAt(curScope, s.expr);
+            if (Number.isFinite(v)) folded = Math.max(0, Math.trunc(v));
+          } catch {
+            folded = null;
+          }
+          if (folded !== null) {
+            return { type: 'delay', n: folded, stmt };
+          }
+          return {
+            type: 'delay',
+            n: 0,
+            expr: cloneExprIn(curScope, s.expr, locals) as Expr,
+            stmt,
+          };
+        }
+        return { ...s, stmt };
+      }
       case 'syscall':
         return {
           ...s,
@@ -4494,7 +4538,7 @@ function elaboratePass2(
     if (!st) return false;
     switch (st.type) {
       case 'delay':
-        return st.n > 0 || hasNonzeroDelay(st.stmt, seenTasks);
+        return st.n > 0 || !!st.expr || hasNonzeroDelay(st.stmt, seenTasks);
       case 'event':
       case 'wait':
         return true;
@@ -4927,6 +4971,7 @@ export function collectReads(
         return;
       }
       case 'delay':
+        if (s.expr) walkExpr(s.expr, locals);
         walkStmt(s.stmt, locals);
         return;
       case 'syscall':

@@ -284,6 +284,20 @@ function exprSrc(e: RtExpr, sc: CompileScope, W?: number, S?: boolean): string {
         const inner = `(((_v)=>{_v>>>=0;return _v<=1?0:32-Math.clz32((_v-1)>>>0);})(${exprSrc(e.args[0], sc)}))`;
         return `(${extSrc(inner, 32, W, sx)})`;
       }
+      if (e.name === 'random') {
+        const arg = e.args?.[0];
+        let call: string;
+        if (!arg) {
+          call = '(K.random() >>> 0)';
+        } else if (arg.type === 'id' && sc.locals && arg.name in sc.locals) {
+          call = `((${arg.name} = K.random(undefined, ${arg.name}) >>> 0))`;
+        } else if (arg.type === 'id' && sc.design.signals.has(arg.name)) {
+          call = `(K.random(${JSON.stringify(arg.name)}) >>> 0)`;
+        } else {
+          call = `(K.random(undefined, ${exprSrc(arg, sc, 32, true)}) >>> 0)`;
+        }
+        return `(${extSrc(call, 32, W, sx)})`;
+      }
       if (e.name === 'time') return `(K.time >>> 0)`;
       throw new Error('unsupported system function: $' + e.name);
   }
