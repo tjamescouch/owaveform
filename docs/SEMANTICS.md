@@ -332,6 +332,16 @@ references (including indexed generate scopes) are supported.
   `unique`/`priority` in front is accepted and not checked. Not read: `$` as a
   bound, an array as a member of the set, and `casez`/`casex ... inside`. Icarus
   13.0 reads neither form; they are tested against their written-out spelling.
+- **Function `output` and `inout` arguments** (IEEE 1800-2017 13.4): a
+  function with one is kept as a static task, and a value it returns leaves
+  through one more output, written after the others. So it is called as a
+  statement (`sq(3, r);`) or as the whole right-hand side of a blocking
+  assignment (`d = divmod(17, 5, rem);`). Refused, with the function named: a
+  call inside a larger expression (`1 + f(a, r)`, a condition, a
+  non-blocking or continuous assignment), a call that drops the returned
+  value, and `function automatic`. The old port style (`output o;` in the
+  body) does not parse. Icarus 13.0 refuses these functions outright, so the
+  tests hold them to the same program written as tasks.
 - **System tasks inside a function**: the ones that print (`$display`,
   `$write`, `$info`, `$warning`, `$error`) run, and format the function's
   arguments and locals. A function that prints is interpreted, not compiled.

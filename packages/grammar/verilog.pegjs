@@ -54,6 +54,51 @@
       stmts
     };
   }
+  // A function with an output or inout argument (IEEE 1800-2017 13.4) is kept
+  // as a task, which already writes its outputs back. A value it returns goes
+  // out through one more output, named after the function, so `f = e` in the
+  // body is unchanged and `return e` becomes `f = e; return`.
+  function outputFunction(name, auto, ret, ports, decls, stmts, endLbl, loc) {
+    const returning = (s) => {
+      if (!s || typeof s !== "object") return s;
+      if (Array.isArray(s)) return s.map(returning);
+      if (s.type === "return" && s.expr) {
+        return { type: "block", stmts: [
+          { type: "ba", lv: { name, sel: null }, expr: s.expr, loc: s.loc },
+          { type: "return", expr: null, loc: s.loc }
+        ] };
+      }
+      const out = {};
+      for (const k of Object.keys(s)) {
+        out[k] = k === "stmts" || k === "stmt" || k === "then" || k === "else" || k === "body" || k === "items" || k === "dflt"
+          ? returning(s[k]) : s[k];
+      }
+      return out;
+    };
+    const all = ports.slice();
+    if (!ret.isVoid) {
+      all.push({
+        dir: "output",
+        name,
+        range: ret.range,
+        ...(ret.signed ? { signed: true } : {}),
+        ...(ret.retType ? { dataType: ret.retType } : {})
+      });
+      stmts = stmts.map(returning);
+    }
+    return {
+      type: "task",
+      name,
+      ...(auto ? { automatic: true } : {}),
+      ports: all,
+      decls,
+      body: stmts.length === 1 ? stmts[0] : { type: "block", stmts },
+      fromFunction: true,
+      ...(ret.isVoid ? {} : { result: name }),
+      ...(endLbl ? { endLabel: endLbl } : {}),
+      loc
+    };
+  }
   function hierRef(head, tail) {
     if (tail.length === 0) return { name: head.name, sels: head.sels };
     const all = [head, ...tail.map(t => t[3])];
@@ -802,7 +847,10 @@ SensItem
       return { edge: null, sig: h.name, ...(h.path ? { path: h.path } : {}), ...(h.sels.length === 1 ? { bit: h.sels[0].idx } : {}) }; }
 
 FunctionDecl
-  = FUNCTION _ auto:("automatic" !IdChar __)? ret:FuncRet _ name:Ident _ "(" _ ports:FuncPortList? _ ")" _ ";" _ decls:(BlockLocalItem _)* stmts:(Stmt _)* ENDFUNCTION endLbl:EndLabel?
+  = FUNCTION _ auto:("automatic" !IdChar __)? ret:FuncRet _ name:Ident _ "(" _ ports:TaskPortList _ ")" &{ return ports.some(p => p.dir !== "input"); } _ ";" _ decls:(BlockLocalItem _)* stmts:(Stmt _)* ENDFUNCTION endLbl:EndLabel?
+    { if (endLbl && endLbl !== name) error(`endfunction label '${endLbl}' does not match function '${name}'`);
+      return outputFunction(name, !!auto, ret, ports, decls.map(d => d[0]), stmts.map(s => s[0]), endLbl, location()); }
+  / FUNCTION _ auto:("automatic" !IdChar __)? ret:FuncRet _ name:Ident _ "(" _ ports:FuncPortList? _ ")" _ ";" _ decls:(BlockLocalItem _)* stmts:(Stmt _)* ENDFUNCTION endLbl:EndLabel?
     { if (endLbl && endLbl !== name) error(`endfunction label '${endLbl}' does not match function '${name}'`);
       const ds = decls.map(d => d[0]);
       const ss = stmts.map(s => s[0]);
