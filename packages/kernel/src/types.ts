@@ -127,6 +127,10 @@ export interface RtTask {
     defaultExpr?: RtExpr;
   }[];
   body: RtStmt;
+  /** A function with output arguments, kept as a task. */
+  fromFunction?: boolean;
+  /** Its output port that carries the value it returns, if it returns one. */
+  result?: string;
 }
 
 export interface ContAssign {

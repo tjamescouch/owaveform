@@ -310,6 +310,10 @@ export interface TaskDecl {
   ports: TaskPort[];
   decls: BlockDeclItem[];
   body: Stmt;
+  /** Written as a `function` with an output or inout argument, and kept as a task. */
+  fromFunction?: boolean;
+  /** For such a function that returns a value: the output port that carries it. */
+  result?: string;
   endLabel?: string | null;
   loc: Loc;
 }

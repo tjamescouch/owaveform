@@ -35,7 +35,7 @@ test, as `CLAUDE.md` requires.
 | types                   |  21 |      38 |       |       |
 | expressions             |  11 |       8 |       |       |
 | statements              |   9 |       8 |       |       |
-| functions and tasks     |  11 |       9 |       |       |
+| functions and tasks     |  13 |       7 |       |       |
 | processes and timing    |   8 |      17 |       |       |
 | hierarchy               |  14 |      17 |       |       |
 | nets                    |   2 |      13 |     6 |       |
@@ -44,7 +44,7 @@ test, as `CLAUDE.md` requires.
 | system tasks            |   9 |       8 |     3 |     3 |
 | preprocessor            |   2 |       4 |       |       |
 | whole design (RTL FIFO) |   1 |         |       |       |
-| **total**               |  88 |     138 |     9 |     3 |
+| **total**               |  90 |     136 |     9 |     3 |
 
 What works is the synthesizable core: `logic` and the 2-state integers, `enum`,
 `typedef`, packed structs and unions, packed and unpacked arrays, casts, `==?`,
@@ -73,7 +73,7 @@ One pull request each; the probe names are the ones in `probes.txt`.
 | 10  | `inside`, `case ... inside`                                                          | `inside`, `set-membership-case`                                                                                       |
 | 11  | `unique if`, `priority if`                                                           | `unique-if`, `priority-if`                                                                                            |
 | 12  | declarations outside a module (`typedef`, functions at file scope)                   | `compilation-unit-scope`, `struct-port`                                                                               |
-| 13  | function `output` arguments (named arguments: done)                                  | `function-output-arg`, `function-void-output`                                                                         |
+| 13  | function `output` arguments in `automatic` functions or inside an expression         | `function-output-arg`, `function-void-output`                                                                         |
 | 14  | a select of a memory word (`m[2][3:0]`), whole-array copy and slices                 | `memory-word-bit-select`, `memory-word-part-select`, `array-copy-compare`, `array-slice`                              |
 | 15  | `` `ifdef `` in the middle of a line                                                 | `ifdef-inline`, `macros`                                                                                              |
 | 16  | `interface`, `modport`                                                               | `interface-basic`, `interface-modport`, `interface-task`                                                              |

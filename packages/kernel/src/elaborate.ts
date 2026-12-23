@@ -1872,7 +1872,11 @@ function elaborateItemsPass1(
 
       case 'task': {
         if (item.automatic) {
-          throw new Error('automatic task is not supported: ' + item.name);
+          throw new Error(
+            item.fromFunction
+              ? `an automatic function with an output argument is not supported: ${item.name} (a static one is)`
+              : 'automatic task is not supported: ' + item.name,
+          );
         }
         const flat = flatName(scope.path, item.name);
         scope.names.set(item.name, { kind: 'task', flat });
@@ -1926,6 +1930,8 @@ function elaborateItemsPass1(
           name: item.name,
           ports,
           body: { type: 'block', stmts: [] },
+          ...(item.fromFunction ? { fromFunction: true } : {}),
+          ...(item.result ? { result: item.result } : {}),
         };
         out.tasks!.set(flat, task);
         scope.actions.push({ kind: 'taskDefaults', task });
@@ -2552,6 +2558,40 @@ function elaboratePass2(
       return { name: '', sel: null, parts };
     }
     return null;
+  };
+
+  /** The inverse of exprToLValue, for a target handed to a task as an output. */
+  const lvalueToExpr = (lv: LValue): Expr => {
+    if (lv.parts) return { type: 'concat', parts: lv.parts.map(lvalueToExpr) };
+    const at = {
+      name: lv.name,
+      ...(lv.path ? { path: lv.path } : {}),
+      ...(lv.steps ? { steps: lv.steps } : {}),
+    };
+    if (!lv.sel && !lv.sels?.length) return { type: 'id', ...at } as Expr;
+    return {
+      type: 'sel',
+      ...at,
+      sel: lv.sel,
+      ...(lv.sels ? { sels: lv.sels } : {}),
+    } as Expr;
+  };
+
+  /**
+   * The task a call names, when that task is a function with output arguments
+   * that returns a value (kept as a task: see outputFunction in the grammar).
+   */
+  const valueTaskOf = (
+    curScope: LexScope,
+    ref: { name: string; path?: HierSeg[] },
+  ): RtTask | null => {
+    try {
+      const r = resolveRoutine(curScope, ref);
+      const task = r.kind === 'task' ? out.tasks?.get(r.flat) : undefined;
+      return task?.result ? task : null;
+    } catch {
+      return null;
+    }
   };
 
   const widthCtxFor = (locals?: Locals) => ({
@@ -3558,6 +3598,12 @@ function elaboratePass2(
         return { type: 'concat', parts };
       }
       case 'call': {
+        if (valueTaskOf(curScope, e)) {
+          throw new Error(
+            `function '${e.name}' has an output argument: it may be called only as ` +
+              `the whole right-hand side of a blocking assignment, \`x = ${e.name}(...);\``,
+          );
+        }
         const fnEnt = resolveFn(curScope, e);
         const fn = out.functions.get(fnEnt.flat);
         if (!fn) throw new Error('unknown function: ' + e.name);
@@ -4583,14 +4629,27 @@ function elaboratePass2(
         }
         const task = out.tasks?.get(routine.flat);
         if (!task) throw new Error('unknown task: ' + s.name);
+        const taskWord = task.fromFunction ? 'function' : 'task';
         const call = orderCallArgs(
-          `task ${s.name}`,
+          `${taskWord} ${s.name}`,
           task.ports.map((p) => p.name ?? ''),
           s,
         );
+        if (task.result) {
+          const at = task.ports.findIndex((p) => p.name === task.result);
+          if (at >= call.args.length || call.omitted?.[at]) {
+            throw errWithLoc(
+              `function '${s.name}' has an output argument and returns a value: ` +
+                `assign it, \`x = ${s.name}(...);\`. A call that drops the value is not supported`,
+              s.loc,
+            );
+          }
+        }
+        // a function's own count leaves out the output that carries its value
+        const shown = task.result ? 1 : 0;
         if (call.args.length > task.ports.length) {
           throw new Error(
-            `task ${s.name} expects ${task.ports.length} arguments, got ${call.args.length}`,
+            `${taskWord} ${s.name} expects ${task.ports.length - shown} arguments, got ${call.args.length - shown}`,
           );
         }
         const args: Expr[] = [];
@@ -4605,7 +4664,7 @@ function elaboratePass2(
               continue;
             }
             throw new Error(
-              `task ${s.name} expects ${task.ports.length} arguments, got ${s.args.length}`,
+              `${taskWord} ${s.name} expects ${task.ports.length - shown} arguments, got ${s.args.length - shown}`,
             );
           }
           const a = call.args[i];
@@ -4679,6 +4738,31 @@ function elaboratePass2(
         };
       case 'nba':
       case 'ba': {
+        if (s.type === 'ba' && s.expr.type === 'call' && !s.compoundOp) {
+          // `x = f(a, y)` where f has an output argument: f is kept as a
+          // task, and x is handed to the output that carries its value
+          const call = s.expr;
+          const vt = valueTaskOf(curScope, call);
+          if (vt) {
+            const names = call.argNames ?? call.args.map(() => null);
+            return cloneStmtIn(
+              curScope,
+              {
+                type: 'taskcall',
+                name: call.name,
+                ...(call.path ? { path: call.path } : {}),
+                args: [...call.args, lvalueToExpr(s.lv)],
+                ...(call.omitted ? { omitted: [...call.omitted, false] } : {}),
+                argNames: [...names, vt.result!],
+                loc: s.loc,
+              },
+              locals,
+              activeFn,
+              loopDepth,
+              routineKind,
+            );
+          }
+        }
         const unpackedStmt = tryExpandUnpackedPatternAssign(
           curScope,
           s.type,
