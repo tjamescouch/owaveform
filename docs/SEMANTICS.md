@@ -31,8 +31,8 @@ documented here. The seed differential corpus lives in
   in exhaustive 1–4 bit and boundary/random 31–33 bit parity with `eval.ts` and
   `compile.ts` (`packages/kernel/test/ops.test.ts`).
 - **Deliberate 2-state islands** (D13 stage C / `F273`): memories remain
-  2-state (uninitialized words read 0; an x-valued write stores the value
-  plane). Pure self-contained function calls with all-definite arguments take
+  2-state (uninitialized words read 0; whole-word and bit/part-slice writes
+  fold x/z to 0 before storing or merging into the word). Pure self-contained function calls with all-definite arguments take
   a 2-state fast path; `void` functions, functions that read or write
   module/package variables or memories, functions declaring 4-state locals or
   x/z literals, and any function call passed an unknown (`x`/`z`) argument
@@ -126,7 +126,19 @@ documented here. The seed differential corpus lives in
   mirrored (LRM Table 44).
 - `always @(*)` infers its sensitivity from the statically collected read set,
   including signals read inside called functions and memory words (whole-memory
-  sensitivity, not per-word).
+  sensitivity, not per-word; function-local static arrays are excluded from
+  callers' read sets).
+- **Deviation (`always @(*)` definite-assignment exclusion):** variables
+  unconditionally assigned as a whole before being read in an `always @(*)`
+  block (such as `for (i = 0; ...)` loop indices shared across multiple
+  `always @(*)` blocks in the same module, or local scratch `reg`s assigned
+  before use) are excluded from the inferred sensitivity list, following
+  `always_comb` (IEEE 1800-2017 §9.2.2.2) and Icarus's loop-index handling
+  rather than the literal IEEE 1364-2005 §9.7.5 rule. Note that when multiple
+  independent `always @(*)` blocks in the same module share and write a
+  module-level loop index in the same delta cycle, the final value of that
+  index depends on active-region scheduling order (FIFO here vs. LIFO in
+  Icarus, both legal under IEEE 1364 §11.4.1).
 - **Deviation (F41):** an `always @(*)` that reads nothing (`always @(*) z = 4'd3;`)
   runs once at time 0 here, so `z` is 3. Icarus never triggers such a block (and
   warns), leaving `z` at x. The constant-block reading is kept on purpose: it is

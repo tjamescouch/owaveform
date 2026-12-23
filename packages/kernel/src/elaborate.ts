@@ -390,10 +390,27 @@ function createScope(
 }
 
 function snapshotUnitScope(unit: LexScope): LexScope | null {
-  if (unit.explicitImports.size === 0 && unit.wildcardImports.length === 0) return null;
-  const snap = createScope('unit', '', null, undefined, unit.packages);
+  if (
+    unit.explicitImports.size === 0 &&
+    unit.wildcardImports.length === 0 &&
+    unit.params.size === 0 &&
+    unit.typedefs.size === 0 &&
+    unit.names.size === 0 &&
+    unit.constFns.size === 0
+  ) {
+    return null;
+  }
+  const snap = createScope('unit', unit.path, null, undefined, unit.packages);
   for (const [k, v] of unit.explicitImports) snap.explicitImports.set(k, v);
   snap.wildcardImports.push(...unit.wildcardImports);
+  for (const [k, v] of unit.params) snap.params.set(k, v);
+  for (const [k, v] of unit.constFns) snap.constFns.set(k, v);
+  for (const [k, v] of unit.typedefs) snap.typedefs.set(k, v);
+  for (const [k, v] of unit.types) snap.types.set(k, v);
+  for (const [k, v] of unit.dims) snap.dims.set(k, v);
+  for (const [k, v] of unit.lsb) snap.lsb.set(k, v);
+  for (const [k, v] of unit.ranged) snap.ranged.set(k, v);
+  for (const [k, v] of unit.names) snap.names.set(k, v);
   return snap;
 }
 
@@ -497,7 +514,7 @@ export function elaborate(ast: AstDesign, topName?: string): Design {
   const procBlockScopes: ProcBlockScopes = new WeakMap();
   const packages = new Map<string, LexScope>();
   const modUnitScopes = new Map<Module, LexScope | null>();
-  const runningUnit = createScope('unit', '', null, undefined, packages);
+  const runningUnit = createScope('unit', '$unit', null, undefined, packages);
   const topItems: TopItem[] = ast.topItems ?? ast.modules;
 
   for (const ti of topItems) {
@@ -526,8 +543,20 @@ export function elaborate(ast: AstDesign, topName?: string): Design {
         packages,
         modUnitScopes,
       );
-    } else {
+    } else if (ti.type === 'module') {
       modUnitScopes.set(ti, snapshotUnitScope(runningUnit));
+    } else {
+      elaborateItemsPass1(
+        [ti],
+        runningUnit,
+        modules,
+        out,
+        new Set(),
+        procBlockScopes,
+        false,
+        packages,
+        modUnitScopes,
+      );
     }
   }
 
@@ -545,11 +574,13 @@ export function elaborate(ast: AstDesign, topName?: string): Design {
     modUnitScopes,
   );
   // Pass 2a: elaborate default subroutine argument expressions in their declaring scopes.
+  elaboratePass2(runningUnit, rootScope, out, procBlockScopes, true);
   for (const pkgScope of packages.values()) {
     elaboratePass2(pkgScope, rootScope, out, procBlockScopes, true);
   }
   elaboratePass2(rootScope, rootScope, out, procBlockScopes, true);
   // Pass 2b: elaborate function bodies, initializers, assigns, processes, and connections.
+  elaboratePass2(runningUnit, rootScope, out, procBlockScopes, false);
   for (const pkgScope of packages.values()) {
     elaboratePass2(pkgScope, rootScope, out, procBlockScopes, false);
   }
@@ -3423,8 +3454,18 @@ function elaboratePass2(
           t: cloneExprIn(curScope, e.t, locals, expectedType) as Expr,
           f: cloneExprIn(curScope, e.f, locals, expectedType) as Expr,
         });
-      case 'concat':
-        return scrub({ ...e, parts: e.parts.map((p) => cloneExprIn(curScope, p, locals) as Expr) });
+      case 'concat': {
+        const parts: Expr[] = [];
+        for (const p of e.parts) {
+          if (p.type === 'repl') {
+            const count = constAt(curScope, p.count);
+            if (count === 0) continue;
+          }
+          parts.push(cloneExprIn(curScope, p, locals) as Expr);
+        }
+        if (parts.length === 0) throw new Error('concatenation has zero width');
+        return scrub({ ...e, parts });
+      }
       case 'repl': {
         const count = constAt(curScope, e.count);
         if (!Number.isInteger(count) || count < 1 || count > 1024)
@@ -3940,8 +3981,40 @@ function elaboratePass2(
         d.names,
       );
       d.names.forEach((n, idx) => {
-        if (d.dims?.[idx] || d.mdims?.[idx]) {
+        const mdim = d.mdims?.[idx];
+        if (mdim && mdim.length > 1) {
           throw new Error(`unpacked array '${n}' inside function is not supported`);
+        }
+        const dim = d.dims?.[idx] ?? mdim?.[0];
+        if (dim) {
+          if (fn.automatic) {
+            throw new Error(`unpacked array '${n}' inside automatic function is not supported`);
+          }
+          const a = constAt(fnBlkScope, dim.msb);
+          const b = constAt(fnBlkScope, dim.lsb);
+          const base = Math.min(a, b);
+          const size = Math.abs(a - b) + 1;
+          let memFlat = `${fn.name}.${n}$${++counter}`;
+          while (out.memories.has(memFlat) || out.signals.has(memFlat)) {
+            memFlat = `${fn.name}.${n}$${++counter}`;
+          }
+          const stride = Math.ceil(info.width / 32);
+          out.memories.set(memFlat, {
+            name: memFlat,
+            width: info.width,
+            size,
+            base,
+            signed: info.signed,
+            stride,
+            data: new Uint32Array(size * stride),
+            listeners: [],
+          });
+          fnBlkScope.names.set(n, { kind: 'mem', flat: memFlat, left: a, right: b });
+          fnBlkScope.types.set(n, info.typeInfo);
+          fnBlkScope.dims.set(n, { dims: [{ left: a, right: b }, ...info.dims], unpacked: 1 });
+          if (!fn.localMems) fn.localMems = [];
+          fn.localMems.push(memFlat);
+          return;
         }
         const taken = new Set<string>([
           fn.name,
@@ -4099,9 +4172,13 @@ function elaboratePass2(
     const clonedRhs = cloneExprIn(curScope, expr, locals, elv.targetType) as Expr;
     if (elv.memSubfield) {
       const m = elv.memSubfield;
+      const offExpr = buildOffsetExpr(m.proj.constOffset, m.proj.dynOffsets);
       return {
-        lv: elv.lv,
-        expr: buildMemSubfieldRmwExpr(m.memFlat, m.idxExpr, m.wordW, m.proj, clonedRhs) as Expr,
+        lv: {
+          ...elv.lv,
+          memSlice: { lsb: offExpr, width: m.proj.resultType.width },
+        },
+        expr: clonedRhs,
       };
     }
     return { lv: elv.lv, expr: clonedRhs };
@@ -4651,6 +4728,11 @@ function elaboratePass2(
             lv: { name: target.name, sel: target.sel },
             expr: { type: 'id', name: port.flat },
           });
+        } else if (target.type === 'memread') {
+          out.assigns.push({
+            lv: { name: target.name, sel: { type: 'bit', idx: target.idx as Expr }, mem: true },
+            expr: { type: 'id', name: port.flat },
+          });
         } else {
           throw new Error(`output port .${port.name} must connect to a signal`);
         }
@@ -4742,11 +4824,7 @@ function elaboratePass2(
         elaborateDeclInitInScope(scope, act);
         break;
       case 'assign': {
-        const elv = cloneLValueDetailed(scope, act.lv, undefined, false);
-        out.assigns.push({
-          lv: elv.lv,
-          expr: cloneExprIn(scope, act.expr, undefined, elv.targetType),
-        });
+        out.assigns.push(lowerAssignPair(scope, act.lv, act.expr));
         break;
       }
       case 'always': {
@@ -4819,6 +4897,9 @@ export function collectReads(
         walkExpr((sel as { base: RtExpr }).base, locals);
       }
     }
+    if (lv.memSlice) {
+      walkExpr(lv.memSlice.lsb, locals);
+    }
   };
   const walkExpr = (e: RtExpr | Expr | null | undefined, locals?: Set<string>): void => {
     if (!e || typeof e !== 'object') return;
@@ -4837,7 +4918,7 @@ export function collectReads(
         }
         return;
       case 'memread':
-        into.add(e.name);
+        if (!locals?.has(e.name) && !skip?.has(e.name)) into.add(e.name);
         walkExpr((e as { idx: RtExpr }).idx, locals);
         return;
       case 'cast':
@@ -4868,6 +4949,7 @@ export function collectReads(
               fn.name,
               ...fn.inputs.map((i) => i.name),
               ...(fn.locals?.map((l) => l.name) ?? []),
+              ...(fn.localMems ?? []),
             ]);
             for (const l of fn.locals ?? []) {
               if (l.init) walkExpr(l.init, fnLocals);
@@ -4882,51 +4964,86 @@ export function collectReads(
         return;
     }
   };
-  const walkStmt = (s: RtStmt | null, locals?: Set<string>): void => {
-    if (!s) return;
+  const walkStmt = (s: RtStmt | null, locals?: Set<string>): Set<string> => {
+    const empty = new Set<string>();
+    if (!s) return empty;
     switch (s.type) {
-      case 'block':
-        s.stmts.forEach((st) => walkStmt(st, locals));
-        return;
-      case 'if':
+      case 'block': {
+        const cur = new Set(locals);
+        const def = new Set<string>();
+        for (const st of s.stmts) {
+          const w = walkStmt(st, cur);
+          for (const name of w) {
+            cur.add(name);
+            def.add(name);
+          }
+        }
+        return def;
+      }
+      case 'if': {
         walkExpr(s.cond, locals);
-        walkStmt(s.then, locals);
-        walkStmt(s.else, locals);
-        return;
-      case 'case':
+        const wt = walkStmt(s.then, locals);
+        const we = s.else ? walkStmt(s.else, locals) : empty;
+        const both = new Set<string>();
+        if (s.else) {
+          for (const name of wt) if (we.has(name)) both.add(name);
+        }
+        return both;
+      }
+      case 'case': {
         walkExpr(s.subject, locals);
-        s.items.forEach((it) => {
+        let hasDefault = false;
+        let common: Set<string> | null = null;
+        for (const it of s.items) {
           it.exprs?.forEach((e) => walkExpr(e, locals));
-          walkStmt(it.body, locals);
-        });
-        return;
-      case 'for':
-        walkLValueReads(s.init.lv as RtLValue, locals);
+          if (!it.exprs || it.exprs.length === 0) hasDefault = true;
+          const wi = walkStmt(it.body, locals);
+          if (common === null) {
+            common = new Set(wi);
+          } else {
+            for (const name of [...common]) if (!wi.has(name)) common.delete(name);
+          }
+        }
+        return hasDefault && common ? common : empty;
+      }
+      case 'for': {
+        const initLv = s.init.lv as RtLValue;
+        walkLValueReads(initLv, locals);
         walkExpr(s.init.expr, locals);
-        walkExpr(s.cond, locals);
-        s.stepPre?.forEach((sp) => walkStmt(sp, locals));
-        walkLValueReads(s.step.lv as RtLValue, locals);
-        walkExpr(s.step.expr, locals);
-        walkStmt(s.body, locals);
-        return;
+        const cur = new Set(locals);
+        const def = new Set<string>();
+        if (!initLv.parts && !initLv.mem && !initLv.sel) {
+          cur.add(initLv.name);
+          def.add(initLv.name);
+        }
+        walkExpr(s.cond, cur);
+        s.stepPre?.forEach((sp) => walkStmt(sp, cur));
+        walkLValueReads(s.step.lv as RtLValue, cur);
+        walkExpr(s.step.expr, cur);
+        walkStmt(s.body, cur);
+        return def;
+      }
       case 'while':
         walkExpr(s.cond, locals);
         walkStmt(s.body, locals);
-        return;
-      case 'dowhile':
-        walkStmt(s.body, locals);
-        walkExpr(s.cond, locals);
-        return;
+        return empty;
+      case 'dowhile': {
+        const wb = walkStmt(s.body, locals);
+        const cur = new Set(locals);
+        for (const name of wb) cur.add(name);
+        walkExpr(s.cond, cur);
+        return wb;
+      }
       case 'repeat':
         walkExpr(s.count, locals);
         walkStmt(s.body, locals);
-        return;
+        return empty;
       case 'forever':
         walkStmt(s.body, locals);
-        return;
+        return empty;
       case 'return':
         if (s.expr) walkExpr(s.expr, locals);
-        return;
+        return empty;
       case 'event':
         if (s.sens !== '*') {
           for (const si of s.sens) {
@@ -4934,11 +5051,11 @@ export function collectReads(
           }
         }
         walkStmt(s.stmt, locals);
-        return;
+        return empty;
       case 'wait':
         walkExpr(s.cond, locals);
         walkStmt(s.stmt, locals);
-        return;
+        return empty;
       case 'taskcall': {
         s.args.forEach((a) => walkExpr(a, locals));
         if (s.isFnCall) {
@@ -4950,6 +5067,7 @@ export function collectReads(
                 fn.name,
                 ...fn.inputs.map((i) => i.name),
                 ...(fn.locals?.map((l) => l.name) ?? []),
+                ...(fn.localMems ?? []),
               ]);
               for (const l of fn.locals ?? []) {
                 if (l.init) walkExpr(l.init, fnLocals);
@@ -4957,7 +5075,7 @@ export function collectReads(
               walkStmt(fn.body, fnLocals);
             }
           }
-          return;
+          return empty;
         }
         const outLvs = (s as TaskCall & { outLvs?: (RtLValue | null)[] }).outLvs;
         outLvs?.forEach((lv) => {
@@ -4968,24 +5086,31 @@ export function collectReads(
           const task = design.tasks?.get(s.name);
           if (task) walkStmt(task.body);
         }
-        return;
+        return empty;
       }
       case 'delay':
         if (s.expr) walkExpr(s.expr, locals);
         walkStmt(s.stmt, locals);
-        return;
+        return empty;
       case 'syscall':
         s.args.forEach((a) => {
           if ((a as Str).type !== 'str') walkExpr(a as Expr, locals);
         });
-        return;
-      case 'nba':
-      case 'ba': {
+        return empty;
+      case 'nba': {
         walkExpr(s.expr, locals);
         walkLValueReads(s.lv as RtLValue, locals);
-        return;
+        return empty;
+      }
+      case 'ba': {
+        walkExpr(s.expr, locals);
+        const lv = s.lv as RtLValue;
+        walkLValueReads(lv, locals);
+        if (!lv.parts && !lv.mem && !lv.sel) return new Set([lv.name]);
+        return empty;
       }
     }
+    return empty;
   };
   if (node && 'type' in (node as object)) {
     const t = (node as { type: string }).type;
@@ -5072,6 +5197,7 @@ export function collectWrites(
               fn.name,
               ...fn.inputs.map((i) => i.name),
               ...(fn.locals?.map((l) => l.name) ?? []),
+              ...(fn.localMems ?? []),
             ]);
             collectWrites(fn.body, into, design, seenTasks, fnLocals);
           }

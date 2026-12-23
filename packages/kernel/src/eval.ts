@@ -689,7 +689,13 @@ export function caseCtx(
 
 /** width of an assignment target (the select width when the LHS is a select) */
 export function lvalueWidth(
-  lv: { name: string; sel: unknown; mem?: boolean; parts?: RtLValue[] },
+  lv: {
+    name: string;
+    sel: unknown;
+    mem?: boolean;
+    memSlice?: { lsb: RtExpr; width: number };
+    parts?: RtLValue[];
+  },
   ctx: WidthCtx,
 ): number {
   if (lv.parts) {
@@ -697,7 +703,8 @@ export function lvalueWidth(
     for (const p of lv.parts) total += lvalueWidth(p, ctx);
     return total;
   }
-  if (lv.mem) return ctx.design.memories.get(lv.name)?.width ?? 32;
+  if (lv.mem)
+    return lv.memSlice ? lv.memSlice.width : (ctx.design.memories.get(lv.name)?.width ?? 32);
   const full =
     ctx.LW && lv.name in ctx.LW ? ctx.LW[lv.name] : (ctx.design.signals.get(lv.name)?.width ?? 32);
   const sel = lv.sel as { type: string; msb?: RtExpr; lsb?: RtExpr; width?: RtExpr } | null;
@@ -713,7 +720,13 @@ export function lvalueWidth(
 
 /** context of an assignment: max(RHS self width, target width); sign from the RHS */
 export function assignCtx(
-  lv: { name: string; sel: unknown; mem?: boolean; parts?: RtLValue[] },
+  lv: {
+    name: string;
+    sel: unknown;
+    mem?: boolean;
+    memSlice?: { lsb: RtExpr; width: number };
+    parts?: RtLValue[];
+  },
   expr: RtExpr,
   ctx: WidthCtx,
 ): [number, boolean] {
@@ -1377,7 +1390,14 @@ function writeFnLValueBig(lv: RtLValue, val: bigint, ctx: EvalCtx): void {
   if (!(name in L)) {
     if ((lv as RtLValue).mem) {
       const idx = indexOf((lv.sel as { idx: RtExpr }).idx, ctx);
-      if (idx !== null) ctx.K.writeMem?.(name, Number(idx), val);
+      if (idx === null) return;
+      if ((lv as RtLValue).memSlice) {
+        const ms = (lv as RtLValue).memSlice!;
+        const lsb = indexOf(ms.lsb, ctx);
+        if (lsb !== null) ctx.K.writeMemSlice?.(name, Number(idx), lsb, ms.width, val);
+      } else {
+        ctx.K.writeMem?.(name, Number(idx), val);
+      }
       return;
     }
     if (lv.sel) {
@@ -1456,7 +1476,14 @@ function writeFnLValue4(lv: RtLValue, r: VXB, ctx: EvalCtx): void {
   if (!(name in LVX)) {
     if (lv.mem) {
       const idx = indexOf((lv.sel as { idx: RtExpr }).idx, ctx);
-      if (idx !== null) ctx.K.writeMem?.(name, Number(idx), r.v & ~r.x);
+      if (idx === null) return;
+      if (lv.memSlice) {
+        const lsb = indexOf(lv.memSlice.lsb, ctx);
+        if (lsb !== null)
+          ctx.K.writeMemSlice?.(name, Number(idx), lsb, lv.memSlice.width, r.v & ~r.x);
+      } else {
+        ctx.K.writeMem?.(name, Number(idx), r.v & ~r.x);
+      }
       return;
     }
     if (lv.sel) {

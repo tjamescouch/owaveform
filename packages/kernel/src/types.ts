@@ -18,6 +18,8 @@ export interface RtLValue {
   sel: Select | null;
   /** true when name refers to a memory (sel is the word index) */
   mem?: boolean;
+  /** optional bit/part slice within the selected memory word (merged at commit time) */
+  memSlice?: { lsb: RtExpr; width: number };
   /** present for left-hand concatenation targets `{a, b[3:0], c}` (G1.4) */
   parts?: RtLValue[];
 }
@@ -107,6 +109,8 @@ export interface RtFunction {
     static?: boolean;
     init?: RtExpr;
   }[];
+  /** module-table flat memory names allocated for function-local unpacked arrays */
+  localMems?: string[];
   body: RtStmt;
 }
 
@@ -178,6 +182,7 @@ export interface KernelApi {
   writeSig?: (name: string, val: bigint, x?: bigint) => void;
   writeSigSlice?: (name: string, lo: bigint, w: number, val: bigint, x?: bigint) => void;
   writeMem?: (name: string, idx: number, val: bigint) => void;
+  writeMemSlice?: (name: string, idx: number, lsb: bigint, w: number, val: bigint) => void;
   /** a printing system task ($display, $write, $info, $warning, $error) run
    * inside a function; `ctx` carries the function's locals */
   syscall?: (name: string, args: (RtExpr | Str)[], ctx: unknown) => void;
