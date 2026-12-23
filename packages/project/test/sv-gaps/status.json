@@ -237,5 +237,5 @@
   "fatal-stops": "ok",
   "time-var": "ok",
   "real-literal-in-expr": "refused",
-  "display-in-function": "wrong"
+  "display-in-function": "ok"
 }
