@@ -11,7 +11,7 @@
  *   the design or testbench (processes, tasks, continuous assigns, instances).
  *   Ends at $finish or maxTime.
  */
-import type { Design, SimOptions, SimResult } from './types.js';
+import type { Design, SimOptions, SimResult, SimSignal } from './types.js';
 import { Kernel } from './kernel.js';
 import { collectLValueWrites, collectWrites } from './elaborate.js';
 
@@ -97,7 +97,18 @@ export function simulate(design: Design, opts: SimOptions = {}): SimResult {
     trace.set(name, arr);
   }
 
-  return {
+  const signals: SimSignal[] = design.order.map((name) => {
+    const sig = design.signals.get(name)!;
+    return {
+      name,
+      width: sig.width,
+      ...(sig.lsb ? { lsb: sig.lsb } : {}),
+      signed: sig.signed,
+    };
+  });
+
+  const result: SimResult = {
+    signals,
     trace,
     changes: kernel.changes,
     clkName,
@@ -108,5 +119,15 @@ export function simulate(design: Design, opts: SimOptions = {}): SimResult {
     steps,
     endTime,
     finished: kernel.finished,
+    toJSON() {
+      return {
+        ...result,
+        trace: Object.fromEntries(result.trace),
+        changes: Object.fromEntries(result.changes),
+      };
+    },
   };
+  // not a field of the data: spreading or listing the result leaves it out
+  Object.defineProperty(result, 'toJSON', { enumerable: false });
+  return result;
 }
