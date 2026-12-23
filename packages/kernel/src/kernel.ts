@@ -47,6 +47,8 @@ import {
   writeBits,
   type EvalCtx,
   type VX,
+  selfSigned,
+  selfWidth,
 } from './eval.js';
 import {
   caseIsWide,
@@ -1206,8 +1208,15 @@ export class Kernel {
       case 'delay': {
         let ticks = s.n;
         if (s.expr) {
-          const r = eval4(s.expr, this.ctx);
-          ticks = r.x !== 0 ? 0 : r.v >>> 0;
+          // the value at the expression's own width, up to 64 bits; a
+          // signed one is sign-extended to 64 and read unsigned, so a
+          // negative delay is one that never comes (Icarus 13.0)
+          const w = Math.min(64, selfWidth(s.expr, this.ctx));
+          const r = evalBig(s.expr, this.ctx);
+          if (r.x !== 0n) ticks = 0;
+          else if (selfSigned(s.expr, this.ctx)) {
+            ticks = Number(BigInt.asUintN(64, BigInt.asIntN(w, r.v)));
+          } else ticks = Number(BigInt.asUintN(w, r.v));
         }
         yield { kind: 'delay', ticks };
         if (s.stmt) return yield* this.exec(s.stmt);

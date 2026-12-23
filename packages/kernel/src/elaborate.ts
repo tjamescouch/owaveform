@@ -4548,8 +4548,11 @@ function elaboratePass2(
         if (s.expr) {
           let folded: number | null = null;
           try {
-            const v = constAt(curScope, s.expr);
-            if (Number.isFinite(v)) folded = Math.trunc(v) >>> 0;
+            // a delay is its expression's value read unsigned at the
+            // expression's own width: a 32-bit -2 waits 4294967294 ticks,
+            // a 64-bit value is kept whole (Icarus 13.0); x or z waits none
+            const c = evalConstant(s.expr, curScope.paramEnv);
+            folded = c.xbits ? 0 : Number(BigInt.asUintN(c.width, c.bits));
           } catch {
             folded = null;
           }

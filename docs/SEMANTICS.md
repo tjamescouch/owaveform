@@ -119,8 +119,13 @@ documented here. The seed differential corpus lives in
   NBA region → next delta**. No inactive (`#0`) or monitor regions.
 - Behavioral processes are single-threaded: a process suspended at a `#n`, `#(expr)`,
   or `#param` delay control ignores its sensitivity triggers until it completes
-  (LRM-conformant). Constant `#(expr)` / `#param` delays fold as unsigned ticks
-  at elaboration; runtime expressions evaluate as unsigned ticks (`x` yields `0`).
+  (LRM-conformant). A delay is its expression's value at the expression's own
+  width, up to 64 bits, read unsigned (`x` or `z` yields `0`): `#(a + b)` of
+  two 8-bit regs wraps at 256, and a 64-bit value is kept whole. As Icarus
+  13.0 does, a negative constant waits 2^width - |n| ticks (a 32-bit `-2`
+  waits 4294967294), and a negative signed run-time value is sign-extended
+  to 64 bits first, so it never comes. Simulated time is a double: exact to
+  2^53 ticks.
 - Edge detection watches bit 0 of a whole-signal sensitivity item (`@(posedge clk)`)
   or the constant bit-select named in `@(posedge count[3])` / `@(negedge s[0])`,
   over the {0, 1, x} lattice (z counts as x): posedge = 0→1, 0→x, x→1; negedge

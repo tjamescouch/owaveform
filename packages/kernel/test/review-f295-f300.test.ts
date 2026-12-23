@@ -35,6 +35,8 @@ endmodule`;
 endmodule`;
     const compiled = runOurs(src, false);
     const interpreted = runOurs(src, true);
+    // no Icarus comparison: Icarus keeps the bits z (zzzzzzz1 1zzz0011). x is the
+    // documented deviation of a 2-plane variable (docs/SEMANTICS.md, z-lite)
     expect(compiled).toEqual(['xxxxxxx1 1xxx0011']);
     expect(interpreted).toEqual(compiled);
   });
@@ -81,6 +83,40 @@ endmodule`;
     expect(interpreted).toEqual(compiled);
     if (hasIcarus()) {
       expect(compiled).toEqual(runIcarus(src, '-g2005-sv'));
+    }
+  });
+
+  it('F300: a delay is its value at its own width, up to 64 bits, constant or not', () => {
+    // 2^32 + 10 must not wrap to 10; a 64-bit register and a 64-bit parameter
+    // alike. A negative delay never comes within the run. Small ones still fire.
+    const src = `module top;
+  parameter [63:0] BIG = 64'd4294967306;
+  parameter integer NEG = -2;
+  parameter P = 7;
+  reg [63:0] n, m;
+  reg [7:0] a, b;
+  integer i, j;
+  initial begin
+    a = 8'd200; b = 8'd100; i = -2; j = 3; n = 64'd4294967306; m = 64'd5;
+  end
+  initial #(a + b) $display("sum8 %0t", $time);
+  initial #P $display("param %0t", $time);
+  initial #j $display("integer %0t", $time);
+  initial #m $display("reg64 %0t", $time);
+  initial #n $display("big reg64 %0t", $time);
+  initial #BIG $display("big param %0t", $time);
+  initial #i $display("negative integer %0t", $time);
+  initial #NEG $display("negative param %0t", $time);
+  initial begin
+    #2000 $display("end %0t", $time);
+    $finish;
+  end
+endmodule`;
+    const want = ['integer 3', 'reg64 5', 'param 7', 'sum8 44', 'end 2000'];
+    expect(runOurs(src, false)).toEqual(want);
+    expect(runOurs(src, true)).toEqual(want);
+    if (hasIcarus()) {
+      expect(runIcarus(src, '-g2005-sv')).toEqual(want);
     }
   });
 });
