@@ -1,4 +1,5 @@
 node_modules/
+.cache/
 dist/
 waveform.html
 packages/grammar/src/generated/

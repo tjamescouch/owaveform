@@ -1,0 +1,16 @@
+{
+  "name": "@owaveform/corpus",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "run": "node --import tsx src/cli.ts"
+  },
+  "dependencies": {
+    "@owaveform/project": "workspace:*"
+  },
+  "devDependencies": {
+    "tsx": "^4.19.2",
+    "typescript": "^5.6.3"
+  }
+}
