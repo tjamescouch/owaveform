@@ -71,6 +71,34 @@ function isTestbenchName(name: string): boolean {
   return /(^|_)(tb|test|testbench)($|_)/i.test(name) || /_tb$/i.test(name) || /^tb_/i.test(name);
 }
 
+function hasInstantiation(body: string, cand: string): boolean {
+  const re = new RegExp(`\\b${cand.replace(/\$/g, '\\$')}\\b`, 'g');
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(body)) !== null) {
+    let i = m.index + m[0].length;
+    if (i >= body.length || !/\s/.test(body[i])) continue;
+    while (i < body.length && /\s/.test(body[i])) i++;
+    if (body[i] === '#') {
+      i++;
+      while (i < body.length && /\s/.test(body[i])) i++;
+      if (body[i] !== '(') continue;
+      let depth = 1;
+      i++;
+      while (i < body.length && depth > 0) {
+        if (body[i] === '(') depth++;
+        else if (body[i] === ')') depth--;
+        i++;
+      }
+      if (depth !== 0) continue;
+      while (i < body.length && /\s/.test(body[i])) i++;
+    }
+    if (/^[a-zA-Z_][a-zA-Z0-9_$]*\s*\(/.test(body.slice(i))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Build a `LoadedProject` from a map of project-relative POSIX paths.
  * Uses `owaveform.json` if present, otherwise auto-discovers `.v`/`.sv` sources
@@ -173,10 +201,7 @@ export function buildLoadedProject(
           let count = childCount.get(owner) ?? 0;
           for (const cand of nonTbs) {
             if (cand === owner) continue;
-            const instRe = new RegExp(
-              `\\b${cand.replace(/\$/g, '\\$')}\\s+(?:#\\s*\\([^)]*\\)\\s*)?[a-zA-Z_][a-zA-Z0-9_$]*\\s*\\(`,
-            );
-            if (instRe.test(body)) {
+            if (hasInstantiation(body, cand)) {
               instantiated.add(cand);
               count++;
             }

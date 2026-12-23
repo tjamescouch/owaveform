@@ -56,7 +56,7 @@ describe('MIT Verilog corpus manifest & baseline integrity', () => {
       generatedAt: '2026-01-01T00:00:00.000Z',
       icarusVersion: '13.0',
       total: 1,
-      counts: { ok: 1, wrong: 0, refused: 0, crash: 0, timeout: 0, icarus_error: 0 },
+      counts: { ok: 1, no_output: 0, wrong: 0, refused: 0, crash: 0, timeout: 0, icarus_error: 0 },
       regressions: [],
       improvements: [],
       untracked: [],

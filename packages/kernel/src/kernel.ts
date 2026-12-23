@@ -766,7 +766,7 @@ export class Kernel {
     this.writeSignal(
       sig,
       ((sig.value & ~(m << lo)) | ((value & m) << lo)) >>> 0,
-      ((sig.xmask & ~(m << lo)) | ((xmask & m) << lo)) >>> 0,
+      (((sig.xmask | sig.zmask) & ~(m << lo)) | ((xmask & m) << lo)) >>> 0,
     );
   }
 

@@ -19,7 +19,8 @@ const WORKER_PATH = join(THIS_DIR, 'worker.ts');
 const HARNESSES_DIR = join(THIS_DIR, '..', 'harnesses');
 
 const STATUS_RANK: Record<CorpusStatus, number> = {
-  ok: 4,
+  ok: 5,
+  no_output: 4,
   refused: 3,
   wrong: 2,
   timeout: 1,
@@ -140,6 +141,7 @@ export function runCorpus(opts: RunCorpusOptions): CorpusReport {
 
   const counts: Record<CorpusStatus, number> = {
     ok: 0,
+    no_output: 0,
     wrong: 0,
     refused: 0,
     crash: 0,

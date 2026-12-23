@@ -2,6 +2,7 @@ import type { CorpusReport, CorpusStatus } from './types.js';
 
 const ICON: Record<CorpusStatus, string> = {
   ok: 'PASS',
+  no_output: 'NO_OUTPUT',
   refused: 'REFUSED',
   wrong: 'WRONG',
   crash: 'CRASH',
@@ -19,6 +20,7 @@ export function renderMarkdownReport(report: CorpusReport): string {
   lines.push(
     `- **Summary (${report.total} targets):** ` +
       `**${report.counts.ok}** ok, ` +
+      `**${report.counts.no_output}** no_output, ` +
       `**${report.counts.refused}** refused, ` +
       `**${report.counts.wrong}** wrong, ` +
       `**${report.counts.crash}** crash, ` +

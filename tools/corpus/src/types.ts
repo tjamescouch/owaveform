@@ -1,4 +1,5 @@
-export type CorpusStatus = 'ok' | 'wrong' | 'refused' | 'crash' | 'timeout' | 'icarus_error';
+export type CorpusStatus =
+  'ok' | 'no_output' | 'wrong' | 'refused' | 'crash' | 'timeout' | 'icarus_error';
 
 export type SynthStatus = 'ok' | 'refused' | 'crash' | 'skipped';
 

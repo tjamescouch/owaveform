@@ -394,4 +394,22 @@ endmodule
     const rootSel = document.getElementById('projectRoot') as HTMLSelectElement;
     expect(rootSel.value).toBe('cpu');
   });
+
+  it('F301: picks uninstantiated top module when instances use named parameters', () => {
+    const hooks = window as any;
+    const files: Record<string, string> = {
+      'adder.v': `module adder #(parameter W = 4)(input [W-1:0] a, input [W-1:0] b, output [W-1:0] y);
+  assign y = a + b;
+endmodule
+`,
+      'top.v': `module top(input [7:0] a, input [7:0] b, output [7:0] y);
+  adder #(.W(8)) u (.a(a), .b(b), .y(y));
+endmodule
+`,
+    };
+    hooks.__owaveformOpenProjectFiles(files, 'named-param-top');
+    expect(document.getElementById('status')!.className).toBe('ok');
+    const rootSel = document.getElementById('projectRoot') as HTMLSelectElement;
+    expect(rootSel.value).toBe('top');
+  });
 });

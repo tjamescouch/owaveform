@@ -3104,7 +3104,88 @@ function elaboratePass2(
       }
     } else {
       const offExpr = buildOffsetExpr(proj.constOffset, proj.dynOffsets);
-      base = { type: 'bin', op: '>>', l: base, r: offExpr };
+      if (proj.resultType.twoState) {
+        base = { type: 'bin', op: '>>', l: base, r: offExpr };
+      } else {
+        const allX = constToNum({
+          bits: 0n,
+          xbits: maskConst(sliceW),
+          width: sliceW,
+          signed: false,
+          sized: true,
+        });
+        const zeroSlice = constToNum({
+          bits: 0n,
+          width: sliceW,
+          signed: false,
+          sized: true,
+        });
+        const castSlice = (expr: Expr): Expr => ({
+          type: 'cast',
+          target: {
+            kind: 'resolved',
+            width: sliceW,
+            signed: false,
+            twoState: false,
+          },
+          expr,
+        });
+        const condKnown: Expr = {
+          type: 'bin',
+          op: '===',
+          l: { type: 'bin', op: '^', l: offExpr, r: offExpr },
+          r: numNode(0),
+        };
+        const condGeW: Expr = { type: 'bin', op: '>=', l: offExpr, r: numNode(wordW) };
+        const condNeg: Expr = { type: 'bin', op: '<', l: offExpr, r: numNode(0) };
+        const negOff: Expr = { type: 'un', op: '-', e: offExpr };
+        const condNegOob: Expr = { type: 'bin', op: '>=', l: negOff, r: numNode(sliceW) };
+        const remUpper: Expr = { type: 'bin', op: '-', l: numNode(wordW), r: offExpr };
+        const upperX: Expr = {
+          type: 'cond',
+          c: { type: 'bin', op: '<', l: remUpper, r: numNode(sliceW) },
+          t: { type: 'bin', op: '<<', l: allX, r: remUpper },
+          f: zeroSlice,
+        };
+        const posVal: Expr = {
+          type: 'bin',
+          op: '|',
+          l: castSlice({ type: 'bin', op: '>>', l: base, r: offExpr }),
+          r: upperX,
+        };
+        const negVal: Expr = {
+          type: 'cond',
+          c: condNegOob,
+          t: allX,
+          f: {
+            type: 'bin',
+            op: '|',
+            l: {
+              type: 'bin',
+              op: '|',
+              l: castSlice({ type: 'bin', op: '<<', l: base, r: negOff }),
+              r: {
+                type: 'bin',
+                op: '>>',
+                l: allX,
+                r: { type: 'bin', op: '+', l: numNode(sliceW), r: offExpr },
+              },
+            },
+            r: upperX,
+          },
+        };
+        base = {
+          type: 'cond',
+          c: condKnown,
+          t: {
+            type: 'cond',
+            c: condGeW,
+            t: allX,
+            f: { type: 'cond', c: condNeg, t: negVal, f: posVal },
+          },
+          f: allX,
+        };
+      }
     }
     return scrub({
       type: 'cast',
@@ -4468,7 +4549,7 @@ function elaboratePass2(
           let folded: number | null = null;
           try {
             const v = constAt(curScope, s.expr);
-            if (Number.isFinite(v)) folded = Math.max(0, Math.trunc(v));
+            if (Number.isFinite(v)) folded = Math.trunc(v) >>> 0;
           } catch {
             folded = null;
           }

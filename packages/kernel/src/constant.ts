@@ -1338,6 +1338,9 @@ function sizeConstUncached(e: Expr, mode: ConstMode, env: ConstEnv): ConstSize {
         evalBitsSysInEnv(e, env);
         return { width: 32, signed: true, mode };
       }
+      if (e.name === 'time') {
+        return { width: 64, signed: false, mode };
+      }
       if (ARRAY_QUERY_FNS.has(e.name)) {
         evalArrayQueryInEnv(e, env);
         return { width: 32, signed: true, mode };
