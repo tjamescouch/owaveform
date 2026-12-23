@@ -6,4 +6,5 @@ dist/
 dist-single/
 dist-types/
 .DS_Store
+.cache/
 packages/grammar/src/generated/parser.js

@@ -1,0 +1,456 @@
+{
+  "version": 1,
+  "repos": [
+    {
+      "id": "verigpu",
+      "repo": "hughperkins/VeriGPU",
+      "license": "MIT",
+      "commit": "301c7cec9d5598d9c6854fac2314d7009f714760",
+      "category": "GPU",
+      "targets": [
+        {
+          "id": "int_div_regfile",
+          "description": "VeriGPU integer divider + register file behavioral testbench",
+          "top": "int_div_regfile_test",
+          "files": [
+            "src/const.sv",
+            "src/assert.sv",
+            "src/int/int_div_regfile.sv",
+            "test/behav/int/int_div_regfile_test.sv"
+          ],
+          "generation": "-g2012",
+          "maxTime": 200000
+        },
+        {
+          "id": "float_add_pipeline",
+          "description": "VeriGPU IEEE-754 single-precision adder pipeline",
+          "top": "tb",
+          "files": [
+            "src/const.sv",
+            "src/assert.sv",
+            "src/float/float_params.sv",
+            "src/float/float_add_pipeline.sv"
+          ],
+          "harness": "verigpu_float_add.sv",
+          "generation": "-g2012",
+          "maxTime": 200000
+        },
+        {
+          "id": "float_test_funcs",
+          "description": "VeriGPU SystemVerilog float bit-packing helper tests",
+          "top": "float_test_funcs_test",
+          "files": [
+            "src/const.sv",
+            "src/assert.sv",
+            "src/float/float_params.sv",
+            "test/lib/float_test_funcs.sv",
+            "test/behav/float/float_test_funcs_test.sv"
+          ],
+          "generation": "-g2012",
+          "maxTime": 100000
+        }
+      ]
+    },
+    {
+      "id": "smol-gpu",
+      "repo": "Grubre/smol-gpu",
+      "license": "MIT",
+      "commit": "cfb06f89ac93714f0be9ec28086f07ae9d3fe180",
+      "category": "SIMT GPU",
+      "targets": [
+        {
+          "id": "alu",
+          "description": "smol-gpu SystemVerilog SIMT ALU across RV32I-inspired opcodes",
+          "top": "tb",
+          "files": ["src/alu.sv"],
+          "includeDirs": ["src/common"],
+          "harness": "smol_gpu_alu.sv",
+          "generation": "-g2012",
+          "synthTop": "alu"
+        },
+        {
+          "id": "decoder",
+          "description": "smol-gpu SystemVerilog instruction decoder (enums, typedefs, functions)",
+          "top": "tb",
+          "files": ["src/decoder.sv"],
+          "includeDirs": ["src/common"],
+          "harness": "smol_gpu_decoder.sv",
+          "generation": "-g2012",
+          "synthTop": "decoder"
+        },
+        {
+          "id": "fetcher",
+          "description": "smol-gpu SystemVerilog warp instruction fetcher FSM",
+          "top": "tb",
+          "files": ["src/fetcher.sv"],
+          "includeDirs": ["src/common"],
+          "harness": "smol_gpu_fetcher.sv",
+          "generation": "-g2012",
+          "synthTop": "fetcher"
+        }
+      ]
+    },
+    {
+      "id": "verilog-raycaster",
+      "repo": "dormando/verilog-raycaster",
+      "license": "MIT",
+      "commit": "20c4898b846b8500d0803ed9a7f0a5f49a0feaa8",
+      "category": "3D Raycaster",
+      "targets": [
+        {
+          "id": "sprite_tb",
+          "description": "Raycaster sprite scanline renderer upstream testbench",
+          "top": "sprite_tb",
+          "files": [
+            "src/angle_rom.v",
+            "src/idist_rom.v",
+            "src/simple_dual_ram.v",
+            "src/sprite_scanline.v",
+            "src/sprite.v",
+            "src/sprite_tb.v"
+          ],
+          "includeDirs": ["src"],
+          "maxTime": 20000000
+        }
+      ]
+    },
+    {
+      "id": "dawsonjon-fpu",
+      "repo": "dawsonjon/fpu",
+      "license": "MIT",
+      "commit": "c45d5e0a9f1b7e945e2be6770dbc1203825a05c4",
+      "category": "IEEE-754 FPU",
+      "targets": [
+        {
+          "id": "adder32",
+          "description": "IEEE-754 binary32 adder (normals, subnormals, inf, NaN, signed zero)",
+          "top": "tb",
+          "files": ["adder/adder.v"],
+          "defines": { "FPU_MOD": "adder" },
+          "harness": "dawsonjon_fpu32.v",
+          "synthTop": "adder"
+        },
+        {
+          "id": "multiplier32",
+          "description": "IEEE-754 binary32 multiplier",
+          "top": "tb",
+          "files": ["multiplier/multiplier.v"],
+          "defines": { "FPU_MOD": "multiplier" },
+          "harness": "dawsonjon_fpu32.v",
+          "synthTop": "multiplier"
+        },
+        {
+          "id": "divider32",
+          "description": "IEEE-754 binary32 iterative divider",
+          "top": "tb",
+          "files": ["divider/divider.v"],
+          "defines": { "FPU_MOD": "divider" },
+          "harness": "dawsonjon_fpu32.v",
+          "synthTop": "divider"
+        },
+        {
+          "id": "adder64",
+          "description": "IEEE-754 binary64 double-precision adder (64-bit datapath)",
+          "top": "tb",
+          "files": ["double_adder/double_adder.v"],
+          "defines": { "FPU_MOD": "double_adder" },
+          "harness": "dawsonjon_fpu64.v",
+          "synthTop": "double_adder"
+        },
+        {
+          "id": "multiplier64",
+          "description": "IEEE-754 binary64 double-precision multiplier (106-bit product)",
+          "top": "tb",
+          "files": ["double_multiplier/double_multiplier.v"],
+          "defines": { "FPU_MOD": "double_multiplier" },
+          "harness": "dawsonjon_fpu64.v",
+          "synthTop": "double_multiplier"
+        },
+        {
+          "id": "divider64",
+          "description": "IEEE-754 binary64 double-precision iterative divider",
+          "top": "tb",
+          "files": ["double_divider/double_divider.v"],
+          "defines": { "FPU_MOD": "double_divider" },
+          "harness": "dawsonjon_fpu64.v",
+          "synthTop": "double_divider"
+        },
+        {
+          "id": "float_double_roundtrip",
+          "description": "float_to_double chained into double_to_float roundtrip",
+          "top": "tb",
+          "files": ["float_to_double/float_to_double.v", "double_to_float/double_to_float.v"],
+          "harness": "dawsonjon_conv.v"
+        }
+      ]
+    },
+    {
+      "id": "fpu-ieee-754",
+      "repo": "akilm/FPU-IEEE-754",
+      "license": "MIT",
+      "commit": "7ef238cdbc26ca9af8b04965f91223a46467e403",
+      "category": "IEEE-754 FPU",
+      "targets": [
+        {
+          "id": "floating_addition",
+          "description": "Combinational IEEE-754 FloatingAddition + FloatingCompare",
+          "top": "tb",
+          "files": ["srcs/sources/FloatingCompare.v", "srcs/sources/FloatingAddition.v"],
+          "harness": "fpu_ieee754_add.v",
+          "synthTop": "FloatingAddition"
+        }
+      ]
+    },
+    {
+      "id": "systolic-tpu",
+      "repo": "abdelazeem201/Systolic-array-implementation-in-RTL-for-TPU",
+      "license": "MIT",
+      "commit": "6a93418faefac866eeab6349c8adfc91576099fb",
+      "category": "Systolic TPU",
+      "targets": [
+        {
+          "id": "tpu_top",
+          "description": "8x8 systolic array TPU (addr_sel, quantize, systolic, controller, write_out)",
+          "top": "tb",
+          "files": [
+            "rtl/addr_sel.v",
+            "rtl/quantize.v",
+            "rtl/systolic.v",
+            "rtl/systolic_controll.v",
+            "rtl/write_out.v",
+            "rtl/tpu_top.v"
+          ],
+          "harness": "systolic_tpu.v",
+          "timeoutMs": 15000,
+          "synthTop": "tpu_top"
+        }
+      ]
+    },
+    {
+      "id": "verilog-axi",
+      "repo": "alexforencich/verilog-axi",
+      "license": "MIT",
+      "commit": "516bd5dadc3365b7f9e225d2af8fe0b8d804fe53",
+      "category": "AXI4 Bus IP",
+      "targets": [
+        {
+          "id": "arbiter",
+          "description": "Round-robin blocking arbiter + parameterized priority_encoder",
+          "top": "tb",
+          "files": ["rtl/priority_encoder.v", "rtl/arbiter.v"],
+          "harness": "axi_arbiter.v",
+          "synthTop": "arbiter"
+        },
+        {
+          "id": "axil_ram",
+          "description": "AXI4-Lite RAM with byte write strobes and pipelined reads",
+          "top": "tb",
+          "files": ["rtl/axil_ram.v"],
+          "harness": "axil_ram.v",
+          "synthTop": "axil_ram"
+        },
+        {
+          "id": "axi_ram",
+          "description": "AXI4 full burst RAM (4-beat INCR write/read with partial strobes)",
+          "top": "tb",
+          "files": ["rtl/axi_ram.v"],
+          "harness": "axi_ram.v",
+          "synthTop": "axi_ram"
+        },
+        {
+          "id": "axi_fifo_ram",
+          "description": "AXI4 axi_fifo (wr+rd) chained into axi_ram burst transaction",
+          "top": "tb",
+          "files": ["rtl/axi_fifo_wr.v", "rtl/axi_fifo_rd.v", "rtl/axi_fifo.v", "rtl/axi_ram.v"],
+          "harness": "axi_fifo.v",
+          "synthTop": "axi_fifo"
+        }
+      ]
+    },
+    {
+      "id": "verilog-ethernet",
+      "repo": "alexforencich/verilog-ethernet",
+      "license": "MIT",
+      "commit": "77320a9471d19c7dd383914bc049e02d9f4f1ffb",
+      "category": "Ethernet IP",
+      "targets": [
+        {
+          "id": "axis_eth_fcs",
+          "description": "IEEE 802.3 Ethernet CRC-32 FCS engine over parameterized LFSR",
+          "top": "tb",
+          "files": ["rtl/lfsr.v", "rtl/axis_eth_fcs.v"],
+          "harness": "eth_fcs.v",
+          "synthTop": "axis_eth_fcs"
+        },
+        {
+          "id": "eth_axis_loopback",
+          "description": "eth_axis_tx framing into eth_axis_rx Ethernet header/payload parser",
+          "top": "tb",
+          "files": ["rtl/eth_axis_tx.v", "rtl/eth_axis_rx.v"],
+          "harness": "eth_axis_loopback.v",
+          "synthTop": "eth_axis_tx"
+        }
+      ]
+    },
+    {
+      "id": "verilog-pcie",
+      "repo": "alexforencich/verilog-pcie",
+      "license": "MIT",
+      "commit": "25156a9a162c41c60f11f41590c7d006d015ae5a",
+      "category": "PCIe/DMA IP",
+      "targets": [
+        {
+          "id": "irq_rate_limit",
+          "description": "PCIe MSI/MSI-X interrupt rate limiter",
+          "top": "tb",
+          "files": ["rtl/irq_rate_limit.v"],
+          "harness": "pcie_irq_rate_limit.v",
+          "synthTop": "irq_rate_limit"
+        },
+        {
+          "id": "dma_psdpram",
+          "description": "2-segment 128-bit parallel simple dual-port DMA RAM",
+          "top": "tb",
+          "files": ["rtl/dma_psdpram.v"],
+          "harness": "pcie_dma_psdpram.v",
+          "synthTop": "dma_psdpram"
+        },
+        {
+          "id": "axis_arb_mux",
+          "description": "4-port round-robin AXI4-Stream arbitrated multiplexer",
+          "top": "tb",
+          "files": ["rtl/priority_encoder.v", "rtl/arbiter.v", "rtl/axis_arb_mux.v"],
+          "harness": "pcie_axis_arb_mux.v",
+          "synthTop": "axis_arb_mux"
+        }
+      ]
+    },
+    {
+      "id": "riscy-soc",
+      "repo": "AleksandarKostovic/Riscy-SoC",
+      "license": "MIT",
+      "commit": "abbb762fc86e1238f85a4d883d97112772bded07",
+      "category": "RV64I CPU",
+      "targets": [
+        {
+          "id": "alu64",
+          "description": "64-bit RV64I ALU (66-bit signed arithmetic shift, 65-bit add/sub)",
+          "top": "tb",
+          "files": ["rtl/cpu/alu.v"],
+          "harness": "riscy_alu.v",
+          "synthTop": "alu"
+        },
+        {
+          "id": "cpu64",
+          "description": "64-bit 5-stage pipelined RV64I CPU executing ADDI/ADD/SW/LW",
+          "top": "tb",
+          "files": ["rtl/cpu/cpu.v"],
+          "includeDirs": ["rtl/cpu"],
+          "harness": "riscy_cpu.v",
+          "synthTop": "cpu"
+        }
+      ]
+    },
+    {
+      "id": "verilog-harvard-cpu",
+      "repo": "jaywonchung/Verilog-Harvard-CPU",
+      "license": "MIT",
+      "commit": "8ddda834bb268dac93b7bde8dd97f55e943c53c8",
+      "category": "Harvard CPU",
+      "targets": [
+        {
+          "id": "01-single-cycle",
+          "description": "Single-cycle Harvard CPU",
+          "top": "tb",
+          "files": ["01. Single-cycle CPU/"],
+          "includeDirs": ["01. Single-cycle CPU"],
+          "harness": "harvard_single.v",
+          "synthTop": "cpu"
+        },
+        {
+          "id": "02-multi-cycle",
+          "description": "Multi-cycle Harvard CPU",
+          "top": "tb",
+          "files": ["02. Multi-cycle CPU/"],
+          "includeDirs": ["02. Multi-cycle CPU"],
+          "harness": "harvard_multi.v",
+          "synthTop": "cpu"
+        },
+        {
+          "id": "03-pipelined-cpu",
+          "description": "Pipelined Harvard CPU",
+          "top": "tb",
+          "files": ["03. Pipelined CPU/"],
+          "includeDirs": ["03. Pipelined CPU"],
+          "harness": "harvard_pipelined.v",
+          "synthTop": "cpu"
+        },
+        {
+          "id": "04-data-forwarding",
+          "description": "Data Forwarding pipelined CPU",
+          "top": "tb",
+          "files": ["04. Data Forwarding CPU/"],
+          "includeDirs": ["04. Data Forwarding CPU"],
+          "harness": "harvard_pipelined.v",
+          "synthTop": "cpu"
+        },
+        {
+          "id": "05-2sat-branch-pred",
+          "description": "2-Sat Branch Prediction CPU",
+          "top": "tb",
+          "files": ["05. 2-Sat Branch Prediction CPU/"],
+          "includeDirs": ["05. 2-Sat Branch Prediction CPU"],
+          "harness": "harvard_pipelined.v",
+          "synthTop": "cpu"
+        },
+        {
+          "id": "06-tournament-pred",
+          "description": "Tournament Prediction CPU (memory word bit-selects)",
+          "top": "tb",
+          "files": ["06. Tournament Prediction CPU/"],
+          "includeDirs": ["06. Tournament Prediction CPU"],
+          "harness": "harvard_pipelined.v",
+          "synthTop": "cpu"
+        },
+        {
+          "id": "07-2cycle-memory",
+          "description": "2-cycle Memory CPU",
+          "top": "tb",
+          "files": ["07. 2-cycle Memory CPU/"],
+          "includeDirs": ["07. 2-cycle Memory CPU"],
+          "harness": "harvard_pipelined.v",
+          "synthTop": "cpu"
+        },
+        {
+          "id": "08-harvard-cached",
+          "description": "Harvard Arch Cached CPU (ICache/DCache 64-bit tristate buses & dynamic part-selects)",
+          "top": "tb",
+          "files": ["08. Harvard Arch Cached CPU/"],
+          "includeDirs": ["08. Harvard Arch Cached CPU"],
+          "harness": "harvard_cached.v",
+          "synthTop": "cpu"
+        },
+        {
+          "id": "09-simple-dma",
+          "description": "Simple DMA CPU (64-bit shared bus & procedural z)",
+          "top": "tb",
+          "files": ["09. Simple DMA CPU/"],
+          "exclude": ["external_device.v"],
+          "includeDirs": ["09. Simple DMA CPU"],
+          "harness": "harvard_cached_dma.v",
+          "synthTop": "cpu"
+        },
+        {
+          "id": "10-cycle-stealing-dma",
+          "description": "Cycle-stealing DMA CPU (64-bit shared bus & procedural z)",
+          "top": "tb",
+          "files": ["10. Cycle-stealing DMA CPU/"],
+          "exclude": ["external_device.v"],
+          "includeDirs": ["10. Cycle-stealing DMA CPU"],
+          "harness": "harvard_cached_dma.v",
+          "synthTop": "cpu"
+        }
+      ]
+    }
+  ]
+}

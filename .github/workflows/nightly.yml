@@ -1,4 +1,4 @@
-name: nightly-diffuzz
+name: nightly
 
 on:
   schedule:
@@ -71,4 +71,48 @@ jobs:
         with:
           name: diffuzz-failures
           path: tools/diffuzz/diffuzz-fail-*.v
+          if-no-files-found: ignore
+
+  corpus:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Cache Icarus Verilog 13.0
+        id: iverilog-cache
+        uses: actions/cache@v4
+        with:
+          path: /opt/iverilog-13.0
+          key: iverilog-v13_0-${{ runner.os }}
+      - name: Install Icarus Verilog 13.0 (differential-test oracle)
+        run: |
+          if [ "${{ steps.iverilog-cache.outputs.cache-hit }}" != "true" ]; then
+            sudo apt-get update && sudo apt-get install -y autoconf gperf bison flex build-essential
+            git clone --depth 1 --branch v13_0 https://github.com/steveicarus/iverilog.git /tmp/iverilog
+            cd /tmp/iverilog && sh autoconf.sh && ./configure --prefix=/opt/iverilog-13.0
+            make -j"$(nproc)" && sudo make install
+          fi
+          echo "/opt/iverilog-13.0/bin" >> "$GITHUB_PATH"
+          /opt/iverilog-13.0/bin/iverilog -V | head -n 1
+      - run: pnpm install --frozen-lockfile
+      - name: Cache downloaded MIT Verilog corpus
+        uses: actions/cache@v4
+        with:
+          path: .cache/corpus
+          key: corpus-v1-${{ hashFiles('tools/corpus/manifest.json') }}
+          restore-keys: |
+            corpus-v1-
+      - name: Download and run MIT Verilog corpus against Icarus 13.0
+        run: pnpm corpus --report-json corpus-report.json --report-md corpus-report.md
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: corpus-report
+          path: |
+            corpus-report.json
+            corpus-report.md
           if-no-files-found: ignore
