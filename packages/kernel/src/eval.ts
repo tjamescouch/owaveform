@@ -428,6 +428,9 @@ function exprSizeUncached(e: RtExpr, mode: ConstMode, ctx: WidthCtx): ConstSize 
         const fmt = e.args?.[0]?.type === 'str' ? e.args[0].value : '';
         return { width: Math.max(64, fmt.length * 16), signed: false, mode };
       }
+      if (e.name === 'time') {
+        return { width: 64, signed: false, mode };
+      }
       return { width: 32, signed: false, mode };
     }
     case 'un': {

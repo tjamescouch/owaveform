@@ -34,6 +34,6 @@
   "verilog-harvard-cpu/10-cycle-stealing-dma": "ok",
   "verilog-pcie/axis_arb_mux": "wrong",
   "verilog-pcie/dma_psdpram": "wrong",
-  "verilog-pcie/irq_rate_limit": "ok",
-  "verilog-raycaster/sprite_tb": "ok"
+  "verilog-pcie/irq_rate_limit": "no_output",
+  "verilog-raycaster/sprite_tb": "no_output"
 }

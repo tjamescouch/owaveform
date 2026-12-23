@@ -196,6 +196,9 @@ function main(): void {
     if (!diff.ok) {
       status = 'wrong';
       detail = formatMismatch(diff.outputMismatches, diff.signalMismatches);
+    } else if (comparedSignals + icarusOutputLines === 0) {
+      status = 'no_output';
+      detail = 'neither $display output nor VCD signals were compared';
     }
     if (!req.skipSynth && req.target.synthTop) {
       synthStatus = runSynthCheck(input, req.target.synthTop);

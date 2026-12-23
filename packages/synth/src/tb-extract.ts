@@ -406,6 +406,71 @@ function collectStmtWrites(stmt: any, into: Set<string>): void {
  * promoting behavioral testbench drivers to `input` ports and hardware-driven nets
  * to `output` ports.
  */
+function areSynthChildrenConnected(
+  tbDesign: Design,
+  synthInsts: { inst: Inst; childDesign: Design }[],
+): boolean {
+  const tbTopSignals = new Set<string>();
+  for (const name of tbDesign.signals.keys()) {
+    if (!name.includes('.')) tbTopSignals.add(name);
+  }
+  const perInst = synthInsts.map(({ inst, childDesign }) => {
+    const inputs = new Set<string>();
+    const outputs = new Set<string>();
+    const childPorts = childDesign.order
+      .filter((n) => !n.includes('.') && childDesign.signals.get(n)?.dir)
+      .map((name) => ({ name, dir: childDesign.signals.get(name)!.dir! }));
+    const portByName = new Map(childPorts.map((p) => [p.name, p]));
+    const explicitPorts = new Set<string>();
+    for (const c of inst.conns) {
+      if (c.name && !c.wildcard) explicitPorts.add(c.name);
+    }
+    inst.conns.forEach((c, idx) => {
+      if (c.wildcard) {
+        for (const cp of childPorts) {
+          if (explicitPorts.has(cp.name) || !tbTopSignals.has(cp.name)) continue;
+          if (cp.dir === 'input' || cp.dir === 'inout') inputs.add(cp.name);
+          if (cp.dir !== 'input') outputs.add(cp.name);
+        }
+        return;
+      }
+      const pName = c.name ?? childPorts[idx]?.name;
+      const pInfo = pName ? portByName.get(pName) : undefined;
+      if (c.implicit && !c.expr && c.name) {
+        if (tbTopSignals.has(c.name)) {
+          if (!pInfo || pInfo.dir === 'input' || pInfo.dir === 'inout') inputs.add(c.name);
+          if (pInfo && pInfo.dir !== 'input') outputs.add(c.name);
+        }
+        return;
+      }
+      if (!pInfo || pInfo.dir === 'input' || pInfo.dir === 'inout') {
+        const ids = new Set<string>();
+        collectExprIds(c.expr, ids);
+        for (const id of ids) {
+          if (tbTopSignals.has(id)) inputs.add(id);
+        }
+      }
+      if (pInfo && pInfo.dir !== 'input') {
+        const outIds = new Set<string>();
+        collectConnOutputTargets(c.expr, outIds);
+        for (const id of outIds) {
+          if (tbTopSignals.has(id)) outputs.add(id);
+        }
+      }
+    });
+    return { inputs, outputs };
+  });
+  for (let i = 0; i < perInst.length; i++) {
+    for (let j = 0; j < perInst.length; j++) {
+      if (i === j) continue;
+      for (const sig of perInst[i].outputs) {
+        if (perInst[j].inputs.has(sig)) return true;
+      }
+    }
+  }
+  return false;
+}
+
 function elaborateMultiDutAssembly(
   ast: AstDesign,
   tbDesign: Design,
@@ -695,7 +760,7 @@ export function extractTestbenchDut(
         // Skip behavioral helper/monitor instances
       }
     }
-    if (synthChildren.length >= 2) {
+    if (synthChildren.length >= 2 && areSynthChildrenConnected(tbDesign, synthChildren)) {
       try {
         const dutDesign = elaborateMultiDutAssembly(ast, tbDesign, tbMod, synthChildren);
         const mapped = techmap(optimize(synthesize(dutDesign)), opts.techmap);

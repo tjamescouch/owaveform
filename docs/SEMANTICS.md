@@ -44,9 +44,10 @@ documented here. The seed differential corpus lives in
   is per-bit. `$monitor` retriggers on x-plane changes (x→0 prints even though
   the value plane is unchanged).
 - **z folds to x inside expressions.** True z survives only through the D11
-  z-lite path (whole-signal continuous assigns and their z-transparent shapes),
-  so outside that path `=== 1'bz` and `=== 1'bx` are indistinguishable, a
-  procedural assignment of a z literal stores x, and traces/VCD render z as x.
+  z-lite path (continuous `assign` drivers and whole-signal procedural writes
+  carrying `z` literals), so outside that path `=== 1'bz` and `=== 1'bx` are
+  indistinguishable, a partial write turns existing `z` bits into `x`, and
+  traces/VCD render z as x.
   zmask-only transitions with an unchanged value plane still don't appear in
   change lists (pre-existing D11 limitation).
 - **Comb loops that stabilize at x settle silently** (`a = ~b; b = a` stays x
@@ -118,8 +119,13 @@ documented here. The seed differential corpus lives in
   NBA region → next delta**. No inactive (`#0`) or monitor regions.
 - Behavioral processes are single-threaded: a process suspended at a `#n`, `#(expr)`,
   or `#param` delay control ignores its sensitivity triggers until it completes
-  (LRM-conformant). Constant `#(expr)` / `#param` delays fold at elaboration;
-  runtime expressions evaluate as unsigned ticks (`x` yields `0`).
+  (LRM-conformant). A delay is its expression's value at the expression's own
+  width, up to 64 bits, read unsigned (`x` or `z` yields `0`): `#(a + b)` of
+  two 8-bit regs wraps at 256, and a 64-bit value is kept whole. As Icarus
+  13.0 does, a negative constant waits 2^width - |n| ticks (a 32-bit `-2`
+  waits 4294967294), and a negative signed run-time value is sign-extended
+  to 64 bits first, so it never comes. Simulated time is a double: exact to
+  2^53 ticks.
 - Edge detection watches bit 0 of a whole-signal sensitivity item (`@(posedge clk)`)
   or the constant bit-select named in `@(posedge count[3])` / `@(negedge s[0])`,
   over the {0, 1, x} lattice (z counts as x): posedge = 0→1, 0→x, x→1; negedge

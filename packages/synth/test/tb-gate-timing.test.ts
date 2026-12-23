@@ -348,4 +348,34 @@ describe('testbench-driven DUT extraction and picosecond gate timing', () => {
     expect(valueAt(timed.changes.get('u_enc.bin_o')!, timed.endTimePs)).toBe(5);
     expect(valueAt(timed.changes.get('total_w')!, timed.endTimePs)).toBe(19);
   });
+
+  it('F289: does not merge unrelated DUT and golden reference model into one assembly', () => {
+    const src = `
+      module counter(input clk, input rst, output reg [7:0] q);
+        always @(posedge clk) q <= rst ? 8'd0 : q + 8'd1;
+      endmodule
+      module ref_counter(input clk, input rst, output reg [7:0] q);
+        always @(posedge clk) q <= rst ? 8'd0 : q + 8'd1;
+      endmodule
+      module tb;
+        reg clk = 0;
+        reg rst = 1;
+        wire [7:0] q, q_ref;
+        counter dut (.clk(clk), .rst(rst), .q(q));
+        ref_counter golden (.clk(clk), .rst(rst), .q(q_ref));
+        always #5 clk = ~clk;
+        initial begin
+          #12 rst = 0;
+          #30 $finish;
+        end
+      endmodule
+    `;
+    const ast = parse(src);
+    const tbDesign = elaborate(ast, 'tb');
+    const sim = simulate(tbDesign);
+    const extracted = extractTestbenchDut(ast, tbDesign, sim, { periodPs: 10_000 })!;
+    expect(extracted).not.toBeNull();
+    expect(extracted.instName).toBe('dut');
+    expect(extracted.sta.resources.ffs).toBe(8);
+  });
 });

@@ -319,8 +319,7 @@ export function evalBig(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): VXB {
       // literal, as in `$fopen("out.txt")`) it would hand the call straight
       // back here: say so instead of recursing until the stack runs out.
       if (e.name !== 'time') throw new Error('unsupported system function: $' + e.name);
-      const r = eval4(e, ctx);
-      return { v: BigInt(r.v >>> 0), x: BigInt(r.x >>> 0) };
+      return extB({ v: BigInt(ctx.K.time), x: 0n }, 64, W, sx);
     }
   }
   throw new Error('cannot evaluate: ' + (e as { type?: string })?.type);
