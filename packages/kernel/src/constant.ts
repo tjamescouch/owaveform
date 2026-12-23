@@ -1985,10 +1985,60 @@ function constFnExec(run: ConstFnRun, s: Stmt | null): ConstFnFlow {
   }
 }
 
+/**
+ * A call's arguments in the order the routine declares them. Arguments passed by
+ * name (`f(.b(20), .a(5))`, IEEE 1800-2017 13.5.4) are moved to their formal's
+ * position; a formal that is given none is marked omitted, so its default applies.
+ * Positional arguments come first. A call with no named argument is returned as is.
+ */
+export function orderCallArgs(
+  what: string,
+  formals: readonly string[],
+  call: { args: Expr[]; omitted?: boolean[]; argNames?: (string | null)[] },
+): { args: Expr[]; omitted?: boolean[] } {
+  const names = call.argNames;
+  if (!names || !names.some((n) => n !== null)) return call;
+  const blank: Expr = { type: 'num', width: 1, value: 0 };
+  const args: Expr[] = formals.map(() => blank);
+  const omitted: boolean[] = formals.map(() => true);
+  const given = new Set<number>();
+  let named = false;
+  call.args.forEach((arg, i) => {
+    const name = names[i];
+    let slot = i;
+    if (name === null) {
+      if (named) {
+        throw new Error(`${what}: a positional argument follows a named one`);
+      }
+      if (i >= formals.length) {
+        throw new Error(`${what} takes ${formals.length} arguments, not ${call.args.length}`);
+      }
+    } else {
+      named = true;
+      slot = formals.indexOf(name);
+      if (slot < 0) throw new Error(`${what} has no argument named '${name}'`);
+    }
+    if (given.has(slot)) {
+      throw new Error(`${what}: argument '${formals[slot]}' is given twice`);
+    }
+    given.add(slot);
+    if (!call.omitted?.[i]) {
+      args[slot] = arg;
+      omitted[slot] = false;
+    }
+  });
+  return { args, omitted };
+}
+
 function runConstFn(e: Extract<Expr, { type: 'call' }>, env: ConstEnv): Constant {
   const fn = lookupConstFn(e.name, env);
   const { decl } = fn;
-  if (e.args.length > decl.inputs.length) {
+  const call = orderCallArgs(
+    `function ${e.name}`,
+    decl.inputs.map((inp) => inp.name),
+    e,
+  );
+  if (call.args.length > decl.inputs.length) {
     throw new Error(`${e.name} takes ${decl.inputs.length} arguments, not ${e.args.length}`);
   }
   if (constFnDepth >= MAX_CONST_FN_DEPTH) {
@@ -1999,7 +2049,7 @@ function runConstFn(e: Extract<Expr, { type: 'call' }>, env: ConstEnv): Constant
   const vars = new Map<string, ConstFnVar>();
   decl.inputs.forEach((inp, i) => {
     const v = constFnVar(constFnPortType(inp, fn.env));
-    const arg = e.args[i] as Expr | undefined | null;
+    const arg = call.omitted?.[i] ? undefined : (call.args[i] as Expr | undefined | null);
     const from = arg ?? inp.defaultExpr;
     if (!from) throw new Error(`${e.name}: no value for argument ${inp.name}`);
     // an argument is read where the call is written, a default where the function is

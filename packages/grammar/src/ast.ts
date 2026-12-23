@@ -447,6 +447,8 @@ export interface TaskCall {
   path?: HierSeg[];
   args: Expr[];
   omitted?: boolean[];
+  /** Per argument, the name it was passed by (`.b(20)`), or null for a positional one. */
+  argNames?: (string | null)[];
   voidCast?: boolean;
   isFnCall?: boolean;
   loc: Loc;
@@ -686,6 +688,8 @@ export interface Call {
   path?: HierSeg[];
   args: Expr[];
   omitted?: boolean[];
+  /** Per argument, the name it was passed by (`.b(20)`), or null for a positional one. */
+  argNames?: (string | null)[];
 }
 
 /** $time, $clog2, $bits, $sformatf, and friends used inside expressions. */
