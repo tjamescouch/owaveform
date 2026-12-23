@@ -330,9 +330,17 @@ references (including indexed generate scopes) are supported.
   `unique`/`priority` in front is accepted and not checked. Not read: `$` as a
   bound, an array as a member of the set, and `casez`/`casex ... inside`. Icarus
   13.0 reads neither form; they are tested against their written-out spelling.
-- **System tasks inside a function** (`$display` and the rest) are ignored,
-  whether the function is called at run time or in a constant. At run time the
-  standard prints; this is gap 30 of `docs/SV-GAPS.md`.
+- **System tasks inside a function**: the ones that print (`$display`,
+  `$write`, `$info`, `$warning`, `$error`) run, and format the function's
+  arguments and locals. A function that prints is interpreted, not compiled.
+  The others are ignored inside a function: `$finish`, `$stop` and `$fatal`
+  (they would end the run from the middle of an expression), and `$monitor`
+  and `$strobe`. All of them are ignored when the function is run in a
+  constant, at elaboration. Two things to know: a `z` bit in an argument prints
+  as `x` (function arguments carry no `z`); and a function in a continuous
+  assignment is first evaluated at time 0 before the `initial` blocks run, so it
+  prints once with the values of that moment (Icarus runs the `initial` blocks
+  first; the standard leaves the order open).
 - **Constant functions**: a function called in a constant expression (a
   parameter's value, a range, a generate bound) is run at elaboration, on
   constants. It may be declared after the line that calls it, in the module, an

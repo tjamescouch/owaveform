@@ -1,4 +1,4 @@
-import type { Case, Cast, Expr, Num } from '@owaveform/grammar';
+import type { Case, Cast, Expr, Num, Str } from '@owaveform/grammar';
 import type {
   Design,
   KernelApi,
@@ -1128,6 +1128,22 @@ export function makeWideFn(fn: RtFunction, ctx: EvalCtx): (...args: bigint[]) =>
   };
 }
 
+/** The system tasks that print, which a function may run (LRM 1800-2017
+ * §13.4 forbids only what takes time). The rest are ignored inside a
+ * function: $finish, $stop and $fatal would end the run from the middle of
+ * an expression, and $monitor and $strobe schedule work for later. */
+export const FN_PRINT_TASKS: ReadonlySet<string> = new Set([
+  'display',
+  'write',
+  'info',
+  'warning',
+  'error',
+]);
+
+function fnSyscall(name: string, args: (RtExpr | Str)[], ctx: EvalCtx): void {
+  if (FN_PRINT_TASKS.has(name)) ctx.K.syscall?.(name, args, ctx);
+}
+
 function setLocal(ctx: EvalCtx, name: string, v: bigint): void {
   const w = ctx.LW![name];
   v &= maskB(w);
@@ -1273,6 +1289,7 @@ function execFnStmt(s: RtStmt, ctx: EvalCtx, fnName: string): FnFlow {
     case 'wait':
       throw new Error('wait statement inside function');
     case 'syscall':
+      fnSyscall(s.name, s.args as (RtExpr | Str)[], ctx);
       return 'normal';
     default:
       throw new Error('unsupported statement in function: ' + (s as { type?: string }).type);
@@ -1570,6 +1587,7 @@ function execFnStmt4(s: RtStmt, ctx: EvalCtx, fnName: string): FnFlow {
     case 'wait':
       throw new Error('wait statement inside function');
     case 'syscall':
+      fnSyscall(s.name, s.args as (RtExpr | Str)[], ctx);
       return 'normal';
     default:
       throw new Error('unsupported statement in function: ' + (s as { type?: string }).type);

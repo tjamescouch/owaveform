@@ -102,7 +102,9 @@ export class Kernel {
   private monitors: { fmt: string; args: RtExpr[]; lastVals: DisplayArg[] | null }[] = [];
   private combLoopWarned = false;
   private unknownTasks = new Set<string>();
-  private readonly ctx: EvalCtx;
+  private ctx: EvalCtx;
+  /** above zero while an expression is evaluated a second time (see evalWithZ) */
+  private mutedFnTasks = 0;
   private readonly evalE: (e: RtExpr) => number;
   private readonly traceEnabled: boolean;
   private readonly traceFilter: ReadonlySet<string> | null;
@@ -126,6 +128,18 @@ export class Kernel {
       }
     }
     this.K.sformatf = (args) => this.strToPlanes(this.formatArgs(args));
+    this.K.syscall = (name, args, fnCtx) => {
+      // format with the function's own context, so its arguments and locals
+      // are what the task prints
+      if (this.mutedFnTasks) return;
+      const outer = this.ctx;
+      this.ctx = fnCtx as EvalCtx;
+      try {
+        this.handleSyscall(name, args);
+      } finally {
+        this.ctx = outer;
+      }
+    };
     this.K.writeSig = (name, val, x = 0n) => {
       const sig = this.sigOrThrow(name);
       if (sig.wide) this.writePlanes(sig, { v: val & ~x, x });
@@ -314,7 +328,14 @@ export class Kernel {
 
   /** dual (value, zmask) evaluation — tristate drivers are always interpreted */
   evalWithZ(e: RtExpr, W?: number, S?: boolean): { v: number; z: number } {
-    return evalZ(e, this.ctx, W, S);
+    // a second pass over an expression eval4 has already run: a function in
+    // it must not print twice
+    this.mutedFnTasks++;
+    try {
+      return evalZ(e, this.ctx, W, S);
+    } finally {
+      this.mutedFnTasks--;
+    }
   }
 
   /** context of an assignment to `lv` (see the width calculus in eval.ts) */

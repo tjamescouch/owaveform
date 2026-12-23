@@ -174,6 +174,9 @@ export interface KernelApi {
   writeSig?: (name: string, val: bigint, x?: bigint) => void;
   writeSigSlice?: (name: string, lo: bigint, w: number, val: bigint, x?: bigint) => void;
   writeMem?: (name: string, idx: number, val: bigint) => void;
+  /** a printing system task ($display, $write, $info, $warning, $error) run
+   * inside a function; `ctx` carries the function's locals */
+  syscall?: (name: string, args: (RtExpr | Str)[], ctx: unknown) => void;
 }
 
 export interface SimOptions {

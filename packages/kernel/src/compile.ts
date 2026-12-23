@@ -9,6 +9,7 @@ import type { Case, Expr, Num } from '@owaveform/grammar';
 import type { CompiledExpr, Design, RtExpr, RtFunction, RtLValue, RtStmt } from './types.js';
 import { evalConstPlanesInContext, isPureConstAllowXZ, strToNum } from './constant.js';
 import {
+  FN_PRINT_TASKS,
   caseCtx,
   cmpCtx,
   constPos,
@@ -474,6 +475,9 @@ function fnStmtSrc(s: RtStmt, sc: CompileScope, fname: string, fwidth: number): 
       throw new Error('task call inside function');
     }
     case 'syscall':
+      // a printing task needs the interpreter, which has the function's
+      // locals to format; the others are ignored inside a function
+      if (FN_PRINT_TASKS.has(s.name)) throw new Error('not compilable: printing task in function');
       return '/* $-task in function: ignored */';
     case 'nba':
       throw new Error('non-blocking assignment inside function');
