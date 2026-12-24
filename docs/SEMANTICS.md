@@ -357,7 +357,11 @@ references (including indexed generate scopes) are supported.
   assignment (`d = divmod(17, 5, rem);`). Refused, with the function named: a
   call inside a larger expression (`1 + f(a, r)`, a condition, a
   non-blocking or continuous assignment), a call that drops the returned
-  value, and `function automatic`. The old port style (`output o;` in the
+  value, and a `function automatic` that calls itself or declares an unpacked
+  array (an `automatic` one that does neither runs as the same static task,
+  with its outputs and locals set fresh at the start of each call, which is
+  all `automatic` means for a function that is never live twice). The old
+  port style (`output o;` in the
   body) does not parse. Icarus 13.0 refuses these functions outright, so the
   tests hold them to the same program written as tasks.
 - **Whole unpacked arrays** (IEEE 1800-2017 7.6): `b = a`, `b <= a`,

@@ -86,6 +86,29 @@
       });
       stmts = stmts.map(returning);
     }
+    if (auto) {
+      // The task is static. A function runs in no time, so unless it calls
+      // itself (refused when the design is elaborated) only one call is ever
+      // live, and `automatic` then means just this: every call starts with
+      // its outputs and locals fresh. So set them at the top of the body, a
+      // local to its initialiser and the rest to x (0 in a 2-state type).
+      const fresh = () => ({ type: "num", width: 1, value: 0, fill: "x", xmask: 1 });
+      const set = (n, e) => ({ type: "ba", lv: { name: n, sel: null }, expr: e, loc });
+      const pre = [];
+      for (const p of all) if (p.dir === "output") pre.push(set(p.name, fresh()));
+      for (const d of decls) {
+        if (d.type !== "decl" && d.type !== "typeddecl") continue;
+        d.names.forEach((n, i) => {
+          if ((d.dims && d.dims[i]) || (d.mdims && d.mdims[i])) {
+            error(`automatic function '${name}' has an output argument and an unpacked array '${n}': not supported`);
+          }
+          const ini = d.inits && d.inits.find(x => x.name === n);
+          pre.push(set(n, ini && ini.init ? ini.init : fresh()));
+          if (ini) ini.init = null;
+        });
+      }
+      stmts = pre.concat(stmts);
+    }
     return {
       type: "task",
       name,
