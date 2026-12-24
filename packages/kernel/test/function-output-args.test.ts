@@ -162,10 +162,6 @@ describe('function output arguments', () => {
       /whole right-hand side/,
     );
     expect(refusal(`${DIVMOD}\ninitial divmod(7, 2, r);`)).toMatch(/returns a value: assign it/);
-    expect(
-      refusal(`function automatic void sq(input int a, output int o); o = a * a; endfunction
-initial sq(3, r);`),
-    ).toMatch(/an automatic function with an output argument is not supported: sq/);
     expect(refusal(`${DIVMOD}\ninitial d = divmod(7, 2);`)).toMatch(
       /function divmod expects 3 arguments, got 2/,
     );

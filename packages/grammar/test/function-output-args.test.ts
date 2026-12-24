@@ -47,6 +47,33 @@ describe('function output arguments (grammar)', () => {
     expect(text).not.toMatch(/"type":"return","expr":\{/);
   });
 
+  it('sets the outputs and locals of an automatic one at the top of its body', () => {
+    const f = item(`function automatic int g(input int a, output int o);
+      int s = 5;
+      logic [3:0] k;
+      o = a + s;
+      return k;
+    endfunction`);
+    expect(f.type).toBe('task');
+    expect(f.automatic).toBe(true);
+    const stmts = (
+      f.body as { stmts: { lv?: { name: string }; expr?: { fill?: string; value?: number } }[] }
+    ).stmts;
+    // o and g (the outputs) to x, s to its initialiser, k to x, then the body
+    expect(stmts.slice(0, 4).map((s) => [s.lv?.name, s.expr?.fill ?? s.expr?.value])).toEqual([
+      ['o', 'x'],
+      ['g', 'x'],
+      ['s', 5],
+      ['k', 'x'],
+    ]);
+    // the initialiser moved: the declaration no longer carries it
+    expect(JSON.stringify(f.decls)).not.toContain('"value":5');
+    const st = item(
+      'function void h(input int a, output int o); int s = 5; o = a + s; endfunction',
+    );
+    expect(JSON.stringify(st.decls)).toContain('"value":5');
+  });
+
   it('checks the end label', () => {
     expect(() =>
       item('function void sq(input int a, output int o); o = a; endfunction : other'),

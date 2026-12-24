@@ -473,6 +473,65 @@ function scrub<T extends object>(c: T): T {
   return c;
 }
 
+/** The tasks a statement calls, by flat name. */
+function taskCallsIn(st: RtStmt | null, into: Set<string>): void {
+  if (!st) return;
+  switch (st.type) {
+    case 'delay':
+    case 'event':
+    case 'wait':
+      return taskCallsIn(st.stmt, into);
+    case 'block':
+      for (const x of st.stmts) taskCallsIn(x, into);
+      return;
+    case 'if':
+      taskCallsIn(st.then, into);
+      return taskCallsIn(st.else, into);
+    case 'case':
+      for (const it of st.items) taskCallsIn(it.body, into);
+      return;
+    case 'for':
+    case 'while':
+    case 'dowhile':
+    case 'repeat':
+    case 'forever':
+      return taskCallsIn(st.body, into);
+    case 'taskcall':
+      if (!st.isFnCall) into.add(st.name);
+      return;
+    default:
+      return;
+  }
+}
+
+/**
+ * An automatic function with an output argument is run as a static task
+ * (see outputFunction in the grammar), which is only the same thing while
+ * it never calls itself, directly or through another task.
+ */
+function refuseRecursiveOutputFunctions(out: Design): void {
+  for (const [flat, task] of out.tasks ?? []) {
+    if (!task.automatic) continue;
+    const seen = new Set<string>();
+    const todo = [flat];
+    while (todo.length) {
+      const calls = new Set<string>();
+      taskCallsIn(out.tasks!.get(todo.pop()!)?.body ?? null, calls);
+      for (const c of calls) {
+        if (c === flat) {
+          throw new Error(
+            `automatic function '${task.name}' has an output argument and calls itself: not supported`,
+          );
+        }
+        if (!seen.has(c)) {
+          seen.add(c);
+          todo.push(c);
+        }
+      }
+    }
+  }
+}
+
 export function elaborate(ast: AstDesign, topName?: string): Design {
   const modules = new Map<string, Module>();
   for (const m of ast.modules) modules.set(m.name, m);
@@ -586,6 +645,7 @@ export function elaborate(ast: AstDesign, topName?: string): Design {
     elaboratePass2(pkgScope, rootScope, out, procBlockScopes, false);
   }
   elaboratePass2(rootScope, rootScope, out, procBlockScopes, false);
+  refuseRecursiveOutputFunctions(out);
   return out;
 }
 
@@ -1871,12 +1931,8 @@ function elaborateItemsPass1(
       }
 
       case 'task': {
-        if (item.automatic) {
-          throw new Error(
-            item.fromFunction
-              ? `an automatic function with an output argument is not supported: ${item.name} (a static one is)`
-              : 'automatic task is not supported: ' + item.name,
-          );
+        if (item.automatic && !item.fromFunction) {
+          throw new Error('automatic task is not supported: ' + item.name);
         }
         const flat = flatName(scope.path, item.name);
         scope.names.set(item.name, { kind: 'task', flat });
@@ -1931,6 +1987,7 @@ function elaborateItemsPass1(
           ports,
           body: { type: 'block', stmts: [] },
           ...(item.fromFunction ? { fromFunction: true } : {}),
+          ...(item.automatic ? { automatic: true } : {}),
           ...(item.result ? { result: item.result } : {}),
         };
         out.tasks!.set(flat, task);

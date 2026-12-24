@@ -129,6 +129,8 @@ export interface RtTask {
   body: RtStmt;
   /** A function with output arguments, kept as a task. */
   fromFunction?: boolean;
+  /** Such a function declared `automatic`: it may not call itself. */
+  automatic?: boolean;
   /** Its output port that carries the value it returns, if it returns one. */
   result?: string;
 }
