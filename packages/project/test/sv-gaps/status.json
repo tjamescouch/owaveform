@@ -113,7 +113,7 @@
   "package-explicit-import-in-header": "ok",
   "compilation-unit-scope": "ok",
   "interface-basic": "ok",
-  "interface-modport": "refused",
+  "interface-modport": "ok",
   "interface-task": "ok",
   "virtual-interface": "refused",
   "struct-port": "ok",

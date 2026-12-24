@@ -48,6 +48,8 @@ export interface Module {
   params: HeaderParam[];
   ports: PortItem[];
   items: Item[];
+  /** An interface's modports. */
+  modports?: Modport[];
   endLabel?: string | null;
   loc?: Loc;
 }
@@ -73,7 +75,16 @@ export interface IfacePort {
   type: 'iface';
   /** The interface's name. */
   iface: string;
+  /** The modport named after it, as in `bus_if.m b`. */
+  modport?: string;
   name: string;
+}
+
+/** One `modport` of an interface: the members a module may use through it. */
+export interface Modport {
+  name: string;
+  ports: { dir: 'input' | 'output' | 'inout' | 'ref' | 'import'; name: string }[];
+  loc?: Loc;
 }
 
 export interface AnsiPort {

@@ -323,9 +323,16 @@ Module
 // use it as a name still parse; it is read as the keyword only where a
 // description may start.
 Interface
-  = "interface" !IdChar __ name:Ident _ imports:(ImportDecl _)* params:ParamHeader? _ ports:PortList? _ ";" _ items:(Item _)* "endinterface" !IdChar endLbl:EndLabel?
+  = "interface" !IdChar __ name:Ident _ imports:(ImportDecl _)* params:ParamHeader? _ ports:PortList? _ ";" _ items:((ModportDecl / Item) _)* "endinterface" !IdChar endLbl:EndLabel?
     { if (endLbl && endLbl !== name) error(`endinterface label '${endLbl}' does not match interface '${name}'`);
       const imps = imports.map(i => i[0]);
+      const modports = items.map(i => i[0]).filter(i => i.type === "modport").flatMap(i => i.modports);
+      const seenMp = new Set();
+      for (const m of modports) {
+        if (seenMp.has(m.name)) error(`modport '${m.name}' is declared twice in interface '${name}'`);
+        seenMp.add(m.name);
+      }
+      items = items.filter(i => i[0].type !== "modport");
       return {
         type: "module",
         isInterface: true,
@@ -334,9 +341,39 @@ Interface
         params: params || [],
         ports: ports || [],
         items: items.map(i => i[0]),
+        ...(modports.length ? { modports } : {}),
         ...(endLbl ? { endLabel: endLbl } : {}),
         loc: location()
       }; }
+
+// `modport m (input a, b, output c, import send), s (...);` names a view of
+// the interface: the members a module taking `bus_if.m` may use, and which
+// way each signal goes as that module sees it (IEEE 1800-2017 25.5). A
+// direction carries on to the names after it until the next one. Modport
+// expressions (`.name(expr)`), `export`, clocking blocks and full task
+// prototypes are not read.
+ModportDecl
+  = "modport" !IdChar __ head:ModportItem tail:(_ "," _ ModportItem)* _ ";"
+    { return { type: "modport", modports: [head, ...tail.map(t => t[3])] }; }
+
+ModportItem
+  = name:Ident _ "(" _ head:ModportPort tail:(_ "," _ ModportPort)* _ ")"
+    { const ports = [];
+      let dir = null;
+      for (const p of [head, ...tail.map(t => t[3])]) {
+        if (p.dir) dir = p.dir;
+        if (!dir) error(`modport '${name}': '${p.name}' has no direction`);
+        if (ports.some(q => q.name === p.name)) error(`modport '${name}' lists '${p.name}' twice`);
+        ports.push({ dir, name: p.name });
+      }
+      return { name, ports, loc: location() }; }
+
+ModportPort
+  = dir:ModportDir __ name:Ident { return { dir, name }; }
+  / name:Ident { return { dir: null, name }; }
+
+ModportDir
+  = d:("input" / "output" / "inout" / "ref" / "import") !IdChar { return d; }
 
 ParamHeader
   = "#" _ "(" _ head:HeaderParam tail:(_ "," _ HeaderParam)* _ ")"
@@ -420,7 +457,8 @@ PortItem
     { if (init && dir !== "output") error("only an output port can have an initial value");
       return { type: "ansi", dir, kind: null, signed: false, ...packRangeProps(ranges), name,
                ...(init ? { init: init[3] } : {}) }; }
-  / iface:Ident __ name:Ident { return { type: "iface", iface, name }; }
+  / iface:Ident mp:(_ "." _ Ident)? __ name:Ident
+    { return { type: "iface", iface, ...(mp ? { modport: mp[3] } : {}), name }; }
   / name:Ident { return { type: "plain", name }; }
 
 // Contextual SV types (bit, logic, byte, shortint, int, longint) are not
