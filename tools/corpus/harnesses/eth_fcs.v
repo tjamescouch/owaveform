@@ -26,6 +26,8 @@ module tb;
 
   reg [7:0] frame [0:8];
   integer i;
+  integer frames;
+  initial frames = 0;
   initial begin
     // Standard CRC-32 check string "123456789" -> 0xCBF43926
     frame[0] = 8'h31; frame[1] = 8'h32; frame[2] = 8'h33;
@@ -34,21 +36,32 @@ module tb;
 
     rst = 1'b1; s_tdata = 8'h0; s_tvalid = 1'b0; s_tlast = 1'b0; s_tuser = 1'b0;
     repeat (3) @(posedge clk);
-    rst = 1'b0;
+    rst <= 1'b0;
     @(posedge clk);
 
     for (i = 0; i < 9; i = i + 1) begin
-      s_tdata = frame[i];
-      s_tvalid = 1'b1;
-      s_tlast = (i == 8);
+      // non-blocking, so the design samples the old values on this edge in
+      // every simulator: with blocking assignments the order of this process
+      // and the design's is a race, and Icarus never saw the last byte
+      s_tdata <= frame[i];
+      s_tvalid <= 1'b1;
+      s_tlast <= (i == 8);
       @(posedge clk);
       while (!s_tready) @(posedge clk);
     end
-    s_tvalid = 1'b0; s_tlast = 1'b0;
-    repeat (4) begin
-      @(posedge clk);
-      #1 if (fcs_valid) $display("FCS=%h", fcs);
-    end
+    s_tvalid <= 1'b0; s_tlast <= 1'b0;
+    repeat (4) @(posedge clk);
+    $display("frames=%0d", frames);
     $finish;
+  end
+
+  // output_fcs_valid is high for one clock, the one after the last byte is
+  // taken, so it is watched on every edge: a check placed after the stimulus
+  // loop comes one clock too late and prints nothing.
+  always @(posedge clk) begin
+    #1 if (fcs_valid) begin
+      $display("FCS=%h", fcs);
+      frames = frames + 1;
+    end
   end
 endmodule
