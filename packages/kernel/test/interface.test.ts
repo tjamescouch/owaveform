@@ -2,7 +2,8 @@
 // that other modules take as a port. Inside the module, the port is another
 // name for the instance connected to it, so `b.data` is a hierarchical
 // reference into that instance. Signals, parameters, processes, functions
-// and tasks of the interface all work through it; `modport` is not in yet.
+// and tasks of the interface all work through it. (`modport`: see
+// interface-modport.test.ts.)
 //
 // Icarus 13.0 runs interfaces but not interface ports ("Errors in port
 // declarations"), so the oracle is the same design with the ports replaced

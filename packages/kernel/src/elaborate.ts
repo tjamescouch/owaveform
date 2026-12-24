@@ -179,6 +179,49 @@ interface LexScope {
   genblkCount: number;
   /** Per-scope synthetic procedural block counter (`__blk1`, `__blk2`, ...). */
   procBlkCount: number;
+  /** An interface instance's modports: member name -> direction, by modport. */
+  modports?: Map<string, Map<string, string>>;
+  /**
+   * Set on the copy of an interface instance's scope that a port taking one
+   * of its modports is bound to: only the members listed are reachable.
+   */
+  view?: ModportView;
+}
+
+interface ModportView {
+  name: string;
+  iface: string;
+  dirs: Map<string, string>;
+}
+
+/** What a reference that went through a modport found: the member's direction there. */
+interface ModportHit {
+  dir: string;
+  member: string;
+  view: ModportView;
+}
+
+/** A module may not drive what its modport gives it as an input. */
+function refuseModportInputWrite(target: string, hit: ModportHit | undefined): void {
+  if (hit?.dir !== 'input') return;
+  throw new Error(
+    `assignment to ${target}: '${hit.member}' is an input of modport '${hit.view.name}' of interface ${hit.view.iface}`,
+  );
+}
+
+/**
+ * The direction `name` has in the modport `scope` is seen through, if it is
+ * seen through one. A member the modport does not list is not reachable; the
+ * interface's parameters always are.
+ */
+function modportHit(scope: LexScope, name: string): ModportHit | undefined {
+  const view = scope.view;
+  if (!view || scope.params.has(name)) return undefined;
+  const dir = view.dirs.get(name);
+  if (dir === undefined) {
+    throw new Error(`'${name}' is not in modport '${view.name}' of interface ${view.iface}`);
+  }
+  return { dir, member: name, view };
 }
 
 const ARRAY_QUERY_FNS = new Set([
@@ -1323,6 +1366,26 @@ function instantiatePass1(
     modUnitScopes,
   );
 
+  if (mod.modports) {
+    const table = new Map<string, Map<string, string>>();
+    for (const mp of mod.modports) {
+      const dirs = new Map<string, string>();
+      for (const m of mp.ports) {
+        const ent = modScope.names.get(m.name);
+        const routine = ent?.kind === 'fn' || ent?.kind === 'task';
+        if (!ent || routine !== (m.dir === 'import')) {
+          throw errWithLoc(
+            `modport '${mp.name}' of interface ${mod.name}: '${m.name}' is not a ${m.dir === 'import' ? 'task or function' : 'signal'} of the interface`,
+            mp.loc,
+          );
+        }
+        dirs.set(m.name, m.dir);
+      }
+      table.set(mp.name, dirs);
+    }
+    modScope.modports = table;
+  }
+
   const ports: PortInfo[] = mod.ports
     .filter((p) => p.type !== 'iface')
     .map((p) => {
@@ -2081,7 +2144,19 @@ function elaborateItemsPass1(
               : conns[i];
             const given = conn?.wildcard || conn?.implicit ? p.name : null;
             const e = conn?.expr;
-            const actual = given ?? (e && e.type === 'id' && !e.path?.length ? e.name : null);
+            // `b`, or `b.m` to choose the modport where the instance is connected
+            const esteps = e && e.type === 'id' ? e.steps : undefined;
+            const viaConn =
+              esteps?.length === 2 && esteps.every((st) => st.sels.length === 0)
+                ? esteps[1].name
+                : undefined;
+            const actual =
+              given ??
+              (viaConn !== undefined
+                ? esteps![0].name
+                : e && e.type === 'id' && !e.path?.length && !e.steps
+                  ? e.name
+                  : null);
             const what = `interface port '${p.name}' of ${childMod.name} '${item.inst}'`;
             if (!conn || actual === null) {
               throw errWithLoc(
@@ -2105,6 +2180,27 @@ function elaborateItemsPass1(
                 `${what}: '${actual}' is ${targetMod?.isInterface ? 'an instance of interface ' + targetMod.name : 'not an interface instance'}, not of interface ${p.iface}`,
                 item.loc,
               );
+            }
+            // the modport: named by the port, by the connection, or already
+            // chosen further up when `actual` is itself a port of this module
+            const wanted = [p.modport, viaConn, target.view?.name].filter(
+              (n): n is string => n !== undefined,
+            );
+            if (wanted.some((n) => n !== wanted[0])) {
+              throw errWithLoc(
+                `${what}: '${actual}' is connected through modport '${viaConn ?? target.view!.name}', the port ${p.modport ? "takes modport '" + p.modport + "'" : "is seen through modport '" + target.view!.name + "'"}`,
+                item.loc,
+              );
+            }
+            if (wanted.length > 0 && !target.view) {
+              const dirs = target.modports?.get(wanted[0]);
+              if (!dirs) {
+                throw errWithLoc(
+                  `${what}: interface ${p.iface} has no modport '${wanted[0]}'`,
+                  item.loc,
+                );
+              }
+              target = { ...target, view: { name: wanted[0], iface: p.iface, dirs } };
             }
             ifaceBinds.set(p.name, target);
             if (!conn.wildcard) used.add(conn);
@@ -2259,7 +2355,7 @@ function resolveHierarchicalChain(
   rootScope: LexScope,
   steps: HierStep[],
   rawLabel: string,
-): { base: ResolvedRef; ops: ProjOp[] } {
+): { base: ResolvedRef; ops: ProjOp[]; modport?: ModportHit } {
   const firstStep = steps[0];
   const { key: key0 } = stepToScopeKey(curScope, firstStep, rawLabel);
   let target: LexScope | undefined;
@@ -2292,6 +2388,7 @@ function resolveHierarchicalChain(
       if (step.sels.length === 0) {
         const nextChild = cur.children.get(step.name);
         if (nextChild) {
+          modportHit(cur, step.name);
           cur = nextChild;
           continue;
         }
@@ -2304,6 +2401,7 @@ function resolveHierarchicalChain(
               'unknown hierarchical reference: ' + formatHierLabel(curScope, steps, rawLabel),
             );
           }
+          modportHit(cur, step.name);
           cur = nextChild;
           continue;
         }
@@ -2311,9 +2409,11 @@ function resolveHierarchicalChain(
     }
     const found = scopeEntryToRef(cur, step.name);
     if (found) {
+      const hit = modportHit(cur, step.name);
       return {
         base: found,
         ops: stepsToOps(step.sels, steps.slice(i + 1)),
+        ...(hit ? { modport: hit } : {}),
       };
     }
     throw new Error(
@@ -2388,11 +2488,15 @@ function resolveHierarchical(
   for (let i = 1; i < prefix.length; i++) {
     const next: LexScope | undefined = cur.children.get(prefix[i]);
     if (!next) throw new Error('unknown hierarchical reference: ' + label);
+    modportHit(cur, prefix[i]);
     cur = next;
   }
 
   const found = scopeEntryToRef(cur, leaf);
-  if (found) return found;
+  if (found) {
+    modportHit(cur, leaf);
+    return found;
+  }
   throw new Error('unknown hierarchical reference: ' + label);
 }
 
@@ -2495,7 +2599,7 @@ function elaboratePass2(
     ref: RefLike,
     locals?: Locals,
     allowImplicit = false,
-  ): { base: ResolvedRef; ops: ProjOp[] } | null => {
+  ): { base: ResolvedRef; ops: ProjOp[]; modport?: ModportHit } | null => {
     const steps = toChainSteps(ref);
     const first = steps[0];
 
@@ -2579,7 +2683,7 @@ function elaboratePass2(
     curScope: LexScope,
     ref: RefLike,
     locals?: Locals,
-  ): { base: ResolvedRef; ops: ProjOp[] } => {
+  ): { base: ResolvedRef; ops: ProjOp[]; modport?: ModportHit } => {
     return tryResolveChain(curScope, ref, locals, true)!;
   };
 
@@ -3851,7 +3955,8 @@ function elaboratePass2(
         },
       };
     }
-    const { base, ops } = resolveChain(curScope, lv, locals);
+    const { base, ops, modport } = resolveChain(curScope, lv, locals);
+    refuseModportInputWrite(lv.name, modport);
     if (base.kind === 'param') throw new Error('assignment to parameter: ' + lv.name);
     if (base.kind === 'fn' || base.kind === 'task') {
       throw new Error(`assignment to ${base.kind}: ${lv.name}`);
@@ -4039,6 +4144,7 @@ function elaboratePass2(
     const resolved = tryResolveChain(curScope, lv, locals, false);
     if (!resolved) return null;
     const { base, ops } = resolved;
+    refuseModportInputWrite(lv.name, resolved.modport);
 
     if (base.kind === 'mem' && ops.length === 0) {
       const items = expandPatternItems(curScope, rhs, base);
@@ -5102,8 +5208,15 @@ function elaboratePass2(
       if (conns.length > ports.length) throw new Error(`too many connections on ${instName}`);
       conns.forEach((c, i) => pairs.push({ port: ports[i], expr: c.expr }));
     }
+    // an output or inout port drives what it is connected to
+    const refuseDrivenInputs = (lv: LValue | null): void => {
+      if (!lv) return;
+      if (lv.parts) return lv.parts.forEach(refuseDrivenInputs);
+      refuseModportInputWrite(lv.name, tryResolveChain(scope, lv, undefined, false)?.modport);
+    };
     for (const { port, expr } of pairs) {
       if (!expr) continue;
+      if (port.dir !== 'input') refuseDrivenInputs(exprToLValue(expr));
       if (port.dir === 'inout') {
         const cloned = cloneExprIn(scope, expr, undefined, port.typeInfo);
         if (cloned.type !== 'id')

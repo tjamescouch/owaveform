@@ -385,8 +385,16 @@ references (including indexed generate scopes) are supported.
   Refused, by name: a connection that is not a bare name of an instance of
   that interface, an interface instance declared after the instance it is
   connected to, an interface as the top, and a module with an interface port
-  as the top. Not yet: `modport`, `virtual interface`, the generic
-  `interface` port, arrays of interface instances, and synthesis of a module
+  as the top. A `modport` names a view of the interface: a port written
+  `bus_if.m b`, or connected as `.b(bus.m)`, reaches only the members
+  modport `m` lists (the interface's parameters always), tasks and functions
+  only when listed with `import`, and may not drive a member listed as
+  `input`, by any assignment, task output or port connection; reading an
+  `output` is allowed, as it is for a port. A port passed on keeps its
+  modport, and naming a different one below is refused. The directions add
+  nothing to a legal design. Not read: modport expressions (`.name(expr)`),
+  `export`, task prototypes and clocking blocks in a modport. Not yet:
+  `virtual interface`, the generic `interface` port, arrays of interface instances, and synthesis of a module
   with an interface port. `interface` is read as the keyword only where a
   description starts, so a Verilog source that uses it as a name still
   parses. Icarus 13.0 runs interfaces but not interface ports; the tests
