@@ -259,11 +259,27 @@ export class Kernel {
       }
       if (lv.memSlice) collectReads(lv.memSlice.lsb, design, reads);
     };
+    // Wiring: an assign that only renames, selects from or inverts one
+    // signal (a port connection, `assign w = clk`, `.clk_n(~clk)`). Such a
+    // net has its value from the start, as the signal it follows has, so it
+    // is settled below before any process waits on it: `logic clk = 1;` is
+    // then no more an edge inside the module it is connected to than where
+    // it is declared (Icarus-matched).
+    const wiring: { proc: Wakeable; src: string; dst: string; done: boolean }[] = [];
+    const wiringInto = new Map<string, typeof wiring>();
     const listenAssign = (a: (typeof design.assigns)[number], proc: Wakeable) => {
       const reads = collectReads(a.expr, design, new Set());
+      const src = reads.size === 1 && isWiringExpr(a.expr) ? [...reads][0] : undefined;
       collectLvSelReads(a.lv, reads);
       this.listen(reads, { edge: null, wake: proc });
       this.enqueue(proc); // initial evaluation at t=0
+      if (src !== undefined && reads.size === 1 && !a.lv.parts && !a.lv.mem && this.S[src]) {
+        const w = { proc, src, dst: a.lv.name, done: false };
+        wiring.push(w);
+        let list = wiringInto.get(w.dst);
+        if (!list) wiringInto.set(w.dst, (list = []));
+        list.push(w);
+      }
     };
     for (const [sig, drivers] of wholeBySig) {
       // every whole-signal assign resolves through the z-aware path so high
@@ -299,6 +315,16 @@ export class Kernel {
       const proc = new ContAssignProc(this, a.lv, a.expr);
       listenAssign(a, proc);
     }
+
+    // settle the wiring, each net after the one it follows; no process is
+    // listening yet, so nothing here is an event
+    const settle = (w: (typeof wiring)[number]): void => {
+      if (w.done) return;
+      w.done = true;
+      for (const up of wiringInto.get(w.src) ?? []) settle(up);
+      w.proc.run();
+    };
+    for (const w of wiring) settle(w);
 
     // behavioral processes
     for (const def of design.processes) {
@@ -1468,6 +1494,21 @@ class ContAssignProc implements Wakeable {
 
   run(): void {
     this.kernel.assign(this.lv, this.expr);
+  }
+}
+
+/** one signal, renamed, selected from or inverted: see the wiring note in the constructor */
+function isWiringExpr(e: RtExpr): boolean {
+  switch (e.type) {
+    case 'id':
+    case 'sel':
+      return true;
+    case 'un':
+      return e.op !== '-' && isWiringExpr(e.e);
+    case 'concat':
+      return e.parts.length === 1 && isWiringExpr(e.parts[0]);
+    default:
+      return false;
   }
 }
 

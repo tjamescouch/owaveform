@@ -151,6 +151,20 @@ documented here. The seed differential corpus lives in
   what generated and hand-written test code means.
 - Continuous assigns are level-sensitive processes; `assign` order is not
   significant. Multiple drivers are not diagnosed — last write wins per event.
+- **Wiring has its value from the start.** A declaration initialiser is not an
+  event, and neither is its arrival on a net that only renames, selects from or
+  inverts one signal: a port connection, `assign w = clk`, `.clk_n(~clk)`, a
+  bit or part select, `!`, a reduction, a `buf` or `not` gate. These are
+  settled before any process starts, so with `logic clk = 1;` in the testbench
+  an `always @(posedge clk)` in the module under test does not run at time 0,
+  as it does not in the testbench itself. Every other continuous assignment is
+  first evaluated at time 0 and its change from x is an event. The standard
+  leaves the order at time 0 open; this is Icarus's for every form above and
+  for binary operators, `?:`, unary minus and concatenations. Two known
+  differences, both the other way in Icarus 13.0: a copy that zero-extends
+  (`wire [3:0] q = r;` with a 1-bit `r`) is an event there and not here, and
+  a net driven by a sized constant (`assign w = 1'b1;`) is an event here and
+  not there.
 - **Combinational loop guard:** an active-region budget (100k wakeups) and delta
   budget (10k) per time step; on breach the sim warns (`combinational loop did not
 settle…`) and moves on instead of hanging.
