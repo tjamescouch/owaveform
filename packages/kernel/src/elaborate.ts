@@ -3549,6 +3549,27 @@ function elaboratePass2(
       case 'un':
         return scrub({ ...e, e: cloneExprIn(curScope, e.e, locals) as Expr });
       case 'bin': {
+        if (e.op === '==' || e.op === '!=' || e.op === '===' || e.op === '!==') {
+          // unpacked arrays compare element by element (IEEE 1800-2017 7.6)
+          const l = arrayElements(curScope, e.l, locals);
+          const r = l && arrayElements(curScope, e.r, locals);
+          if (l && r) {
+            if (l.length !== r.length) {
+              throw new Error(
+                `unpacked arrays of ${l.length} and ${r.length} elements cannot be compared`,
+              );
+            }
+            const equal = e.op === '==' || e.op === '===';
+            const each = l.map((x, i): Expr => ({ type: 'bin', op: e.op, l: x, r: r[i] }));
+            const all = each.reduce((acc, x): Expr => ({
+              type: 'bin',
+              op: equal ? '&' : '|',
+              l: acc,
+              r: x,
+            }));
+            return cloneExprIn(curScope, all, locals);
+          }
+        }
         if (
           ['==', '!=', '===', '!==', '==?', '!=?'].includes(e.op) &&
           (e.l.type === 'pattern' || e.r.type === 'pattern')
@@ -3745,7 +3766,10 @@ function elaboratePass2(
 
     if (base.kind === 'mem') {
       if (ops.length === 0 || ops[0].kind !== 'sel' || ops[0].sel.type !== 'bit') {
-        throw new Error('memory writes need a word index: ' + lv.name);
+        throw new Error(
+          `memory writes need a word index: ${lv.name} (a whole unpacked array takes ` +
+            `an assignment pattern, an array of the same size, or a slice of one)`,
+        );
       }
       const idxExpr = cloneExprIn(curScope, ops[0].sel.idx, locals) as Expr;
       const wordLv: RtLValue = {
@@ -3807,6 +3831,61 @@ function elaboratePass2(
     return cloneLValueDetailed(curScope, lv, locals, false).lv;
   }
 
+  /**
+   * The elements of a whole one-dimensional unpacked array `a`, or of a
+   * constant slice of one `a[1:2]`, as the reads `a[i]`, left to right as
+   * written. Null for anything else.
+   */
+  function arrayElements(curScope: LexScope, e: Expr, locals?: Locals): Expr[] | null {
+    if (e.type === 'cond') {
+      // `sel ? a : b` of two arrays chooses element by element
+      const t = arrayElements(curScope, e.t, locals);
+      const f = t && arrayElements(curScope, e.f, locals);
+      if (!t || !f) return null;
+      if (t.length !== f.length) {
+        throw new Error(
+          `the two arrays of a conditional have ${t.length} and ${f.length} elements`,
+        );
+      }
+      return t.map((x, i): Expr => ({ type: 'cond', c: e.c, t: x, f: f[i] }));
+    }
+    if (e.type !== 'id' && e.type !== 'sel') return null;
+    const at = { name: e.name, path: e.path, steps: e.steps };
+    if (e.type === 'sel' && (e.sels?.length || e.sel?.type !== 'part')) return null;
+    let resolved: ReturnType<typeof tryResolveChain>;
+    try {
+      resolved = tryResolveChain(curScope, { ...at, sel: null }, locals, false);
+    } catch {
+      return null;
+    }
+    if (!resolved || resolved.base.kind !== 'mem' || resolved.ops.length !== 0) return null;
+    const base = resolved.base;
+    let from = base.left;
+    let to = base.right;
+    if (e.type === 'sel' && e.sel?.type === 'part') {
+      from = constAt(curScope, e.sel.msb);
+      to = constAt(curScope, e.sel.lsb);
+      const lo = Math.min(base.left, base.right);
+      const hi = Math.max(base.left, base.right);
+      if (from < lo || from > hi || to < lo || to > hi) {
+        throw new Error(
+          `slice [${from}:${to}] is outside unpacked array '${e.name}' [${base.left}:${base.right}]`,
+        );
+      }
+      if (from !== to && from < to !== base.left < base.right) {
+        throw new Error(
+          `slice [${from}:${to}] runs against the declared direction of unpacked array '${e.name}' [${base.left}:${base.right}]`,
+        );
+      }
+    }
+    const step = from <= to ? 1 : -1;
+    const out_: Expr[] = [];
+    for (let i = from; i !== to + step; i += step) {
+      out_.push({ type: 'sel', ...at, sel: { type: 'bit', idx: numNode(i) } } as Expr);
+    }
+    return out_;
+  }
+
   function tryExpandUnpackedPatternAssign(
     curScope: LexScope,
     kind: 'ba' | 'nba',
@@ -3815,7 +3894,23 @@ function elaboratePass2(
     loc: Loc,
     locals?: Locals,
   ): RtStmt | null {
-    if (lv.parts || rhs.type !== 'pattern') return null;
+    if (lv.parts) return null;
+    if (rhs.type !== 'pattern') {
+      // `b = a` and `b = a[1:2]` between unpacked arrays (IEEE 1800-2017
+      // 7.6): the pattern of the source's elements, so a source that is also
+      // the target is read whole before any element is written
+      const target = arrayElements(curScope, { type: 'id', ...lv } as Expr, locals);
+      if (!target) return null;
+      const source = arrayElements(curScope, rhs, locals);
+      if (!source) return null;
+      if (source.length !== target.length) {
+        throw errWithLoc(
+          `unpacked array '${lv.name}' has ${target.length} elements, the array assigned to it has ${source.length}`,
+          loc,
+        );
+      }
+      rhs = { type: 'pattern', items: source };
+    }
     const resolved = tryResolveChain(curScope, lv, locals, false);
     if (!resolved) return null;
     const { base, ops } = resolved;

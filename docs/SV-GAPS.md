@@ -28,23 +28,23 @@ Icarus accepts the program. A probe is a survey entry, not the feature's test:
 each feature still lands with grammar tests, kernel tests and a differential
 test, as `CLAUDE.md` requires.
 
-## Where it stands (main at `b57260e`, 22 Dec 2026)
+## Where it stands (23 Dec 2026, counted from `status.json`)
 
 | area                    |  ok | refused | wrong | crash |
 | ----------------------- | --: | ------: | ----: | ----: |
-| types                   |  21 |      38 |       |       |
-| expressions             |  11 |       8 |       |       |
-| statements              |   9 |       8 |       |       |
-| functions and tasks     |  13 |       7 |       |       |
+| types                   |  30 |      29 |       |       |
+| expressions             |  15 |       4 |       |       |
+| statements              |  15 |       2 |       |       |
+| functions and tasks     |  16 |       5 |       |       |
 | processes and timing    |   8 |      17 |       |       |
-| hierarchy               |  14 |      17 |       |       |
-| nets                    |   2 |      13 |     6 |       |
+| hierarchy               |  22 |       9 |       |       |
+| nets                    |   3 |      13 |     5 |       |
 | classes                 |     |       6 |       |       |
-| assertions              |     |      10 |       |       |
-| system tasks            |   9 |       8 |     3 |     3 |
-| preprocessor            |   2 |       4 |       |       |
+| assertions              |   6 |       4 |       |       |
+| system tasks            |   9 |      11 |     3 |       |
+| preprocessor            |   4 |       2 |       |       |
 | whole design (RTL FIFO) |   1 |         |       |       |
-| **total**               |  90 |     136 |     9 |     3 |
+| **total**               | 129 |     102 |     8 |       |
 
 What works is the synthesizable core: `logic` and the 2-state integers, `enum`,
 `typedef`, packed structs and unions, packed and unpacked arrays, casts, `==?`,

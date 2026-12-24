@@ -360,6 +360,17 @@ references (including indexed generate scopes) are supported.
   value, and `function automatic`. The old port style (`output o;` in the
   body) does not parse. Icarus 13.0 refuses these functions outright, so the
   tests hold them to the same program written as tasks.
+- **Whole unpacked arrays** (IEEE 1800-2017 7.6): `b = a`, `b <= a`,
+  `b = a[1:2]` (a constant slice, in the declared direction), `a == b`,
+  `a != b`, `a === b`, `a !== b` and `sel ? a : b` between one-dimensional
+  arrays of the same size are expanded into their elements at elaboration.
+  `==` is the AND of the element comparisons and `!=` the OR. Refused, by
+  name: sizes that differ, a slice outside the array or against its
+  direction. Not yet: a slice as the target (`b[0:1] = a`), a declaration
+  initialised from an array (`int b [3] = a;`), a continuous assignment,
+  arrays as arguments, and two-dimensional arrays. Icarus 13.0 refuses all of
+  these forms, so the tests hold them to the same program written out
+  element by element.
 - **System tasks inside a function**: the ones that print (`$display`,
   `$write`, `$info`, `$warning`, `$error`) run, and format the function's
   arguments and locals. A function that prints is interpreted, not compiled.
