@@ -42,9 +42,9 @@ test, as `CLAUDE.md` requires.
 | classes                 |     |       6 |       |       |
 | assertions              |   6 |       4 |       |       |
 | system tasks            |   9 |      11 |     3 |       |
-| preprocessor            |   4 |       2 |       |       |
+| preprocessor            |   6 |         |       |       |
 | whole design (RTL FIFO) |   1 |         |       |       |
-| **total**               | 131 |     100 |     8 |       |
+| **total**               | 133 |      98 |     8 |       |
 
 What works is the synthesizable core: `logic` and the 2-state integers, `enum`,
 `typedef`, packed structs and unions, packed and unpacked arrays, casts, `==?`,
