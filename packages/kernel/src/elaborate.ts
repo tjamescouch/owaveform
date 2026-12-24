@@ -554,9 +554,10 @@ export function elaborate(ast: AstDesign, topName?: string): Design {
   else
     top =
       modules.get('top') ??
-      ast.modules.filter((m) => !instantiated.has(m.name)).at(-1) ??
+      ast.modules.filter((m) => !instantiated.has(m.name) && !m.isInterface).at(-1) ??
       ast.modules.at(-1);
   if (!top) throw new Error('no module to elaborate' + (topName ? `: ${topName}` : ''));
+  if (top.isInterface) throw new Error(`'${top.name}' is an interface: the top must be a module`);
 
   const out: Design = {
     name: top.name,
@@ -1165,12 +1166,28 @@ function instantiatePass1(
   packages: Map<string, LexScope>,
   modUnitScopes: Map<Module, LexScope | null>,
   instLoc?: Loc,
+  ifaceBinds?: Map<string, LexScope>,
 ): { scope: LexScope; ports: PortInfo[] } {
   if (stack.has(mod.name)) {
     throw errWithLoc('recursive instantiation of module ' + mod.name, instLoc);
   }
   const nextStack = new Set(stack).add(mod.name);
   const modScope = createScope('module', path, modUnitScopes.get(mod) ?? null, mod.name, packages);
+  // An interface port is another name for the interface instance connected
+  // to it: `b.data` in this module is then an ordinary hierarchical
+  // reference into that instance. Bound first, so instances inside this
+  // module can pass the port on.
+  for (const p of mod.ports) {
+    if (p.type !== 'iface') continue;
+    const target = ifaceBinds?.get(p.name);
+    if (!target) {
+      throw errWithLoc(
+        `interface port '${p.name}' of module ${mod.name} is not connected to an instance of interface ${p.iface}`,
+        instLoc,
+      );
+    }
+    modScope.children.set(p.name, target);
+  }
   // before the header's parameters, which may call a function of the body
   registerConstFns(modScope, mod.items);
 
@@ -1249,6 +1266,10 @@ function instantiatePass1(
   // Declare module ports in declaration order.
   let prevAnsi: (typeof mod.ports)[number] | null = null;
   for (const p of mod.ports) {
+    if (p.type === 'iface') {
+      prevAnsi = null;
+      continue;
+    }
     const eff = p.type === 'ansi' ? p : prevAnsi;
     if (p.type === 'ansi') {
       prevAnsi = p;
@@ -1302,22 +1323,24 @@ function instantiatePass1(
     modUnitScopes,
   );
 
-  const ports: PortInfo[] = mod.ports.map((p) => {
-    const name = p.name;
-    const flat = modScope.names.get(name)?.flat ?? flatName(path, name);
-    const sig = out.signals.get(flat);
-    const dir = sig?.dir;
-    if (!dir) throw new Error(`port ${name} of ${mod.name} has no direction`);
-    const hasDefault = !!(p.type === 'ansi' && p.init);
-    const typeInfo = modScope.types.get(name);
-    return {
-      name,
-      dir,
-      flat,
-      ...(hasDefault ? { hasDefault: true } : {}),
-      ...(typeInfo ? { typeInfo } : {}),
-    };
-  });
+  const ports: PortInfo[] = mod.ports
+    .filter((p) => p.type !== 'iface')
+    .map((p) => {
+      const name = p.name;
+      const flat = modScope.names.get(name)?.flat ?? flatName(path, name);
+      const sig = out.signals.get(flat);
+      const dir = sig?.dir;
+      if (!dir) throw new Error(`port ${name} of ${mod.name} has no direction`);
+      const hasDefault = !!(p.type === 'ansi' && p.init);
+      const typeInfo = modScope.types.get(name);
+      return {
+        name,
+        dir,
+        flat,
+        ...(hasDefault ? { hasDefault: true } : {}),
+        ...(typeInfo ? { typeInfo } : {}),
+      };
+    });
 
   return { scope: modScope, ports };
 }
@@ -2044,6 +2067,50 @@ function elaborateItemsPass1(
             childValOverrides.set(slot.name, substConstExpr(c.expr, scope.paramEnv));
           }
         });
+        // interface ports: find the instance each is connected to, and take
+        // those connections out of the list the signal ports are matched to
+        const ifaceBinds = new Map<string, LexScope>();
+        let conns: Conn[] = item.conns;
+        if (childMod.ports.some((p) => p.type === 'iface')) {
+          const named = conns.some((c) => c.name !== null || c.wildcard);
+          const used = new Set<Conn>();
+          childMod.ports.forEach((p, i) => {
+            if (p.type !== 'iface') return;
+            const conn = named
+              ? (conns.find((c) => c.name === p.name) ?? conns.find((c) => c.wildcard))
+              : conns[i];
+            const given = conn?.wildcard || conn?.implicit ? p.name : null;
+            const e = conn?.expr;
+            const actual = given ?? (e && e.type === 'id' && !e.path?.length ? e.name : null);
+            const what = `interface port '${p.name}' of ${childMod.name} '${item.inst}'`;
+            if (!conn || actual === null) {
+              throw errWithLoc(
+                `${what} must be connected to an instance of interface ${p.iface}, by name`,
+                item.loc,
+              );
+            }
+            let target: LexScope | undefined;
+            for (let s: LexScope | null = scope; s !== null && !target; s = s.lexicalParent) {
+              target = s.children.get(actual);
+            }
+            if (!target) {
+              throw errWithLoc(
+                `${what}: no interface instance '${actual}' is declared before this instance`,
+                item.loc,
+              );
+            }
+            const targetMod = target.modName ? modules.get(target.modName) : undefined;
+            if (!targetMod?.isInterface || targetMod.name !== p.iface) {
+              throw errWithLoc(
+                `${what}: '${actual}' is ${targetMod?.isInterface ? 'an instance of interface ' + targetMod.name : 'not an interface instance'}, not of interface ${p.iface}`,
+                item.loc,
+              );
+            }
+            ifaceBinds.set(p.name, target);
+            if (!conn.wildcard) used.add(conn);
+          });
+          conns = conns.filter((c) => !used.has(c));
+        }
         const { scope: childScope, ports } = instantiatePass1(
           childMod,
           childPath,
@@ -2056,12 +2123,13 @@ function elaborateItemsPass1(
           packages,
           modUnitScopes,
           item.loc,
+          ifaceBinds,
         );
         if (scope.children.has(item.inst)) {
           throw errWithLoc('duplicate scope name: ' + childPath, item.loc);
         }
         scope.children.set(item.inst, childScope);
-        scope.actions.push({ kind: 'conn', conns: item.conns, ports, instName: item.inst });
+        scope.actions.push({ kind: 'conn', conns, ports, instName: item.inst });
         scope.actions.push({ kind: 'child', scope: childScope });
         break;
       }

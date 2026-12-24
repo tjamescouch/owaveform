@@ -37,14 +37,14 @@ test, as `CLAUDE.md` requires.
 | statements              |  15 |       2 |       |       |
 | functions and tasks     |  16 |       5 |       |       |
 | processes and timing    |   8 |      17 |       |       |
-| hierarchy               |  22 |       9 |       |       |
+| hierarchy               |  24 |       7 |       |       |
 | nets                    |   3 |      13 |     5 |       |
 | classes                 |     |       6 |       |       |
 | assertions              |   6 |       4 |       |       |
 | system tasks            |   9 |      11 |     3 |       |
 | preprocessor            |   4 |       2 |       |       |
 | whole design (RTL FIFO) |   1 |         |       |       |
-| **total**               | 129 |     102 |     8 |       |
+| **total**               | 131 |     100 |     8 |       |
 
 What works is the synthesizable core: `logic` and the 2-state integers, `enum`,
 `typedef`, packed structs and unions, packed and unpacked arrays, casts, `==?`,
@@ -76,7 +76,7 @@ One pull request each; the probe names are the ones in `probes.txt`.
 | 13  | function `output` arguments: a call inside an expression, a recursive function       | `function-output-arg`, `function-void-output`                                                                         |
 | 14  | a select of a memory word (`m[2][3:0]`), whole-array copy and slices                 | `memory-word-bit-select`, `memory-word-part-select`, `array-copy-compare`, `array-slice`                              |
 | 15  | `` `ifdef `` in the middle of a line                                                 | `ifdef-inline`, `macros`                                                                                              |
-| 16  | `interface`, `modport`                                                               | `interface-basic`, `interface-modport`, `interface-task`                                                              |
+| 16  | `modport` (interfaces as ports and their tasks: done)                                | `interface-basic`, `interface-modport`, `interface-task`                                                              |
 
 ### 2. Wrong answers
 
