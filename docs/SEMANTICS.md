@@ -507,8 +507,7 @@ What still rejects at HEAD:
 
 ## CPU-milestone additions (2026-07-08)
 
-- **Preprocessor**: object-like and function-like `` `define `` macros (with default arguments, `\` line continuations, comments in formal and actual argument lists, multi-line macro invocations preserving source line numbers, nested invocations, `` `" `` stringification, and ` ` `token pasting);` `include `` resolves via callback (`@owaveform/project` resolves project headers; the single-buffer editor skips unresolved includes with a warning); `` `ifdef/ifndef/elsif/else/endif `;
-` `timescale `` stripped (time stays raw units). `parse()` itself also skips
+- **Preprocessor**: object-like and function-like `` `define `` macros (with default arguments, `\` line continuations, comments in formal and actual argument lists, multi-line macro invocations preserving source line numbers, nested invocations, `` `" `` stringification, and ` ` `token pasting);` `include `` resolves via callback (`@owaveform/project` resolves project headers; the single-buffer editor skips unresolved includes with a warning); `` `ifdef/ifndef/elsif/else/endif `, on a line of their own or in the middle of one (IEEE 1800-2017 22.6: the directive and the branches not taken become spaces, so what is kept stays at its line and column; a directive inside a string or a comment is text; a `define`directive ends the scan, since its text runs to the end of the line);` `timescale `` stripped (time stays raw units). `parse()` itself also skips
 `` `timescale `, ` `default_nettype ``, `` `celldefine `and` `resetall `` lines, so a
   source that bypasses the preprocessor still parses.
 - **Initializers**: `reg x = 0;`, `integer i = 0;` and `output reg q = 0` run once,

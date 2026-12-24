@@ -589,7 +589,127 @@ function preprocessInternal(
   const lineMap: SourceLine[] = [];
   // condition stack: { active: currently emitting this branch, taken: some branch already matched }
   const cond: { active: boolean; taken: boolean }[] = [];
-  const emitting = () => cond.every((c) => c.active);
+  // set for a line whose inactive parts inlineConditionals has already blanked
+  let lineIsActive = false;
+  const emitting = () => lineIsActive || cond.every((c) => c.active);
+  const applyCond = (name: string, operand: string): void => {
+    switch (name) {
+      case 'ifdef':
+      case 'ifndef': {
+        const hit = defines.has(operand) === (name === 'ifdef');
+        cond.push({ active: hit, taken: hit });
+        return;
+      }
+      case 'elsif': {
+        if (cond.length) {
+          const top = cond[cond.length - 1];
+          if (top.taken) {
+            top.active = false;
+          } else {
+            const hit = defines.has(operand);
+            top.active = hit;
+            top.taken = hit;
+          }
+        } else {
+          warnings.push('`elsif without matching `ifdef');
+        }
+        return;
+      }
+      case 'else': {
+        if (cond.length) {
+          const top = cond[cond.length - 1];
+          top.active = !top.taken;
+          top.taken = true;
+        }
+        return;
+      }
+      case 'endif':
+        cond.pop();
+        return;
+    }
+  };
+
+  /**
+   * Conditional directives that share a line with other text (IEEE 1800-2017
+   * 22.6 lets a directive stand anywhere), as in
+   *   module m; `ifdef W localparam A = 1; `else localparam A = 0; `endif
+   * Returns the line with each such directive, and the text of the branches
+   * not taken, replaced by spaces, so columns stay where they were; null when
+   * the line has no conditional directive or is one directive alone, which
+   * the line loop handles. Comments are copied, strings are not scanned, and
+   * a `define ends the scan: its text runs to the end of the line.
+   */
+  const inlineConditionals = (line: string, startInBlock: boolean): string | null => {
+    if (!/`(ifdef|ifndef|elsif|else|endif)\b/.test(line)) return null;
+    if (
+      !startInBlock &&
+      (/^\s*`(ifdef|ifndef|elsif)\s+[A-Za-z_][\w$]*\s*(\/\/.*)?$/.test(line) ||
+        /^\s*`(else|endif)\s*(\/\/.*)?$/.test(line))
+    ) {
+      return null;
+    }
+    const live = () => cond.every((c) => c.active);
+    const keep = (text: string) => (live() ? text : ' '.repeat(text.length));
+    let res = '';
+    let i = 0;
+    let inBlock = startInBlock;
+    let found = false;
+    while (i < line.length) {
+      if (inBlock) {
+        const end = line.indexOf('*/', i);
+        const stop = end === -1 ? line.length : end + 2;
+        res += line.slice(i, stop);
+        i = stop;
+        inBlock = end === -1;
+        continue;
+      }
+      const ch = line[i];
+      if (ch === '/' && line[i + 1] === '/') {
+        res += line.slice(i);
+        break;
+      }
+      if (ch === '/' && line[i + 1] === '*') {
+        inBlock = true;
+        res += '/*';
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        let j = i + 1;
+        while (j < line.length && line[j] !== '"') j += line[j] === '\\' ? 2 : 1;
+        j = Math.min(j + 1, line.length);
+        res += keep(line.slice(i, j));
+        i = j;
+        continue;
+      }
+      if (ch === '`') {
+        const m = /^`(ifdef|ifndef|elsif|else|endif|define)\b/.exec(line.slice(i));
+        if (m && m[1] === 'define') {
+          res += keep(line.slice(i));
+          break;
+        }
+        if (m) {
+          let j = i + m[0].length;
+          let operand = '';
+          if (m[1] === 'ifdef' || m[1] === 'ifndef' || m[1] === 'elsif') {
+            const o = /^\s*([A-Za-z_][\w$]*)/.exec(line.slice(j));
+            if (o) {
+              operand = o[1];
+              j += o[0].length;
+            }
+          }
+          applyCond(m[1], operand);
+          found = true;
+          res += ' '.repeat(j - i);
+          i = j;
+          continue;
+        }
+      }
+      res += keep(ch);
+      i++;
+    }
+    return found ? res : null;
+  };
 
   const substitute = (line: string, depth = 0, startInBlock = false, lineNum = 1): string => {
     if (depth > MAX_MACRO_DEPTH) {
@@ -723,8 +843,17 @@ function preprocessInternal(
   // normalize CRLF: `.` does not match \r, which would break directive parsing
   const rawLines = source.split(/\r\n|\n|\r/);
   for (let idx = 0; idx < rawLines.length; idx++) {
-    const rawLine = rawLines[idx];
+    let rawLine = rawLines[idx];
     const lineNum = idx + 1;
+    lineIsActive = false;
+    const inlined = inlineConditionals(rawLine, blockComment);
+    if (inlined !== null) {
+      rawLine = inlined;
+      // what is left of the line is text of the branches taken
+      lineIsActive = scanBlockCommentState(inlined, blockComment)
+        ? /\S/.test(inlined)
+        : /\S/.test(stripTrailingComments(inlined));
+    }
     // directive lines are recognized only outside block comments
     const dir = blockComment ? null : /^\s*`(\w+)(.*)$/.exec(rawLine);
     if (dir) {
@@ -811,41 +940,12 @@ function preprocessInternal(
             }
             break;
           }
-          case 'ifdef': {
-            const hit = defines.has(stripTrailingComments(rest));
-            cond.push({ active: hit, taken: hit });
-            break;
-          }
-          case 'ifndef': {
-            const hit = !defines.has(stripTrailingComments(rest));
-            cond.push({ active: hit, taken: hit });
-            break;
-          }
-          case 'elsif': {
-            if (cond.length) {
-              const top = cond[cond.length - 1];
-              if (top.taken) {
-                top.active = false;
-              } else {
-                const hit = defines.has(stripTrailingComments(rest));
-                top.active = hit;
-                top.taken = hit;
-              }
-            } else {
-              warnings.push('`elsif without matching `ifdef');
-            }
-            break;
-          }
-          case 'else': {
-            if (cond.length) {
-              const top = cond[cond.length - 1];
-              top.active = !top.taken;
-              top.taken = true;
-            }
-            break;
-          }
+          case 'ifdef':
+          case 'ifndef':
+          case 'elsif':
+          case 'else':
           case 'endif':
-            cond.pop();
+            applyCond(name, stripTrailingComments(rest));
             break;
           default:
             if (STRIP.has(name)) break;
