@@ -41,6 +41,8 @@ export interface PackageDecl {
 
 export interface Module {
   type: 'module';
+  /** Declared with `interface ... endinterface`. */
+  isInterface?: boolean;
   name: string;
   imports?: ImportDecl[];
   params: HeaderParam[];
@@ -64,7 +66,15 @@ export interface HeaderParam {
   defaultType?: TypeSpec;
 }
 
-export type PortItem = AnsiPort | PlainPort;
+export type PortItem = AnsiPort | PlainPort | IfacePort;
+
+/** A port that is an interface instance: `module m (bus_if b);`. */
+export interface IfacePort {
+  type: 'iface';
+  /** The interface's name. */
+  iface: string;
+  name: string;
+}
 
 export interface AnsiPort {
   type: 'ansi';

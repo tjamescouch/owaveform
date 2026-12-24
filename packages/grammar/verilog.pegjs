@@ -260,6 +260,7 @@ Start
 
 TopItem
   = Module
+  / Interface
   / PackageDecl
   / PackageItem
 
@@ -307,6 +308,27 @@ Module
       const imps = imports.map(i => i[0]);
       return {
         type: "module",
+        name,
+        ...(imps.length ? { imports: imps } : {}),
+        params: params || [],
+        ports: ports || [],
+        items: items.map(i => i[0]),
+        ...(endLbl ? { endLabel: endLbl } : {}),
+        loc: location()
+      }; }
+
+// An interface (IEEE 1800-2017 25) is kept as a module that is marked as
+// one: its signals, parameters, processes, functions and tasks are a
+// module's. `interface` is not a reserved word here, so Verilog sources that
+// use it as a name still parse; it is read as the keyword only where a
+// description may start.
+Interface
+  = "interface" !IdChar __ name:Ident _ imports:(ImportDecl _)* params:ParamHeader? _ ports:PortList? _ ";" _ items:(Item _)* "endinterface" !IdChar endLbl:EndLabel?
+    { if (endLbl && endLbl !== name) error(`endinterface label '${endLbl}' does not match interface '${name}'`);
+      const imps = imports.map(i => i[0]);
+      return {
+        type: "module",
+        isInterface: true,
         name,
         ...(imps.length ? { imports: imps } : {}),
         params: params || [],
@@ -398,6 +420,7 @@ PortItem
     { if (init && dir !== "output") error("only an output port can have an initial value");
       return { type: "ansi", dir, kind: null, signed: false, ...packRangeProps(ranges), name,
                ...(init ? { init: init[3] } : {}) }; }
+  / iface:Ident __ name:Ident { return { type: "iface", iface, name }; }
   / name:Ident { return { type: "plain", name }; }
 
 // Contextual SV types (bit, logic, byte, shortint, int, longint) are not

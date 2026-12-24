@@ -375,6 +375,23 @@ references (including indexed generate scopes) are supported.
   arrays as arguments, and two-dimensional arrays. Icarus 13.0 refuses all of
   these forms, so the tests hold them to the same program written out
   element by element.
+- **Interfaces** (IEEE 1800-2017 25, first slice): `interface ... endinterface`
+  is a module marked as an interface, so its signals, parameters, ports,
+  processes, functions and tasks are a module's. A module takes one as a
+  port, `module m (bus_if b);`, and inside it the port is another name for
+  the instance connected to it: `b.data`, `b.send(x)` and `@(posedge b.clk)`
+  are hierarchical references into that instance. A port can be passed on to
+  an instance below, and connected by position, by name or with `.*`.
+  Refused, by name: a connection that is not a bare name of an instance of
+  that interface, an interface instance declared after the instance it is
+  connected to, an interface as the top, and a module with an interface port
+  as the top. Not yet: `modport`, `virtual interface`, the generic
+  `interface` port, arrays of interface instances, and synthesis of a module
+  with an interface port. `interface` is read as the keyword only where a
+  description starts, so a Verilog source that uses it as a name still
+  parses. Icarus 13.0 runs interfaces but not interface ports; the tests
+  hold those to the same design with the ports written as absolute
+  hierarchical names.
 - **System tasks inside a function**: the ones that print (`$display`,
   `$write`, `$info`, `$warning`, `$error`) run, and format the function's
   arguments and locals. A function that prints is interpreted, not compiled.
@@ -408,7 +425,7 @@ endgenerate`: a `for`, `if` or `case` among module items is a generate
 What still rejects at HEAD:
 
 - `real`, UDPs (`primitive`), `specify`, `automatic` tasks, unpacked
-  `struct`/`union`, `interface`/`modport`, `inside`, `'{default: ...}` keyed
+  `struct`/`union`, `modport`, `inside`, `'{default: ...}` keyed
   patterns, OOP (`class`), SVA (`property`/`assert property`), intra-assignment
   delays (`a = #5 b`), `defparam`.
 - `inout` ports must connect to plain signal identifiers (aliased to one net);
