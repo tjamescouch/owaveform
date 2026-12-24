@@ -159,6 +159,20 @@ endmodule`;
     if (hasIcarus()) expect(runIcarus(src, '-g2012')).toEqual(['3']);
   });
 
+  it('matches an interface port by its position among all the ports', () => {
+    const src = `interface bus_if; logic [7:0] data; endinterface
+module late (input logic [7:0] v, bus_if x, input logic [7:0] w, bus_if y);
+  assign x.data = v;
+  assign y.data = w;
+endmodule
+module top; bus_if p(); bus_if q();
+  late u (8'd11, p, 8'd22, q);
+  initial begin #1 $display("%0d %0d", p.data, q.data); $finish; end
+endmodule`;
+    expect(runOurs(src, false)).toEqual(['11 22']);
+    expect(runOurs(src, true)).toEqual(['11 22']);
+  });
+
   it('refuses connections that are not an instance of the interface, by name', () => {
     expect(refusal('module top; leaf u (); endmodule')).toMatch(
       /interface port 'b' of leaf 'u' must be connected to an instance of interface bus_if/,
