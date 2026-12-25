@@ -2462,11 +2462,56 @@ function foldConstConds(e: Expr): Expr {
   }
 }
 
+const SHIFT_SPINE_OPS = new Set(['+', '-', '*', '/', '%', '&', '|', '^', '^~', '~^']);
+
+/**
+ * Replace, along the operands that share the expression's width, each shift
+ * whose constant count is at least that width by a zero. Icarus 13.0
+ * (PEBShift::elaborate_expr_leaf) elaborates such a shift as a constant 0,
+ * whatever its left operand, except an arithmetic right shift of a signed
+ * value, which copies the sign bit. What is left may then be a constant.
+ */
+function foldWholeShifts(e: Expr, w: number, signed: boolean): Expr {
+  switch (e.type) {
+    case 'un': {
+      if (e.op !== '-' && e.op !== '~') return e;
+      const sub = foldWholeShifts(e.e, w, signed);
+      return sub === e.e ? e : { ...e, e: sub };
+    }
+    case 'bin': {
+      if (e.op === '<<' || e.op === '<<<' || e.op === '>>' || e.op === '>>>') {
+        if (isPure2StateConst(e.r) && !(e.op === '>>>' && signed)) {
+          const count = evalConstant(e.r, new Map());
+          if (!count.xbits && count.bits >= BigInt(w)) {
+            return { type: 'num', width: 1, value: 0 };
+          }
+        }
+        const l = foldWholeShifts(e.l, w, signed);
+        return l === e.l ? e : { ...e, l };
+      }
+      if (!SHIFT_SPINE_OPS.has(e.op)) return e;
+      const l = foldWholeShifts(e.l, w, signed);
+      const r = foldWholeShifts(e.r, w, signed);
+      return l === e.l && r === e.r ? e : { ...e, l, r };
+    }
+    case 'cond': {
+      const t = foldWholeShifts(e.t, w, signed);
+      const f = foldWholeShifts(e.f, w, signed);
+      return t === e.t && f === e.f ? e : { ...e, t, f };
+    }
+    default:
+      return e;
+  }
+}
+
 /**
  * Fold constant-condition ternaries inside a `$display` expression.
  * - If folding reduces to a bare substituted parameter (`fromConst`), format it
  *   using the parameter's own width and signedness even when the dead branch
  *   was a runtime signal (F177).
+ * - If `lossless` is true (the expression sized to LOSSLESS or above) and `w`
+ *   is over 32, a shift by at least `w` bits is a constant zero; if that
+ *   leaves a constant, it is trimmed like any other.
  * - If `hasLossless` is true and folding eliminates all runtime signals leaving
  *   a pure 2-state constant, evaluate it in `(w, signed)` and trim to its
  *   minimal signed / zero-sign width (matching Icarus 13.0).
@@ -2476,14 +2521,27 @@ export function evalFoldedLosslessDisplay(
   w: number,
   signed: boolean,
   hasLossless = true,
+  lossless = false,
 ): Constant | null {
   const folded = foldConstConds(e);
+  if (lossless && w > 32) {
+    // Icarus trims a constant only in a lossless context and above 32 bits;
+    // elsewhere this fold changes nothing that is printed
+    const whole = foldWholeShifts(folded, w, signed);
+    if (whole !== folded && isPure2StateConst(whole)) {
+      return trimToFit(evalInContext(whole, w, signed, new Map()), w, signed);
+    }
+  }
   if (folded === e || !isPure2StateConst(folded)) return null;
   if (folded.type === 'num' && folded.fromConst) {
     return evalDisplayConstant(folded);
   }
   if (!hasLossless && !carriesLosslessValue(folded, new Map())) return null;
-  const raw = evalInContext(folded, w, signed, new Map());
+  return trimToFit(evalInContext(folded, w, signed, new Map()), w, signed);
+}
+
+/** `raw`, a `w`-bit value, in the fewest bits that hold it with its sign. */
+function trimToFit(raw: bigint, w: number, signed: boolean): Constant {
   const fit = signed
     ? Math.min(w, minSignedBits(BigInt.asIntN(w, raw)))
     : Math.min(w, minZeroSignBits(raw));
