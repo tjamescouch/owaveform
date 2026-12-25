@@ -67,3 +67,40 @@ describe('display: a shift by the whole width is a constant', () => {
     expect(runIcarus(SRC)).toEqual(CASES.map(([, , text]) => text));
   });
 });
+
+/*
+ * A constant is trimmed only above 32 bits (Icarus 13.0, elab_sys_task_arg).
+ * Where a constant condition leaves a constant of exactly 32 bits, it prints
+ * at 32. The nightly fuzzer's seed 3724842744 is the first case: owaveform
+ * printed 16 bits. Expected strings are Icarus 13.0's, with u7 = 3, r40 = 5.
+ */
+const AT_32: [string, string][] = [
+  ["(((-3381738342) ? 'd3000000000 : u7) >> 17)", '00000000000000000101100101101000'],
+  ["((1 ? 'd3000000000 : u7) + 1)", '010110010110100000101111000000001'],
+  ['((1 ? 5000000000 : u7) >> 17)', '01001010100000010'],
+  ['((1 ? 5000000000 : r40) + 1)', '0100101010000001011111001000000001'],
+  ["(1 ? 'd3000000000 : u7)", '10110010110100000101111000000000'],
+  ['((1 ? 3000000000 : u7) >> 17)', '0101100101101000'],
+  ["((0 ? u7 : 'h8000_0000) >> 4)", '00001000000000000000000000000000'],
+];
+
+const SRC_32 = `module top;
+  reg [6:0] u7; reg [39:0] r40;
+  initial begin
+    u7 = 3; r40 = 5; #1;
+${AT_32.map(([e]) => `    $display("%b", ${e});`).join('\n')}
+    $finish;
+  end
+endmodule`;
+
+describe('display: a folded constant is trimmed only above 32 bits', () => {
+  it('prints every case as Icarus 13.0 does, compiled and interpreted', () => {
+    const want = AT_32.map(([, text]) => text);
+    expect(runOurs(SRC_32, false)).toEqual(want);
+    expect(runOurs(SRC_32, true)).toEqual(want);
+  });
+
+  it.runIf(hasIcarus())('agrees with the installed Icarus', () => {
+    expect(runIcarus(SRC_32)).toEqual(AT_32.map(([, text]) => text));
+  });
+});

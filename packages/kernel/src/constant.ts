@@ -2537,6 +2537,8 @@ export function evalFoldedLosslessDisplay(
     return evalDisplayConstant(folded);
   }
   if (!hasLossless && !carriesLosslessValue(folded, new Map())) return null;
+  // Icarus trims a constant only above 32 bits (elab_sys_task_arg)
+  if (w <= 32) return null;
   return trimToFit(evalInContext(folded, w, signed, new Map()), w, signed);
 }
 
