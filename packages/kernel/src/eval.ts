@@ -721,7 +721,62 @@ export function lvalueWidth(
   }
 }
 
-/** context of an assignment: max(RHS self width, target width); sign from the RHS */
+/**
+ * The narrowest width an expression can be evaluated at and still give the
+ * same low bits (Icarus 13.0, `PExpr::min_width`). `Infinity` where the high
+ * bits reach the low ones, so the expression must keep its full width: a right
+ * shift, a division, a remainder, a power.
+ */
+export function exprMinWidth(e: RtExpr, ctx: WidthCtx): number {
+  switch (e.type) {
+    case 'num':
+      if (e.fill) return Infinity;
+      // an unsized literal counts for the bits it needs, not the 32 it is given
+      return exprSize(e, e.unsized && !e.fromConst ? LOSSLESS : SIZED, ctx).width;
+    case 'id':
+    case 'sel':
+    case 'memread':
+    case 'concat':
+    case 'call':
+    case 'cast':
+      return exprSize(e, SIZED, ctx).width;
+    case 'sys':
+      return (e.name === 'signed' || e.name === 'unsigned') && e.args?.length === 1
+        ? exprMinWidth(e.args[0], ctx)
+        : Infinity;
+    case 'un':
+      return REDUCTION_OR_NOT.has(e.op) ? 1 : exprMinWidth(e.e, ctx);
+    case 'bin':
+      if (e.op === '&&' || e.op === '||' || CMP_OPS.has(e.op)) return 1;
+      if (e.op === '<<' || e.op === '<<<') return exprMinWidth(e.l, ctx);
+      if (e.op === '>>' || e.op === '>>>' || e.op === '**' || e.op === '/' || e.op === '%') {
+        return Infinity;
+      }
+      return Math.max(exprMinWidth(e.l, ctx), exprMinWidth(e.r, ctx));
+    case 'cond':
+      return Math.max(exprMinWidth(e.t, ctx), exprMinWidth(e.f, ctx));
+    default:
+      return Infinity;
+  }
+}
+
+/**
+ * Width an assignment's right-hand side is evaluated at. It is the wider of
+ * the expression and the target, except that Icarus prunes an expression wider
+ * than its target down to the target (or to `exprMinWidth`, if that is wider)
+ * when doing so cannot change the bits kept. The difference shows with unknown
+ * bits: `(r <<< 34) - k` into 33 bits, with `r` unknown, is known at 33 bits
+ * and all x at 35.
+ */
+function assignWidth(lv: Parameters<typeof lvalueWidth>[0], expr: RtExpr, ctx: WidthCtx): number {
+  const lw = lvalueWidth(lv, ctx);
+  const sw = selfWidth(expr, ctx);
+  if (sw <= lw) return lw;
+  const mw = exprMinWidth(expr, ctx);
+  return mw === Infinity ? sw : Math.max(mw, lw);
+}
+
+/** context of an assignment: see assignWidth; sign from the RHS */
 export function assignCtx(
   lv: {
     name: string;
@@ -734,11 +789,11 @@ export function assignCtx(
   ctx: WidthCtx,
 ): [number, boolean] {
   if (ctx.LW) {
-    return [Math.max(selfWidth(expr, ctx), lvalueWidth(lv, ctx)), selfSigned(expr, ctx)];
+    return [assignWidth(lv, expr, ctx), selfSigned(expr, ctx)];
   }
   let c = (expr as { _ac?: [number, boolean] })._ac;
   if (c === undefined) {
-    c = [Math.max(selfWidth(expr, ctx), lvalueWidth(lv, ctx)), selfSigned(expr, ctx)];
+    c = [assignWidth(lv, expr, ctx), selfSigned(expr, ctx)];
     (expr as { _ac?: [number, boolean] })._ac = c;
   }
   return c;
