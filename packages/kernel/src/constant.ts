@@ -1149,56 +1149,26 @@ function sizeConstUncached(e: Expr, mode: ConstMode, env: ConstEnv): ConstSize {
         sizeComparison(e.l, e.r, env);
         return { width: 1, signed: false, mode };
       }
-      if (e.op === '<<' || e.op === '<<<') {
-        const subMode =
-          (mode >= EXPAND || mode === SIZED) &&
-          e.l.type === 'bin' &&
-          ['<<', '<<<', '>>', '>>>', '**'].includes(e.l.op) &&
-          carriesLosslessValue(e.l, env)
-            ? EXPAND
-            : SIZED;
-        const ls = sizeConst(e.l, subMode, env);
-        const rc = evalConstant(e.r, env);
-        const expandShift =
-          (mode >= EXPAND && ls.mode >= UNSIZED) || (mode === SIZED && ls.mode >= LOSSLESS);
-        const nextMode: ConstMode =
-          ls.mode === UPSIZE && ls.width < 32
-            ? UPSIZE
-            : mode === SIZED && ls.mode >= EXPAND
-              ? EXPAND
-              : ls.mode >= UNSIZED
-                ? (Math.max(mode, UNSIZED) as ConstMode)
-                : mode;
+      if (e.op === '<<' || e.op === '<<<' || e.op === '>>' || e.op === '>>>') {
+        // Icarus 13.0, PEBLeftWidth::test_width: see exprSize in eval.ts.
+        const ls = sizeConst(e.l, SIZED, env);
+        let m: ConstMode = mode === SIZED ? ls.mode : mode;
         let w = ls.width;
-        if (expandShift) {
-          // IEEE 1364 §5.1.12: shift counts are unsigned self-determined values
-          const count = rc.bits;
-          if (count > BigInt(MAX_CONST_WIDTH)) {
-            throw new Error(`constant left-shift count too large: ${count}`);
+        if (e.op === '<<' || e.op === '<<<') {
+          const rc = evalConstant(e.r, env);
+          if (m >= EXPAND && ls.mode !== SIZED) {
+            // IEEE 1364 §5.1.12: shift counts are unsigned self-determined values
+            const count = rc.bits;
+            if (count > BigInt(MAX_CONST_WIDTH)) {
+              throw new Error(`constant left-shift count too large: ${count}`);
+            }
+            w = checkWidth(w + Number(count), 'left shift');
           }
-          w = checkWidth(w + Number(count), 'left shift');
+        } else {
+          sizeConst(e.r, SIZED, env);
+          if (m === LOSSLESS && ls.signed) m = UPSIZE;
         }
-        return { width: w, signed: ls.signed, mode: nextMode };
-      }
-      if (e.op === '>>' || e.op === '>>>') {
-        const subMode =
-          e.l.type === 'bin' &&
-          ['<<', '<<<', '>>', '>>>', '**'].includes(e.l.op) &&
-          carriesLosslessValue(e.l, env)
-            ? EXPAND
-            : SIZED;
-        const ls = sizeConst(e.l, subMode, env);
-        sizeConst(e.r, SIZED, env);
-        let nextMode: ConstMode =
-          ls.mode === UPSIZE && ls.width < 32
-            ? UPSIZE
-            : mode === SIZED && ls.mode >= EXPAND
-              ? EXPAND
-              : ls.mode >= UNSIZED
-                ? (Math.max(mode, UNSIZED) as ConstMode)
-                : mode;
-        if (nextMode === LOSSLESS && ls.signed) nextMode = UPSIZE;
-        return { width: ls.width, signed: ls.signed, mode: nextMode };
+        return { width: w, signed: ls.signed, mode: m };
       }
       if (e.op === '**') {
         const subMode =
@@ -2531,9 +2501,8 @@ export function evalDisplayConstant(e: Expr): Constant | null {
       sized: !e.unsized,
     };
   }
-  const hasLossless = carriesLosslessValue(e, new Map());
-  const r = evalConstant(e, new Map(), hasLossless ? EXPAND : SIZED);
-  if ((r.mode >= LOSSLESS || hasLossless) && r.width > 32 && e.type !== 'num') {
+  const r = evalConstant(e, new Map(), SIZED);
+  if (r.mode >= LOSSLESS && r.width > 32 && e.type !== 'num') {
     // Compound >32-bit LOSSLESS constant expressions in $display trim to their
     // minimal signed / zero-sign representation without the 32-bit floor.
     const fit = r.signed
