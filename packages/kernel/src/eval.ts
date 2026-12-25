@@ -333,6 +333,21 @@ function tryConstShiftCount(e: RtExpr): number | null {
   return null;
 }
 
+/**
+ * Width of an unsized left operand after a left shift, where the context
+ * widens (Icarus 13.0, PEBLeftWidth::test_width). A constant count adds itself.
+ * A count known only at run time adds the most it can hold, and then, since
+ * that is a gross overestimate, the result is held to 32 bits.
+ */
+function leftShiftWidth(w: number, count: RtExpr, ctx: WidthCtx): number {
+  const sh = tryConstShiftCount(count);
+  if (sh !== null) return Math.min(w + Math.min(sh, 65_536), 65_536);
+  const rw = exprWidth(count, ctx);
+  const most = rw < 31 ? 2 ** rw - 1 : 65_536;
+  const use = w + Math.min(most, 65_536);
+  return use > w && use > 32 ? 32 : use;
+}
+
 function tryConstPowerExp(e: RtExpr): number | null {
   try {
     const c = evalConstant(e as Expr);
@@ -445,50 +460,22 @@ function exprSizeUncached(e: RtExpr, mode: ConstMode, ctx: WidthCtx): ConstSize 
       if (e.op === '&&' || e.op === '||' || CMP_OPS.has(e.op)) {
         return { width: 1, signed: false, mode };
       }
-      if (e.op === '<<' || e.op === '<<<') {
-        const subMode =
-          (mode >= EXPAND || mode === SIZED) &&
-          e.l.type === 'bin' &&
-          ['<<', '<<<', '>>', '>>>', '**'].includes(e.l.op) &&
-          exprCarriesLossless(e.l, true)
-            ? EXPAND
-            : SIZED;
-        const ls = exprSize(e.l, subMode, ctx);
-        const expandShift =
-          (mode >= EXPAND && ls.mode >= UNSIZED) || (mode === SIZED && ls.mode >= LOSSLESS);
-        const nextMode: ConstMode =
-          ls.mode === UPSIZE && ls.width < 32
-            ? UPSIZE
-            : mode === SIZED && ls.mode >= EXPAND
-              ? EXPAND
-              : ls.mode >= UNSIZED
-                ? (Math.max(mode, UNSIZED) as ConstMode)
-                : mode;
+      if (e.op === '<<' || e.op === '<<<' || e.op === '>>' || e.op === '>>>') {
+        // Icarus 13.0, PEBLeftWidth::test_width: the left operand is sized on
+        // its own, from SIZED. Its mode becomes the expression's only when the
+        // context is still SIZED; a context that is already unsized keeps its
+        // mode. Only from EXPAND up does a shift change the width or the mode.
+        const ls = exprSize(e.l, SIZED, ctx);
+        let m: ConstMode = mode === SIZED ? ls.mode : mode;
         let w = ls.width;
-        if (expandShift) {
-          const sh = tryConstShiftCount(e.r);
-          if (sh !== null) w = Math.min(w + sh, 65_536);
+        if (m >= EXPAND) {
+          if (e.op === '<<' || e.op === '<<<') {
+            if (ls.mode !== SIZED) w = leftShiftWidth(w, e.r, ctx);
+          } else if (m === LOSSLESS && ls.signed) {
+            m = UPSIZE;
+          }
         }
-        return { width: w, signed: ls.signed, mode: nextMode };
-      }
-      if (e.op === '>>' || e.op === '>>>') {
-        const subMode =
-          e.l.type === 'bin' &&
-          ['<<', '<<<', '>>', '>>>', '**'].includes(e.l.op) &&
-          exprCarriesLossless(e.l, true)
-            ? EXPAND
-            : SIZED;
-        const ls = exprSize(e.l, subMode, ctx);
-        let nextMode: ConstMode =
-          ls.mode === UPSIZE && ls.width < 32
-            ? UPSIZE
-            : mode === SIZED && ls.mode >= EXPAND
-              ? EXPAND
-              : ls.mode >= UNSIZED
-                ? (Math.max(mode, UNSIZED) as ConstMode)
-                : mode;
-        if (nextMode === LOSSLESS && ls.signed) nextMode = UPSIZE;
-        return { width: ls.width, signed: ls.signed, mode: nextMode };
+        return { width: w, signed: ls.signed, mode: m };
       }
       if (e.op === '**') {
         if (isPure2StateConst(e as Expr)) {
@@ -604,10 +591,13 @@ export function exprSysCastSize(
 }
 
 /** Width and signedness of a runtime `$display` / `$monitor` argument. */
-export function exprDisplaySize(e: RtExpr, ctx: WidthCtx): { width: number; signed: boolean } {
-  const sz = exprSize(e, exprCarriesLossless(e) ? EXPAND : SIZED, ctx);
+export function exprDisplaySize(
+  e: RtExpr,
+  ctx: WidthCtx,
+): { width: number; signed: boolean; lossless: boolean } {
+  const sz = exprSize(e, SIZED, ctx);
   const width = finalExprWidth(e, sz);
-  return { width, signed: sz.signed };
+  return { width, signed: sz.signed, lossless: sz.mode >= LOSSLESS };
 }
 
 function sizeOperandGroup(exprs: readonly RtExpr[], ctx: WidthCtx): [number, boolean] {
