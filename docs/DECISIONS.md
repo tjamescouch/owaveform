@@ -616,3 +616,31 @@ passes or ECP5 techmap contracts:
   `always_ff`), verified against Icarus 13.0 (`-g2012`) in both simulator modes
   and end-to-end through `synthesize` -> `optimize` -> `techmap` (`LUT4` +
   `TRELLIS_FF`).
+
+## D30 — Zero-dependency browser WebHID ECP5 programmer and JTAGG logic analyzer (`@owaveform/fpga`) (2026-12-26)
+
+To support direct plug-and-play FPGA bring-up from the standalone single-file
+`dist/waveform.html` without external native daemons or runtime dependencies:
+
+- **`@owaveform/fpga` (`packages/fpga`)**: implements ARM CMSIS-DAP v1 JTAG
+  (`DAP_INFO 0x00`, `DAP_CONNECT 0x02`, `DAP_SWJ_CLK 0x11`, `DAP_SWJ_SEQUENCE 0x12`,
+  `DAP_JTAG_SEQUENCE 0x14`) and Muse Lab `iCELink` Vendor13 (`0x8D`) 64-byte HID
+  framing behind an injectable `HidTransport` (`WebHidTransport` in the browser,
+  IEEE 1149.1 TAP silicon mock in `vitest`).
+- **Safe volatile SRAM burst vs confirmed 4 KB SPI sector writes**:
+  `parseLatticeBitstream` validates `0xFF00` headers, `0xB3BDFFFF` preambles, and
+  `VERIFY_ID` (`0xE2`) before touching the target. `programEcp5Sram` checks target
+  `IDCODE` (`0xE0`), bit-reverses configuration payload bytes per JTAG LSB-first
+  `LSC_BITSTREAM_BURST` (`0x7A`), checks `CNF_CHK_MASK == 0` (`0x3C`), and verifies
+  `REG_STATUS_DONE`. `programIcelinkSpiFlash` writes only the required 4 KB sectors
+  via `CMD_RAM_WRITE` + `CMD_FLASH_WRITE_SECTOR` (gated by explicit UI confirmation)
+  rather than issuing slow 32 MB full-chip erases.
+- **Dual-mode `JTAGG` (`ER1 0x32`) hardware waveform capture**:
+  1. `generateJtagLaVerilog` emits a self-contained `owave_jtag_la` ECP5 `JTAGG`
+     capture module with a 64-bit `'OWLA'` (`0x4F574C41`) header (`depth`,
+     `sampleWidth`, `captured_done`); `captureOwlaTraceToVcd` shifts out the buffer
+     (auto-aligning 0/1-bit `JCE1` capture edges via `OWLA_MAGIC`) into
+     `@owaveform/vcd` `writeVcd`.
+  2. `pollEr1RegisterToVcd` samples existing 128-bit `ER1` debug shift registers
+     (including `sel2rtl` bring-up `dtop2.v`) across live snapshots with zero RTL
+     rebuild required, rendering immediately into `WaveView`.

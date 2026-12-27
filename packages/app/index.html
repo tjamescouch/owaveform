@@ -64,6 +64,92 @@
         </div>
         <div class="menuWrap">
           <button
+            id="boardBtn"
+            type="button"
+            class="menuTop"
+            aria-haspopup="menu"
+            aria-expanded="false"
+            aria-controls="boardMenu"
+            title="Connect an ECP5 / iCESugar-Pro FPGA over WebHID to program SRAM, flash SPI, or capture JTAGG hardware waveforms"
+          >
+            Board <span class="caret" aria-hidden="true">&#9662;</span>
+          </button>
+          <div id="boardMenu" class="menuPanel" role="menu" aria-label="Board">
+            <div class="menuLabel" id="boardInfoLabel">FPGA Target (WebHID)</div>
+            <div class="menuHint" id="boardSummary">Not connected — plug in iCESugar-Pro USB-C</div>
+            <button
+              id="boardConnect"
+              type="button"
+              class="menuItem"
+              role="menuitem"
+              title="Connect to iCELink / CMSIS-DAP probe over WebHID and read ECP5 IDCODE &amp; status"
+            >
+              <span class="miTitle" id="boardConnectTitle">Connect FPGA (WebHID)&hellip;</span>
+              <span class="miSub">Scan ECP5 IDCODE, DONE/CRC status, and SPI flash</span>
+            </button>
+            <div class="menuSep" role="separator"></div>
+            <div class="menuLabel">Program Bitstream</div>
+            <button
+              id="boardLoadSram"
+              type="button"
+              class="menuItem"
+              role="menuitem"
+              title="Load a .bit file directly into volatile ECP5 SRAM over CMSIS-DAP JTAG (safe, zero flash wear)"
+            >
+              <span class="miTitle">Load SRAM (.bit)&hellip;</span>
+              <span class="miSub">Fast volatile JTAG burst, verifies IDCODE &amp; DONE</span>
+            </button>
+            <button
+              id="boardFlashSpi"
+              type="button"
+              class="menuItem"
+              role="menuitem"
+              title="Write a .bit file persistently into iCELink SPI NOR flash using 4 KB sector writes (requires confirmation)"
+            >
+              <span class="miTitle">Flash SPI (.bit)&hellip;</span>
+              <span class="miSub">Persistent 4 KB sector write with confirmation</span>
+            </button>
+            <div class="menuSep" role="separator"></div>
+            <div class="menuLabel">Live JTAGG Logic Analyzer</div>
+            <button
+              id="boardGenLa"
+              type="button"
+              class="menuItem"
+              role="menuitem"
+              title="Generate an owave_jtag_la.v ECP5 JTAGG (ER1 0x32) ring-buffer probe for the currently displayed signals"
+            >
+              <span class="miTitle">Generate JTAGG probe (.v)&hellip;</span>
+              <span class="miSub">Wrap displayed signals in an ER1 capture buffer</span>
+            </button>
+            <button
+              id="boardCaptureLa"
+              type="button"
+              class="menuItem"
+              role="menuitem"
+              title="Read captured multi-cycle OWLA ring buffer over JTAG ER1 (0x32) directly into the waveform viewer"
+            >
+              <span class="miTitle">Capture OWLA trace</span>
+              <span class="miSub">Read cycle-accurate JTAGG buffer into viewer</span>
+            </button>
+            <button
+              id="boardPollEr1"
+              type="button"
+              class="menuItem"
+              role="menuitem"
+              title="Sample 32 live snapshots of the 128-bit ER1 debug shift register (compatible with sel2rtl dtop2.v)"
+            >
+              <span class="miTitle">Poll live ER1 register (32x)</span>
+              <span class="miSub">Zero-rebuild live JTAG status waveform</span>
+            </button>
+            <div class="menuSep" role="separator"></div>
+            <div class="ctrl menuCtrl">
+              <label for="laDepth">LA capture depth</label>
+              <input id="laDepth" type="number" min="4" max="1024" value="64" />
+            </div>
+          </div>
+        </div>
+        <div class="menuWrap">
+          <button
             id="menuBtn"
             type="button"
             class="menuTop"
@@ -157,6 +243,8 @@
       </button>
       <input id="vcdFile" type="file" multiple hidden />
       <input id="folderInput" type="file" webkitdirectory directory multiple hidden />
+      <input id="sramBitFile" type="file" accept=".bit,.bin" hidden />
+      <input id="spiBitFile" type="file" accept=".bit,.bin" hidden />
     </header>
     <main>
       <section id="editorPane">

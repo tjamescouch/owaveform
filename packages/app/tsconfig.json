@@ -8,6 +8,7 @@
   "include": ["src"],
   "references": [
     { "path": "../grammar" },
+    { "path": "../fpga" },
     { "path": "../kernel" },
     { "path": "../project" },
     { "path": "../synth" },

@@ -41,6 +41,9 @@ importers:
       '@codemirror/view':
         specifier: ^6.43.6
         version: 6.43.6
+      '@owaveform/fpga':
+        specifier: workspace:*
+        version: link:../fpga
       '@owaveform/grammar':
         specifier: workspace:*
         version: link:../grammar
@@ -78,6 +81,19 @@ importers:
       vite-plugin-singlefile:
         specifier: ^2.0.3
         version: 2.3.3(rollup@4.62.2)(vite@5.4.21)
+      vitest:
+        specifier: ^2.1.9
+        version: 2.1.9(jsdom@25.0.1)
+
+  packages/fpga:
+    dependencies:
+      '@owaveform/vcd':
+        specifier: workspace:^
+        version: link:../vcd
+    devDependencies:
+      typescript:
+        specifier: ^5.6.3
+        version: 5.9.3
       vitest:
         specifier: ^2.1.9
         version: 2.1.9(jsdom@25.0.1)
