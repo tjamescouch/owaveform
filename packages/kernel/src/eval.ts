@@ -591,10 +591,13 @@ export function exprSysCastSize(
 }
 
 /** Width and signedness of a runtime `$display` / `$monitor` argument. */
-export function exprDisplaySize(e: RtExpr, ctx: WidthCtx): { width: number; signed: boolean } {
+export function exprDisplaySize(
+  e: RtExpr,
+  ctx: WidthCtx,
+): { width: number; signed: boolean; lossless: boolean } {
   const sz = exprSize(e, SIZED, ctx);
   const width = finalExprWidth(e, sz);
-  return { width, signed: sz.signed };
+  return { width, signed: sz.signed, lossless: sz.mode >= LOSSLESS };
 }
 
 function sizeOperandGroup(exprs: readonly RtExpr[], ctx: WidthCtx): [number, boolean] {

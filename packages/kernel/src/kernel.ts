@@ -1014,8 +1014,8 @@ export class Kernel {
         ...(folded.width > 32 ? { big: folded.bits } : {}),
       };
     }
-    const { width: w, signed: s } = exprDisplaySize(e, this.ctx);
-    const trimmed = evalFoldedLosslessDisplay(e as Expr, w, s, exprCarriesLossless(e));
+    const { width: w, signed: s, lossless } = exprDisplaySize(e, this.ctx);
+    const trimmed = evalFoldedLosslessDisplay(e as Expr, w, s, exprCarriesLossless(e), lossless);
     if (trimmed) {
       return {
         v: Number(trimmed.bits & 0xffffffffn) >>> 0,
