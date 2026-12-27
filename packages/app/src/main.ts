@@ -35,6 +35,19 @@ import {
 } from '@owaveform/synth';
 import { fmtPs, WaveView, type WaveSession, type WaveSignal } from '@owaveform/wave-view';
 import { VcdParser, type VcdDoc } from '@owaveform/vcd';
+import {
+  captureOwlaTraceToVcd,
+  CmsisDapJtag,
+  generateJtagLaVerilog,
+  pollEr1RegisterToVcd,
+  probeFpgaBoard,
+  programEcp5Sram,
+  programIcelinkSpiFlash,
+  WebHidTransport,
+  type FpgaBoardInfo,
+  type HidTransport,
+  type LaSignalSpec,
+} from '@owaveform/fpga';
 import { compressToEncodedURIComponent, decompressFromEncodedURIComponent } from 'lz-string';
 import { createEditor } from './editor.js';
 import { EXAMPLES } from './examples.js';
@@ -128,6 +141,7 @@ interface LastSynthSnapshot {
 
 let activeProject: LoadedProject | null = null;
 let lastSim: LastSimSnapshot | null = null;
+let lastCatalogSignals: WaveSignal[] = [];
 let gateTimingOn = false;
 let lastTiming: LastTimingSnapshot | null = null;
 let lastSynth: LastSynthSnapshot | null = null;
@@ -219,16 +233,33 @@ waveView.stretchLanes = phone.matches;
 const moreEl = document.getElementById('more')!,
   menuBtn = document.getElementById('menuBtn')!,
   importMenuEl = document.getElementById('importMenu')!,
-  importBtn = document.getElementById('importBtn')!;
+  importBtn = document.getElementById('importBtn')!,
+  boardMenuEl = document.getElementById('boardMenu')!,
+  boardBtn = document.getElementById('boardBtn')!;
 
 function setImportMenu(open: boolean): void {
-  if (open) setMenu(false);
+  if (open) {
+    setMenu(false);
+    setBoardMenu(false);
+  }
   importMenuEl.classList.toggle('open', open);
   importBtn.setAttribute('aria-expanded', String(open));
 }
 
+function setBoardMenu(open: boolean): void {
+  if (open) {
+    setMenu(false);
+    setImportMenu(false);
+  }
+  boardMenuEl.classList.toggle('open', open);
+  boardBtn.setAttribute('aria-expanded', String(open));
+}
+
 function setMenu(open: boolean): void {
-  if (open) setImportMenu(false);
+  if (open) {
+    setImportMenu(false);
+    setBoardMenu(false);
+  }
   moreEl.classList.toggle('open', open);
   menuBtn.setAttribute('aria-expanded', String(open));
 }
@@ -254,6 +285,7 @@ function setFocus(on: boolean): void {
   document.body.classList.toggle('focus', on);
   setMenu(false);
   setImportMenu(false);
+  setBoardMenu(false);
   waveView.setFocus(on);
   // hides the browser's own bars where that is allowed (not on an iPhone)
   if (on) document.documentElement.requestFullscreen?.().catch(() => {});
@@ -274,17 +306,23 @@ menuBtn.addEventListener('click', () => setMenu(!moreEl.classList.contains('open
 moreEl.addEventListener('click', (e) => {
   if ((e.target as HTMLElement).closest('button')) setMenu(false);
 });
+boardBtn.addEventListener('click', () => setBoardMenu(!boardMenuEl.classList.contains('open')));
+boardMenuEl.addEventListener('click', (e) => {
+  if ((e.target as HTMLElement).closest('button')) setBoardMenu(false);
+});
 document.addEventListener('pointerdown', (e) => {
   const t = e.target as HTMLElement;
   if (!t.closest('.menuWrap')) {
     setMenu(false);
     setImportMenu(false);
+    setBoardMenu(false);
   }
 });
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     setMenu(false);
     setImportMenu(false);
+    setBoardMenu(false);
   }
 });
 waveView.onFocusToggle = () => setFocus(!document.body.classList.contains('focus'));
@@ -602,6 +640,7 @@ function displaySimResult(
       synthError: null,
       extractedDut: extractedMeta,
     };
+    lastCatalogSignals = timedSigs;
     setView(document.body.dataset.view === 'split' ? 'split' : 'wave');
     waveView.setData(
       { changes: timed.changes, steps: timed.endTimePs + 1, timeAxis: 'ps' },
@@ -683,6 +722,7 @@ function displaySimResult(
     endTime: sim.endTime,
     finished: sim.finished,
   };
+  lastCatalogSignals = sigs;
   setView(document.body.dataset.view === 'split' ? 'split' : 'wave');
   waveView.setData({ changes: sim.changes, steps: sim.steps, timeAxis: 'cycles' }, sigs, {
     resetDisplayed,
@@ -1114,6 +1154,7 @@ function displayVcd(name: string, doc: VcdDoc): void {
     width: v.width,
     isClk: /(^|[._])(clk|clock)$/i.test(v.name),
   }));
+  lastCatalogSignals = sigs;
   setView('wave');
   waveView.setData({ changes: doc.changes, steps: doc.endTime + 1, timeAxis: 'time' }, sigs, {
     resetDisplayed: true,
@@ -1295,6 +1336,244 @@ hooks.__owaveformSetGateTiming = (on: boolean, mhz?: number) => {
 };
 hooks.__owaveformShareProject = () => buildProjectShare();
 hooks.__owaveformOpenBundleJson = (text: string) => openBundlePayload(text);
+
+/* ---------- WebHID FPGA board programmer & JTAGG logic analyzer ---------- */
+let activeJtag: CmsisDapJtag | null = null;
+let activeBoardInfo: FpgaBoardInfo | null = null;
+let lastGeneratedLaSignals: LaSignalSpec[] | null = null;
+
+const boardSummaryEl = document.getElementById('boardSummary')!;
+const boardConnectTitleEl = document.getElementById('boardConnectTitle')!;
+const sramBitFileEl = document.getElementById('sramBitFile') as HTMLInputElement;
+const spiBitFileEl = document.getElementById('spiBitFile') as HTMLInputElement;
+const laDepthEl = document.getElementById('laDepth') as HTMLInputElement;
+
+function getSelectedLaDepth(): number {
+  const n = parseInt(laDepthEl?.value ?? '64', 10);
+  const clamped = Math.max(4, Math.min(1024, Number.isFinite(n) && n > 0 ? n : 64));
+  if (laDepthEl) laDepthEl.value = String(clamped);
+  return clamped;
+}
+
+function activeLaSignalsFromView(): LaSignalSpec[] {
+  if (lastGeneratedLaSignals && lastGeneratedLaSignals.length > 0) {
+    return lastGeneratedLaSignals;
+  }
+  const displayed = waveView.getSession().displayed ?? [];
+  const byName = new Map(lastCatalogSignals.map((s) => [s.name, s]));
+  const picked: LaSignalSpec[] = [];
+  for (const nm of displayed) {
+    const meta = byName.get(nm);
+    if (meta && !meta.isClk) {
+      picked.push({ name: meta.name, width: meta.width, lsb: meta.lsb });
+    }
+  }
+  if (picked.length > 0) return picked;
+  return lastCatalogSignals
+    .filter((s) => !s.isClk)
+    .slice(0, 12)
+    .map((s) => ({ name: s.name, width: s.width, lsb: s.lsb }));
+}
+
+function renderBoardSummary(): void {
+  if (!activeBoardInfo) {
+    boardSummaryEl.textContent = 'Not connected — plug in iCESugar-Pro USB-C';
+    boardConnectTitleEl.textContent = 'Connect FPGA (WebHID)…';
+    return;
+  }
+  const st = activeBoardInfo.status;
+  const flags = [
+    `DONE=${st.done ? 1 : 0}`,
+    st.fail ? 'FAIL=1' : '',
+    st.cfgCheckError ? `CRC_ERR=${st.cfgCheckError}` : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+  const flashNote = activeBoardInfo.flashName ? ` · ${activeBoardInfo.flashName}` : '';
+  boardSummaryEl.textContent = `${activeBoardInfo.boardName} · ${activeBoardInfo.deviceName}${flashNote} · ${flags}`;
+  boardConnectTitleEl.textContent = 'Reconnect / Refresh Status…';
+}
+
+async function connectFpgaWithTransport(transport?: HidTransport): Promise<FpgaBoardInfo> {
+  if (activeJtag) {
+    await activeJtag.disconnect().catch(() => {});
+    await activeJtag.transport.close().catch(() => {});
+    activeJtag = null;
+    activeBoardInfo = null;
+  }
+  const tr = transport ?? (await WebHidTransport.request());
+  const jtag = new CmsisDapJtag(tr);
+  const info = await probeFpgaBoard(jtag);
+  activeJtag = jtag;
+  activeBoardInfo = info;
+  renderBoardSummary();
+  setStatus(
+    `${info.boardName}: ${info.deviceName} (0x${info.idcode.toString(16).padStart(8, '0')}) — DONE=${info.status.done ? 1 : 0}`,
+    info.status.fail || info.status.cfgCheckError !== 0 ? 'err' : 'ok',
+  );
+  return info;
+}
+
+async function ensureBoardConnected(): Promise<CmsisDapJtag> {
+  if (!activeJtag) {
+    await connectFpgaWithTransport();
+  }
+  return activeJtag!;
+}
+
+async function loadBitstreamToSram(bytes: Uint8Array, label: string): Promise<void> {
+  const jtag = await ensureBoardConnected();
+  setStatus(`loading ${label} (${(bytes.length / 1024).toFixed(1)} KB) into ECP5 SRAM…`);
+  const { status } = await programEcp5Sram(jtag, bytes, (sent, tot) => {
+    const pct = Math.round((100 * sent) / Math.max(1, tot));
+    setStatus(`loading ${label} into ECP5 SRAM (${pct}%)…`);
+  });
+  if (activeBoardInfo) {
+    activeBoardInfo = { ...activeBoardInfo, status };
+    renderBoardSummary();
+  }
+  setStatus(`${label} loaded into ECP5 SRAM (DONE=${status.done ? 1 : 0})`, 'ok');
+}
+
+async function flashBitstreamToSpi(
+  bytes: Uint8Array,
+  label: string,
+  skipConfirm = false,
+): Promise<boolean> {
+  const jtag = await ensureBoardConnected();
+  if (!activeBoardInfo?.isIcelink) {
+    throw new Error('Persistent 4 KB sector SPI flash requires an iCELink probe (0x1d50:0x602b)');
+  }
+  if (!skipConfirm) {
+    const kb = (bytes.length / 1024).toFixed(1);
+    const ok = window.confirm(
+      `Write ${label} (${kb} KB) persistently to ${activeBoardInfo.flashName ?? 'SPI NOR flash'} at 0x00000000?`,
+    );
+    if (!ok) {
+      setStatus('SPI flash cancelled', '');
+      return false;
+    }
+  }
+  setStatus(`flashing ${label} to SPI NOR flash…`);
+  const { sectorsWritten } = await programIcelinkSpiFlash(
+    jtag.transport,
+    bytes,
+    0,
+    (written, tot) => {
+      const pct = Math.round((100 * written) / Math.max(1, tot));
+      setStatus(`flashing ${label} to SPI NOR (${pct}%)…`);
+    },
+  );
+  setStatus(`${label} flashed (${sectorsWritten} x 4 KB sectors written to SPI NOR)`, 'ok');
+  return true;
+}
+
+function openHardwareVcdAndSelectAll(label: string, vcdText: string): void {
+  const parser = new VcdParser();
+  parser.push(vcdText);
+  const doc = parser.end();
+  displayVcd(label, doc);
+  waveView.addSignals(doc.vars.map((v) => v.path));
+}
+
+document.getElementById('boardConnect')?.addEventListener('click', () => {
+  void connectFpgaWithTransport().catch(showLoadError);
+});
+
+document.getElementById('boardLoadSram')?.addEventListener('click', () => {
+  sramBitFileEl.value = '';
+  sramBitFileEl.click();
+});
+
+sramBitFileEl?.addEventListener('change', () => {
+  const f = sramBitFileEl.files?.[0];
+  if (!f) return;
+  void (async () => {
+    try {
+      await loadBitstreamToSram(new Uint8Array(await f.arrayBuffer()), f.name);
+    } catch (err) {
+      showLoadError(err);
+    }
+  })();
+});
+
+document.getElementById('boardFlashSpi')?.addEventListener('click', () => {
+  spiBitFileEl.value = '';
+  spiBitFileEl.click();
+});
+
+spiBitFileEl?.addEventListener('change', () => {
+  const f = spiBitFileEl.files?.[0];
+  if (!f) return;
+  void (async () => {
+    try {
+      await flashBitstreamToSpi(new Uint8Array(await f.arrayBuffer()), f.name, false);
+    } catch (err) {
+      showLoadError(err);
+    }
+  })();
+});
+
+document.getElementById('boardGenLa')?.addEventListener('click', () => {
+  try {
+    const sigs = activeLaSignalsFromView();
+    const depth = getSelectedLaDepth();
+    const gen = generateJtagLaVerilog({ signals: sigs, depth });
+    lastGeneratedLaSignals = gen.signals;
+    downloadTextFile('owave_jtag_la.v', gen.verilog, 'text/plain');
+    consoleEl.textContent =
+      `// Instantiate inside your top module to probe ${gen.signals.length} signals (${gen.depth} cycles) over JTAG ER1:\n` +
+      gen.instantiationTemplate;
+    consoleEl.insertAdjacentHTML('afterbegin', '<span class="consoleHead">JTAGG Probe</span>');
+    consoleEl.className = 'show';
+    setStatus(
+      `exported owave_jtag_la.v (${gen.signals.length} sigs x ${gen.depth} cyc = ${gen.totalShiftBits} JTAG bits)`,
+      'ok',
+    );
+  } catch (err) {
+    showLoadError(err);
+  }
+});
+
+document.getElementById('boardCaptureLa')?.addEventListener('click', () => {
+  void (async () => {
+    try {
+      const jtag = await ensureBoardConnected();
+      const sigs = activeLaSignalsFromView();
+      const depth = getSelectedLaDepth();
+      setStatus(`capturing ${depth}-cycle OWLA JTAGG trace…`);
+      const res = await captureOwlaTraceToVcd(jtag, sigs, depth, { prefix: 'silicon' });
+      openHardwareVcdAndSelectAll('owla-jtag.vcd', res.vcd);
+      setStatus(
+        `silicon OWLA capture: ${sigs.length} sigs, ${res.depth} cycles (triggered=${res.capturedDone ? 'yes' : 'armed'})`,
+        'ok',
+      );
+    } catch (err) {
+      showLoadError(err);
+    }
+  })();
+});
+
+document.getElementById('boardPollEr1')?.addEventListener('click', () => {
+  void (async () => {
+    try {
+      const jtag = await ensureBoardConnected();
+      setStatus('polling 32 live JTAG ER1 snapshots…');
+      const res = await pollEr1RegisterToVcd(jtag, undefined, { samples: 32, intervalMs: 12 });
+      openHardwareVcdAndSelectAll('er1-live.vcd', res.vcd);
+      setStatus(`live ER1 poll: 32 snapshots (latest=${res.lastSnapshotHex.slice(0, 18)}…)`, 'ok');
+    } catch (err) {
+      showLoadError(err);
+    }
+  })();
+});
+
+hooks.__owaveformConnectMockHid = (transport: HidTransport) => connectFpgaWithTransport(transport);
+hooks.__owaveformLoadSramBytes = (bytes: Uint8Array, label = 'test.bit') =>
+  loadBitstreamToSram(bytes, label);
+hooks.__owaveformFlashSpiBytes = (bytes: Uint8Array, label = 'test.bit', skipConfirm = false) =>
+  flashBitstreamToSpi(bytes, label, skipConfirm);
+hooks.__owaveformGetBoardInfo = () => activeBoardInfo;
 
 /* ---------- pane resize ---------- */
 const dragbar = document.getElementById('dragbar')!,
