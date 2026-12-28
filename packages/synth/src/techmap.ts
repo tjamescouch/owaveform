@@ -140,6 +140,8 @@ class Mapper {
   constructor(
     private nl: Netlist,
     private opts: TechmapOptions = {},
+    /** register -> its bits proven constant, null where not */
+    private stuck: Map<string, (BitId | null)[]> = new Map(),
   ) {}
 
   fresh(): BitId {
@@ -487,7 +489,8 @@ class Mapper {
     for (const d of nl.dffs) {
       const reg = nl.regs.find((r) => r.name === d.q);
       if (!reg) throw new SynthError(`dff drives unknown reg '${d.q}'`);
-      const bits = Array.from({ length: reg.width }, () => this.fresh());
+      const stuck = this.stuck.get(d.q);
+      const bits = Array.from({ length: reg.width }, (_, i) => stuck?.[i] ?? this.fresh());
       ffQ.set(d.q, bits);
       this.sigBits.set(d.q, bits);
     }
@@ -794,6 +797,7 @@ class Mapper {
       rst = r;
     }
     for (let i = 0; i < q.length; i++) {
+      if (q[i] === ZERO || q[i] === ONE) continue; // proven constant: no flop
       if (d.arst && rst) {
         const v =
           d.arst.bigValue !== undefined
@@ -1028,6 +1032,91 @@ class Mapper {
   }
 }
 
+/**
+ * Flops that never leave the value they are configured to (D31): every flop
+ * powers up at its reset value (D18), so one whose D can only be that same
+ * value, given the same of the others, is a constant. Three-valued evaluation
+ * of the mapped network, starting from "every flop holds" and giving a flop
+ * up, for good, the first time its D could be anything else.
+ */
+function constantFlops(m: MappedNetlist): Map<BitId, BitId> {
+  const ANY = 2;
+  const val = new Uint8Array(m.nBits).fill(ANY);
+  val[ZERO] = 0;
+  val[ONE] = 1;
+  const readers = new Map<BitId, number[]>();
+  m.luts.forEach((l, k) => {
+    for (const i of l.ins) {
+      const at = readers.get(i);
+      if (at) at.push(k);
+      else readers.set(i, [k]);
+    }
+  });
+  const flopsOn = new Map<BitId, MappedFf[]>();
+  for (const f of m.ffs) {
+    val[f.q] = f.arst?.value ?? 0;
+    const at = flopsOn.get(f.d);
+    if (at) at.push(f);
+    else flopsOn.set(f.d, [f]);
+  }
+  const evaluate = (l: Lut): number => {
+    let free = 0;
+    let row = 0;
+    l.ins.forEach((b, i) => {
+      if (val[b] === ANY) free |= 1 << i;
+      else row |= val[b] << i;
+    });
+    const first = (l.init >> row) & 1;
+    // every row the free inputs can reach
+    for (let s = free; s; s = (s - 1) & free) if (((l.init >> (row | s)) & 1) !== first) return ANY;
+    return first;
+  };
+
+  // each LUT once its inputs are known, from the flops outwards
+  const work: BitId[] = [];
+  const release = (d: BitId): void => {
+    for (const f of flopsOn.get(d) ?? [])
+      if (val[f.q] !== ANY && val[d] !== val[f.q]) {
+        val[f.q] = ANY;
+        work.push(f.q);
+      }
+  };
+  const waiting = m.luts.map((l) => l.ins.length);
+  const lutOut = new Set(m.luts.map((l) => l.out));
+  const ready: BitId[] = [...readers.keys()].filter((b) => !lutOut.has(b));
+  let placed = 0;
+  while (ready.length) {
+    for (const k of readers.get(ready.pop()!) ?? [])
+      if (--waiting[k] === 0) {
+        placed++;
+        val[m.luts[k].out] = evaluate(m.luts[k]);
+        ready.push(m.luts[k].out);
+      }
+  }
+  if (placed !== m.luts.length) return new Map(); // a combinational loop: claim nothing
+
+  for (const d of [...flopsOn.keys()]) release(d);
+  while (work.length) {
+    const b = work.pop()!;
+    release(b); // a flop may feed a flop directly
+    for (const k of readers.get(b) ?? []) {
+      const { out } = m.luts[k];
+      if (val[out] === ANY || evaluate(m.luts[k]) === val[out]) continue;
+      val[out] = ANY; // values only ever loosen, so this ends
+      work.push(out);
+    }
+  }
+  const held = m.ffs.filter((f) => val[f.q] !== ANY);
+  return new Map(held.map((f) => [f.q, val[f.q] ? ONE : ZERO]));
+}
+
 export function techmap(nl: Netlist, opts: TechmapOptions = {}): MappedNetlist {
-  return new Mapper(nl, opts).map();
+  const first = new Mapper(nl, opts).map();
+  const held = constantFlops(first);
+  const stuck = new Map<string, (BitId | null)[]>();
+  for (const d of nl.dffs) {
+    const bits = first.sigBits!.get(d.q)!.map((b) => held.get(b) ?? null);
+    if (bits.some((b) => b !== null)) stuck.set(d.q, bits);
+  }
+  return stuck.size === 0 ? first : new Mapper(nl, opts, stuck).map();
 }
