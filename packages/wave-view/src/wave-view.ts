@@ -887,6 +887,8 @@ export class WaveView {
     if (s.selected !== undefined) this.selected = s.selected;
     if (s.view) this.view = { ...s.view };
     this.refreshRows(false);
+    // a fitted view is fitted to this window and run, not to the ones it was saved with
+    if (this.view.fit) this.resize();
     this.refreshCatalogStateOnly();
     this.rebuildMarkers();
     this.applyView();

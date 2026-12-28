@@ -963,11 +963,22 @@ examplesEl.addEventListener('change', () => {
 interface SessionFile {
   owaveform: 1;
   source: string;
+  /** the Max cycles the run was made with; absent in sessions saved before it was kept */
+  cycles?: number;
   session: WaveSession;
 }
 
 function sessionSnapshot(): SessionFile {
-  return { owaveform: 1, source: editor.getValue(), session: waveView.getSession() };
+  return {
+    owaveform: 1,
+    source: editor.getValue(),
+    cycles: Number(cyclesEl.value),
+    session: waveView.getSession(),
+  };
+}
+
+function restoreCycles(s: SessionFile): void {
+  if (Number.isInteger(s.cycles)) cyclesEl.value = String(s.cycles); // run() clamps it
 }
 
 function autosave(): void {
@@ -989,6 +1000,7 @@ function restoreSession(s: SessionFile): void {
   closeProject(false);
   editor.setValue(s.source);
   resetDisplayedOnNextRun = true;
+  restoreCycles(s);
   run();
   waveView.setSession(s.session);
 }
@@ -1628,6 +1640,7 @@ if (bootProjMatch) {
   } catch {
     /* ignore */
   }
+  if (bootSession && bootSession.source === editor.getValue()) restoreCycles(bootSession);
   run();
   // restore viewer session state (order, radices, markers, zoom) after first run
   if (bootSession?.session && bootSession.source === editor.getValue()) {
