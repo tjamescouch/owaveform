@@ -4,6 +4,7 @@ export { emitVerilog } from './emit.js';
 export { SynthError } from './ir.js';
 export type { Netlist, Net, Cell, Dff, MemWrite, PortDecl, RegDecl, MemDecl } from './ir.js';
 export { techmap } from './techmap.js';
+export { carryCells, type CarryBit, type MappedCarry } from './carry.js';
 export { emitMappedVerilog, emitMappedJson, bramInit, MAPPED_PRIMITIVES } from './mapped.js';
 export type {
   MappedNetlist,

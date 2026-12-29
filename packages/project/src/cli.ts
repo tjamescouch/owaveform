@@ -102,6 +102,7 @@ function main(): void {
     const stdoutBusy = emitVerilogPath === '-' || emitMappedPath === '-' || emitJsonPath === '-';
     const log = stdoutBusy ? console.error : console.log;
     const parts = [`${r.luts} LUT4`, `${r.ffs} FF`];
+    if (r.carries > 0) parts.push(`${r.carries} CCU2C`);
     if (r.muls > 0) parts.push(`${r.muls} DSP`);
     if (r.brams > 0) parts.push(`${r.brams} BRAM`);
     const fmaxStr =

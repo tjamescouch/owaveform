@@ -5,6 +5,7 @@
 // The wire between the two disappears. A wire that carries a bit of a named
 // signal is kept unless the caller gives names up, because the gate-timing
 // view and the timing reports show signals by name.
+import { carryPins, type CarryBit } from './carry.js';
 import type { BitId, Lut, MappedNetlist } from './techmap.js';
 
 /** `reader` with `source` substituted for the bit it drives, or null when
@@ -61,11 +62,15 @@ export function mergeLuts(m: MappedNetlist, keepNames: boolean): MappedNetlist {
 
   const luts = new Map<BitId, Lut>(m.luts.map((l) => [l.out, l]));
   const readers = new Map<BitId, number>();
-  const count = (l: Lut, by: 1 | -1): void => {
+  const count = (l: { ins: BitId[] }, by: 1 | -1): void => {
     for (const b of new Set(l.ins)) readers.set(b, (readers.get(b) ?? 0) + by);
   };
   for (const l of m.luts) count(l, 1);
+  const chains = m.carries.map((c) => ({ ...c, bits: c.bits.map((b) => ({ ...b })) }));
+  const pins = (b: CarryBit): { ins: BitId[] } => ({ ins: carryPins(b) });
+  for (const c of chains) for (const b of c.bits) count(pins(b), 1);
 
+  let changed = true;
   const absorb = (start: Lut): Lut => {
     let l = start;
     for (let k = 0; k < l.ins.length; k++) {
@@ -87,22 +92,68 @@ export function mergeLuts(m: MappedNetlist, keepNames: boolean): MappedNetlist {
     return l;
   };
 
+  /** Move the LUTs behind a chain bit into its table. An inverter goes in
+   * however many others read it: it brings no input of its own. */
+  const absorbBit = (b: CarryBit): void => {
+    const source = (x: BitId): Lut | undefined => {
+      const l = luts.get(x);
+      return l && (l.ins.length === 1 || (readers.get(x) === 1 && !pinned.has(x))) ? l : undefined;
+    };
+    const change = (to: Pick<CarryBit, 'a' | 'g'>): boolean => {
+      if (to.g.ins.filter((x) => x !== to.a).length > 2) return false;
+      count(pins(b), -1);
+      Object.assign(b, to);
+      changed = true;
+      count(pins(b), 1);
+      return true;
+    };
+    for (let again = true; again;) {
+      again = false;
+      for (const x of b.g.ins) {
+        const l = x === b.a ? undefined : source(x);
+        const g = l && mergeInto({ ...b.g, out: -1 }, l);
+        if (g && change({ a: b.a, g: { init: g.init, ins: g.ins } })) {
+          again = true;
+          break;
+        }
+      }
+      // the operands trade places when only the plain one has a LUT to give
+      const l = source(b.a);
+      const [y] = b.g.ins;
+      if (!again && l && b.g.ins.length === 1 && b.g.init === 0b10 && y !== b.a)
+        again = change({ a: y, g: { init: l.init, ins: l.ins } });
+    }
+  };
+
   // a removed LUT or a dropped input can leave another with one reader or none
-  for (let before = -1; before !== luts.size;) {
-    before = luts.size;
+  while (changed) {
+    changed = false;
+    for (const c of chains)
+      while (c.bits.length) {
+        const top = c.bits[c.bits.length - 1];
+        if (readers.get(top.s) || pinned.has(top.s)) break;
+        count(pins(top), -1);
+        c.bits.pop();
+        changed = true;
+      }
     for (const l of [...luts.values()].reverse())
       if (!readers.get(l.out) && !pinned.has(l.out)) {
         luts.delete(l.out);
         count(l, -1);
+        changed = true;
       }
     for (const out of [...luts.keys()]) {
       const l = luts.get(out);
-      if (l) absorb(l);
+      if (l && absorb(l) !== l) changed = true;
     }
+    for (const c of chains) c.bits.forEach(absorbBit);
   }
 
+  const carries = chains.filter((c) => c.bits.length > 0);
+  const kept = new Set(carries.flatMap((c) => c.bits.map((b) => b.s)));
   const gone = new Set(m.luts.map((l) => l.out).filter((b) => !luts.has(b)));
+  for (const c of m.carries) for (const b of c.bits) if (!kept.has(b.s)) gone.add(b.s);
   const sigBits =
     m.sigBits && new Map([...m.sigBits].filter(([, bits]) => !bits.some((b) => gone.has(b))));
-  return { ...m, luts: [...luts.values()], sigBits };
+  return { ...m, luts: [...luts.values()], carries, sigBits };
 }

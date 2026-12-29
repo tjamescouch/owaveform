@@ -26,6 +26,7 @@ import {
   type Netlist,
   type PortDecl,
 } from './ir.js';
+import type { CarryBit, MappedCarry } from './carry.js';
 import { mergeLuts } from './lut-merge.js';
 import { cellIns } from './passes.js';
 
@@ -89,11 +90,15 @@ type ReadTree =
 const MUL_W = 18;
 /** partial-product bits below which LUTs are the better home for a product */
 const MUL_MIN_BITS = 64;
+/** adder bits below which LUTs are the better home, as in Yosys */
+const CARRY_MIN_BITS = 5;
 
 export interface TechmapOptions {
   /** map multiplies to MULT18X18D blocks (default true); false keeps every
    * product in LUTs, for a part or a budget without blocks to spare */
   dsp?: boolean;
+  /** map adders and comparators to CCU2C carry chains (default true) */
+  carry?: boolean;
   /** keep a LUT output for every bit of every named signal (default true),
    * so the gate-timing view can show it; false merges across names, which
    * is smaller, and drops the signals that lose a bit */
@@ -108,6 +113,7 @@ export interface MappedNetlist {
   /** per named RTL signal (ports, regs, wires), LSB-first bit ids */
   sigBits?: Map<string, BitId[]>;
   luts: Lut[];
+  carries: MappedCarry[];
   ffs: MappedFf[];
   muls: MappedMul[];
   brams: MappedBram[];
@@ -127,6 +133,7 @@ interface Operand {
 class Mapper {
   nBits = 2;
   luts: Lut[] = [];
+  carries: MappedCarry[] = [];
   ffs: MappedFf[] = [];
   muls: MappedMul[] = [];
   brams: MappedBram[] = [];
@@ -224,15 +231,58 @@ class Mapper {
     return this.lut(init, [a, b, c]);
   }
 
-  /** a + b + cin as [sum bits..., carryOut] on equal-width vectors */
-  addVec(a: BitId[], b: BitId[], cin: BitId): { sum: BitId[]; cout: BitId } {
+  /** one adder per distinct sum, as `cache` keeps one LUT */
+  private sums = new Map<string, BitId[]>();
+
+  /** a + b + cin, modulo 2^width. A long enough run of bits goes on a carry
+   * chain; the rest is one sum and one majority LUT per bit. */
+  addVec(a: BitId[], b: BitId[], cin: BitId, chains = this.opts.carry !== false): BitId[] {
+    const key = `${a}+${b}+${cin}:${chains}`;
+    const hit = this.sums.get(key);
+    if (hit) return hit;
+    const known = (x: BitId): boolean => x === ZERO || x === ONE;
+    const same = (i: number, j: number): boolean => a[i] === a[j] && b[i] === b[j];
     const sum: BitId[] = [];
     let c = cin;
-    for (let i = 0; i < a.length; i++) {
-      sum.push(this.xor3(a[i], b[i], c));
-      c = this.maj3(a[i], b[i], c);
+    for (let i = 0; i < a.length;) {
+      // a run ends after a bit whose carry out is known whatever comes in
+      let end = i;
+      while (end < a.length && !(known(a[end]) && a[end] === b[end])) end++;
+      end = Math.min(end + 1, a.length);
+      // two known bits that agree settle this carry too: nothing to ripple
+      if (known(c) && (a[i] === c || b[i] === c)) {
+        sum.push(a[i] === c ? b[i] : a[i]);
+        i++;
+        continue;
+      }
+      // sign extension: a third equal pair repeats the sum and the carry
+      const at: number[] = [];
+      for (let k = i; k < end; k++) if (k < i + 2 || !same(k, k - 1) || !same(k, k - 2)) at.push(k);
+      const chain =
+        chains && at.length >= CARRY_MIN_BITS ? { cin: c, bits: [] as CarryBit[] } : null;
+      if (chain) this.carries.push(chain);
+      for (let k = i, n = 0; k < end; k++) {
+        if (at[n] !== k) {
+          sum.push(sum[k - 1]);
+          continue;
+        }
+        n++;
+        if (chain) {
+          const [x, y] = known(a[k]) ? [b[k], a[k]] : [a[k], b[k]];
+          const g = known(y) ? { init: y, ins: [] } : { init: 0b10, ins: [y] };
+          const bit = { a: x, g, s: this.fresh(), co: this.fresh() };
+          chain.bits.push(bit);
+          sum.push(bit.s);
+        } else {
+          sum.push(this.xor3(a[k], b[k], c));
+          c = this.maj3(a[k], b[k], c);
+        }
+      }
+      if (chain) c = a[end - 1]; // the run ended on a known carry, or the sum did
+      i = end;
     }
-    return { sum, cout: c };
+    this.sums.set(key, sum);
+    return sum;
   }
 
   notVec(a: BitId[]): BitId[] {
@@ -349,7 +399,7 @@ class Mapper {
         const at = l.at + r.at;
         if (at >= W) continue;
         const p = this.extend(this.mulBlock(l, r), W - at, l.signed || r.signed);
-        acc = this.addVec(acc, Array<BitId>(at).fill(ZERO).concat(p), ZERO).sum;
+        acc = this.addVec(acc, Array<BitId>(at).fill(ZERO).concat(p), ZERO);
       }
     return acc;
   }
@@ -389,7 +439,7 @@ class Mapper {
       const row = this.extend(Array<BitId>(i).fill(ZERO).concat(part), n, m.signed);
       const sum = this.extend(acc, n, signed);
       const minus = by.signed && i === by.bits.length - 1;
-      acc = minus ? this.addVec(sum, this.notVec(row), ONE).sum : this.addVec(sum, row, ZERO).sum;
+      acc = minus ? this.addVec(sum, this.notVec(row), ONE) : this.addVec(sum, row, ZERO);
       signed ||= minus;
     });
     return this.extend(acc, W, signed);
@@ -397,8 +447,13 @@ class Mapper {
 
   /** unsigned a < b on equal widths: borrow out of a - b */
   ltu(a: BitId[], b: BitId[]): BitId {
-    const { cout } = this.addVec(a, this.notVec(b), ONE);
-    return this.not(cout);
+    // against a constant only the carry is wanted, and a LUT takes about three
+    // bits of it where a chain takes one
+    const constant = [a, b].some((v) => v.every((x) => x === ZERO || x === ONE));
+    const chains = this.opts.carry !== false && !constant;
+    // one bit past the top the sum is the carry
+    const sum = this.addVec(a.concat(ZERO), this.notVec(b).concat(ZERO), ONE, chains);
+    return this.not(sum[a.length]);
   }
 
   lt(a: BitId[], b: BitId[], signed: boolean): BitId {
@@ -544,6 +599,7 @@ class Mapper {
       portBits,
       sigBits,
       luts: this.luts,
+      carries: this.carries,
       ffs: this.ffs,
       muls: this.muls,
       brams: this.brams,
@@ -585,7 +641,7 @@ class Mapper {
       this.extend(bits, W, this.netW(net).signed),
       this.notVec(this.constVec(m.base, W)),
       ONE,
-    ).sum;
+    );
     return { addr: at.slice(0, aw), miss: this.not(this.ltu(at, this.constVec(m.size, W))) };
   }
 
@@ -911,7 +967,7 @@ class Mapper {
       case '-': {
         const W = Math.max(a.width, out.width);
         const bits = this.ctxOperand(c.a, W, a.signed);
-        return this.addVec(this.notVec(bits), this.constVec(0, W), ONE).sum.slice(0, out.width);
+        return this.addVec(this.notVec(bits), this.constVec(0, W), ONE).slice(0, out.width);
       }
       case '!':
         return this.extend([this.not(this.nonzero(this.netBits.get(c.a)!))], out.width, false);
@@ -953,11 +1009,11 @@ class Mapper {
     switch (c.op) {
       case '+': {
         const { A, B } = arith();
-        return this.addVec(A, B, ZERO).sum.slice(0, out.width);
+        return this.addVec(A, B, ZERO).slice(0, out.width);
       }
       case '-': {
         const { A, B } = arith();
-        return this.addVec(A, this.notVec(B), ONE).sum.slice(0, out.width);
+        return this.addVec(A, this.notVec(B), ONE).slice(0, out.width);
       }
       case '*': {
         const { A, B } = arith();
@@ -1116,13 +1172,15 @@ function constantFlops(m: MappedNetlist): Map<BitId, BitId> {
 }
 
 export function techmap(nl: Netlist, opts: TechmapOptions = {}): MappedNetlist {
-  const first = new Mapper(nl, opts).map();
+  // the search for constant flops reads LUTs only, so it gets no chains
+  const first = new Mapper(nl, { ...opts, carry: false }).map();
   const held = constantFlops(first);
   const stuck = new Map<string, (BitId | null)[]>();
   for (const d of nl.dffs) {
     const bits = first.sigBits!.get(d.q)!.map((b) => held.get(b) ?? null);
     if (bits.some((b) => b !== null)) stuck.set(d.q, bits);
   }
-  const mapped = stuck.size === 0 ? first : new Mapper(nl, opts, stuck).map();
+  const done = stuck.size === 0 && opts.carry === false;
+  const mapped = done ? first : new Mapper(nl, opts, stuck).map();
   return mergeLuts(mapped, opts.keepNames !== false);
 }

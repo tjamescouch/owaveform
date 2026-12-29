@@ -1,6 +1,6 @@
 /*
  * ROADMAP stage 5: Static Timing Analysis (STA) and resource reporting on the
- * techmapped ECP5 network (LUT4, TRELLIS_FF, MULT18X18D, DP16KD).
+ * techmapped ECP5 network (LUT4, CCU2C, TRELLIS_FF, MULT18X18D, DP16KD).
  *
  * Computes:
  *   - Cell & logic-level resource counts
@@ -10,6 +10,7 @@
  *     including half-cycle opposite-edge (`posedge <-> negedge`) paths (F211)
  *   - Best-case min-delay synchronous paths (hold slack)
  */
+import { carryCells, carryPins, carryTables } from './carry.js';
 import { SynthError } from './ir.js';
 import type { BitId, MappedNetlist } from './techmap.js';
 
@@ -20,6 +21,14 @@ export interface TimingModel {
   wireBasePs: number;
   /** Additional routing delay per extra fanout load beyond 1 (ps) */
   wireFanoutPs: number;
+  /** CCU2C A/B/C -> S of the same bit (ps) */
+  carrySumPs: number;
+  /** CCU2C A/B/C -> carry out of the same bit (ps) */
+  carryStartPs: number;
+  /** CCU2C carry in -> carry out of one bit (ps) */
+  carryBitPs: number;
+  /** CCU2C carry in -> S (ps) */
+  carryEndPs: number;
   /** TRELLIS_FF CLK -> Q propagation delay (ps) */
   ffClkToQPs: number;
   /** TRELLIS_FF DI setup time before active CLK edge (ps) */
@@ -39,6 +48,11 @@ export interface TimingModel {
 /** Representative Lattice ECP5 speed-grade 6 cell + local fanout timing (ps). */
 export const ECP5_TIMING_MODEL: Readonly<TimingModel> = {
   lutDelayPs: 240,
+  // Yosys's cells_sim.v for the CCU2C, rounded up to a bit from a pair
+  carrySumPs: 379,
+  carryStartPs: 516,
+  carryBitPs: 22,
+  carryEndPs: 273,
   wireBasePs: 160,
   wireFanoutPs: 35,
   ffClkToQPs: 340,
@@ -59,13 +73,15 @@ export interface TimingOptions {
 
 export interface ResourceCounts {
   luts: number;
+  /** CCU2C blocks; each takes the place of two LUT4s in a slice */
+  carries: number;
   ffs: number;
   muls: number;
   brams: number;
   maxLogicLevels: number;
 }
 
-export type TimingNodeKind = 'input' | 'ff' | 'bram' | 'lut' | 'mul' | 'output';
+export type TimingNodeKind = 'input' | 'ff' | 'bram' | 'lut' | 'carry' | 'mul' | 'output';
 
 export interface TimingHop {
   bit: BitId;
@@ -176,6 +192,13 @@ export function buildBitLabels(m: MappedNetlist): Map<BitId, string> {
     if (!labels.has(l.out)) labels.set(l.out, `lut${k}`);
   });
 
+  m.carries.forEach((c, k) => {
+    c.bits.forEach((b, i) => {
+      if (!labels.has(b.s)) labels.set(b.s, `carry${k}.s[${i}]`);
+      labels.set(b.co, `carry${k}.c[${i}]`);
+    });
+  });
+
   return labels;
 }
 
@@ -185,10 +208,14 @@ export function wireDelayPs(fanout: number, model: TimingModel): number {
 }
 
 interface CombDriver {
-  kind: 'lut' | 'mul';
+  kind: 'lut' | 'carry' | 'mul';
   idx: number;
   ins: BitId[];
   cellDelayPs: number;
+  /** the carry input and its own, shorter delay */
+  fast?: { bit: BitId; delayPs: number };
+  /** logic levels it adds (default 1): a carry chain is one, at its sum */
+  levels?: number;
 }
 
 interface StartDriver {
@@ -213,6 +240,8 @@ export function analyzeTiming(m: MappedNetlist, opts: TimingOptions = {}): Timin
   };
 
   for (const l of m.luts) l.ins.forEach(addLoad);
+  // a carry is a wire inside the chain: no load, so no routing delay
+  for (const c of m.carries) for (const b of c.bits) carryPins(b).forEach(addLoad);
   for (const u of m.muls) {
     u.a.forEach(addLoad);
     u.b.forEach(addLoad);
@@ -274,6 +303,29 @@ export function analyzeTiming(m: MappedNetlist, opts: TimingOptions = {}): Timin
       cellDelayPs: model.lutDelayPs,
     });
   });
+  m.carries.forEach((c, idx) => {
+    let cin = c.cin;
+    for (const b of c.bits) {
+      const { sum, carry } = carryTables(b, cin);
+      const ins = sum.ins.filter((x) => x > 1);
+      combDrivers.set(sum.out, {
+        kind: 'carry',
+        idx,
+        ins,
+        cellDelayPs: model.carrySumPs,
+        fast: { bit: cin, delayPs: model.carryEndPs },
+      });
+      combDrivers.set(carry.out, {
+        kind: 'carry',
+        idx,
+        ins,
+        cellDelayPs: model.carryStartPs,
+        fast: { bit: cin, delayPs: model.carryBitPs },
+        levels: 0,
+      });
+      cin = b.co;
+    }
+  });
   m.muls.forEach((u, idx) => {
     const ins = [...u.a, ...u.b].filter((b) => b > 1);
     for (const pBit of u.p) {
@@ -287,6 +339,9 @@ export function analyzeTiming(m: MappedNetlist, opts: TimingOptions = {}): Timin
       }
     }
   });
+
+  const delayFrom = (cd: CombDriver, inp: BitId): number =>
+    cd.fast?.bit === inp ? cd.fast.delayPs : cd.cellDelayPs;
 
   // Topological sort + combinational loop detection across combDrivers.
   // state: 0 = unvisited, 1 = visiting, 2 = done
@@ -355,16 +410,15 @@ export function analyzeTiming(m: MappedNetlist, opts: TimingOptions = {}): Timin
 
       for (const inp of cd.ins) {
         if (!active[inp]) continue;
-        if (
-          maxLoadArr[inp] > bestArr ||
-          (maxLoadArr[inp] === bestArr && maxLevels[inp] > bestLvl)
-        ) {
-          bestArr = maxLoadArr[inp];
+        const delay = delayFrom(cd, inp);
+        const arr = maxLoadArr[inp] + delay;
+        if (arr > bestArr || (arr === bestArr && maxLevels[inp] > bestLvl)) {
+          bestArr = arr;
           bestIn = inp;
           bestLvl = maxLevels[inp];
         }
-        if (minLoadArr[inp] < bestMin) {
-          bestMin = minLoadArr[inp];
+        if (minLoadArr[inp] + delay < bestMin) {
+          bestMin = minLoadArr[inp] + delay;
           bestMinStart = minStartBit[inp];
         }
       }
@@ -372,12 +426,12 @@ export function analyzeTiming(m: MappedNetlist, opts: TimingOptions = {}): Timin
       if (bestIn === -1) continue;
       active[b] = 1;
       const w = wireDelayPs(fanout[b], model);
-      maxPinArr[b] = bestArr + cd.cellDelayPs;
+      maxPinArr[b] = bestArr;
       maxLoadArr[b] = maxPinArr[b] + w;
       maxPred[b] = bestIn;
-      maxLevels[b] = bestLvl + 1;
+      maxLevels[b] = bestLvl + (cd.levels ?? 1);
       startBit[b] = startBit[bestIn];
-      minLoadArr[b] = bestMin + cd.cellDelayPs + w;
+      minLoadArr[b] = bestMin + w;
       minStartBit[b] = bestMinStart;
     }
 
@@ -416,11 +470,11 @@ export function analyzeTiming(m: MappedNetlist, opts: TimingOptions = {}): Timin
       chain.push(cur);
     }
     chain.reverse();
-    const hops: TimingHop[] = chain.map((b) => {
+    const hops: TimingHop[] = chain.map((b, i) => {
       const sd = startDrivers.get(b);
       const cd = combDrivers.get(b);
       const kind: TimingNodeKind = sd ? sd.kind : cd ? cd.kind : 'lut';
-      const cellDelayPs = sd ? sd.cellDelayPs : cd ? cd.cellDelayPs : 0;
+      const cellDelayPs = sd ? sd.cellDelayPs : cd ? delayFrom(cd, chain[i - 1]) : 0;
       const w = wireDelayPs(fanout[b], model);
       return {
         bit: b,
@@ -614,6 +668,7 @@ export function analyzeTiming(m: MappedNetlist, opts: TimingOptions = {}): Timin
     targetFreqMhz: Math.round((1_000_000 / targetPeriodPs) * 10) / 10,
     resources: {
       luts: m.luts.length,
+      carries: carryCells(m.carries),
       ffs: m.ffs.length,
       muls: m.muls.length,
       brams: m.brams.length,

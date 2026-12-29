@@ -7,11 +7,12 @@
 //   in our kernel and in Icarus. This is the stage-4 differential check.
 //
 //   emitMappedJson -- the same network as Yosys-format JSON over the
-//   ECP5 primitives nextpnr-ecp5 places (LUT4, TRELLIS_FF,
+//   ECP5 primitives nextpnr-ecp5 places (LUT4, CCU2C, TRELLIS_FF,
 //   MULT18X18D, DP16KD). The two
 //   backends are generated from one data structure, so what simulates is
 //   what gets placed; the primitive names and parameter spellings differ
 //   because the simulators and nextpnr each have their own (D18).
+import { carryInit, carryPins, type CarryBit } from './carry.js';
 import type { MappedBram, MappedFf, MappedNetlist } from './techmap.js';
 
 /** Simulation models for the mapped primitives, appended to the emitted
@@ -25,6 +26,26 @@ module OWF_LUT4 (input A, input B, input C, input D, output Z);
   wire [15:0] tt = INIT;
   wire [3:0] idx = {D, C, B, A};
   assign Z = tt[idx];
+endmodule
+
+// CCU2C with INJECT1_x = "NO": rows 0..3 of each table double as the LUT2
+// that supplies the carry when the bit does not propagate.
+module OWF_CCU2 (input CIN, input A0, input B0, input C0, input D0,
+  input A1, input B1, input C1, input D1, output S0, output S1, output COUT);
+  parameter [15:0] INIT0 = 16'h0000;
+  parameter [15:0] INIT1 = 16'h0000;
+  wire [15:0] t0 = INIT0;
+  wire [15:0] t1 = INIT1;
+  wire [3:0] i0 = {D0, C0, B0, A0};
+  wire [3:0] i1 = {D1, C1, B1, A1};
+  wire [3:0] g0 = {2'b00, B0, A0};
+  wire [3:0] g1 = {2'b00, B1, A1};
+  wire p0 = t0[i0];
+  wire p1 = t1[i1];
+  wire mid = p0 ? CIN : t0[g0];
+  assign S0 = p0 ^ CIN;
+  assign S1 = p1 ^ mid;
+  assign COUT = p1 ? mid : t1[g1];
 endmodule
 
 module OWF_FF (input CLK, input LSR, input DI, output reg Q);
@@ -61,6 +82,16 @@ module OWF_MULT18 (input [17:0] A, input [17:0] B, output [17:0] PL, output [17:
   assign PH = up[26:9];
 endmodule
 `;
+
+/** a chain cut into blocks of two bits; the carry runs from block to block */
+function carryBlocks(m: MappedNetlist): { cin: number; bits: CarryBit[] }[] {
+  return m.carries.flatMap((c) =>
+    Array.from({ length: Math.ceil(c.bits.length / 2) }, (_, i) => ({
+      cin: i === 0 ? c.cin : c.bits[2 * i - 1].co,
+      bits: c.bits.slice(2 * i, 2 * i + 2),
+    })),
+  );
+}
 
 function freePrefix(base: string, names: Set<string>): string {
   // a prefix is free when no port spells prefix + digits (F28)
@@ -109,6 +140,7 @@ export function emitMappedVerilog(m: MappedNetlist): string {
   const portNames = new Set(m.ports.map((p) => p.name));
   const bp = freePrefix('b', portNames);
   const lutp = freePrefix('lut', portNames);
+  const cyp = freePrefix('cy', portNames);
   const ffp = freePrefix('ff', portNames);
   const mulp = freePrefix('mul', portNames);
   const lowp = freePrefix('mlo', portNames);
@@ -134,6 +166,12 @@ export function emitMappedVerilog(m: MappedNetlist): string {
   for (const l of m.luts) {
     mark(l.out);
     l.ins.forEach(mark);
+  }
+  const blocks = carryBlocks(m);
+  for (const { cin, bits } of blocks) {
+    mark(cin);
+    for (const b of bits) [...carryPins(b), b.s].forEach(mark);
+    if (bits.length === 2) mark(bits[1].co);
   }
   for (const f of m.ffs) {
     mark(f.q);
@@ -171,6 +209,21 @@ export function emitMappedVerilog(m: MappedNetlist): string {
       `  OWF_LUT4 #(.INIT(16'h${hex})) ${lutp}${k} (.A(${ins[0]}), .B(${ins[1]}), ` +
         `.C(${ins[2]}), .D(${ins[3]}), .Z(${bitName(l.out)}));`,
     );
+  });
+
+  blocks.forEach(({ cin, bits }, k) => {
+    const conn = [`.CIN(${bitName(cin)})`];
+    const inits: string[] = [];
+    for (let i = 0; i < 2; i++) {
+      const b = bits.at(i);
+      const pins = b ? carryPins(b) : [];
+      ['A', 'B', 'C'].forEach((p, j) => conn.push(`.${p}${i}(${bitName(pins[j] ?? 0)})`));
+      conn.push(`.D${i}(1'b1)`);
+      if (b) conn.push(`.S${i}(${bitName(b.s)})`);
+      inits.push(`.INIT${i}(16'h${(b ? carryInit(b) : 0).toString(16).padStart(4, '0')})`);
+    }
+    if (bits.length === 2) conn.push(`.COUT(${bitName(bits[1].co)})`);
+    lines.push(`  OWF_CCU2 #(${inits.join(', ')}) ${cyp}${k} (${conn.join(', ')});`);
   });
 
   m.ffs.forEach((f, k) => {
@@ -266,6 +319,32 @@ export function emitMappedJson(m: MappedNetlist): string {
       parameters: { INIT: init },
       port_directions: { A: 'input', B: 'input', C: 'input', D: 'input', Z: 'output' },
       connections: conn,
+    };
+  });
+
+  carryBlocks(m).forEach(({ cin, bits }, k) => {
+    const parameters: Record<string, string | number> = { INJECT1_0: 'NO', INJECT1_1: 'NO' };
+    const connections: Record<string, JsonBit[]> = { CIN: [jb(cin)] };
+    const dirs: Record<string, string> = { CIN: 'input' };
+    const pin = (name: string, dir: string, bit: JsonBit): void => {
+      connections[name] = [bit];
+      dirs[name] = dir;
+    };
+    for (let i = 0; i < 2; i++) {
+      const b = bits.at(i);
+      const pins = b ? carryPins(b) : [];
+      ['A', 'B', 'C'].forEach((p, j) => pin(`${p}${i}`, 'input', jb(pins[j] ?? 0)));
+      pin(`D${i}`, 'input', '1');
+      if (b) pin(`S${i}`, 'output', jb(b.s));
+      parameters[`INIT${i}`] = b ? carryInit(b) : 0;
+    }
+    if (bits.length === 2) pin('COUT', 'output', jb(bits[1].co));
+    cells[`cy${k}`] = {
+      hide_name: 1,
+      type: 'CCU2C',
+      parameters,
+      port_directions: dirs,
+      connections,
     };
   });
 

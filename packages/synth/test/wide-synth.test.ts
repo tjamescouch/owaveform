@@ -207,8 +207,8 @@ describe('>32-bit traces and synthesis (G3.4)', () => {
 
     // Testbench-driven picosecond Gate Timing preserves full 48-bit acc trace!
     // Because mac48_tb drives inputs at #12 (0.3 * period before the #15 posedge),
-    // choose periodPs >= 4 * minPeriodPs so the full 18x18 DSP + 48-bit carry chain settles.
-    const safePeriodPs = Math.ceil((sta.minPeriodPs ?? 25_000) * 4);
+    // choose periodPs >= 4 * the longest path, which starts at an input: 18x18 DSP, then the chain.
+    const safePeriodPs = Math.ceil(sta.criticalPath!.requiredPeriodPs * 4);
     const extracted = extractTestbenchDut(ast, tbDesign, refSim, { periodPs: safePeriodPs })!;
     expect(extracted).not.toBeNull();
     const timed = simulateExtractedDutTimed(extracted);

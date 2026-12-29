@@ -296,7 +296,9 @@ describe('multi-file, multi-module project synthesis', () => {
         { cwd: pkgDir, encoding: 'utf8', stdio: 'pipe' },
       );
 
-      expect(stdout).toMatch(/SYNTH soc_top \[6 files\]: \d+ LUT4 · \d+ FF · \d+ DSP · \d+ BRAM/);
+      expect(stdout).toMatch(
+        /SYNTH soc_top \[6 files\]: \d+ LUT4 · \d+ FF · \d+ CCU2C · \d+ DSP · \d+ BRAM/,
+      );
       expect(readFileSync(outV, 'utf8')).toContain('module soc_top');
       const parsedJson = JSON.parse(readFileSync(outJson, 'utf8'));
       expect(parsedJson.modules.soc_top).toBeTruthy();
