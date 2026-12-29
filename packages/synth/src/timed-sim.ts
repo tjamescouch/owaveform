@@ -9,10 +9,13 @@
  *     bouncing") appear as intermediate transitions on waveforms
  *   - Setup (`[t_clk - t_su, t_clk]`) and Hold (`[t_clk, t_clk + t_h)`)
  *     timing checks on every TRELLIS_FF and DP16KD: violations log structured
- *     diagnostics and inject `X` (metastability) onto the violating register
+ *     diagnostics and inject `X` (metastability) onto the violating register.
+ *     Data launched before the edge that arrives after it is a setup violation
+ *     too, however late (D34)
  */
 import type { Change } from '@owaveform/kernel';
 import { carryPins, carryTables } from './carry.js';
+import { CombOrder, SettledView, type Cause, type CombFn } from './settled.js';
 import type { BitId, Lut, MappedBram, MappedFf, MappedMul, MappedNetlist } from './techmap.js';
 import { buildBitLabels, ECP5_TIMING_MODEL, wireDelayPs, type TimingModel } from './timing.js';
 
@@ -29,7 +32,11 @@ export interface TimingViolation {
   dataBit: string;
   /** Clock signal name (`clk`). */
   clockBit: string;
-  /** Observed time between data transition and clock edge (ps). */
+  /**
+   * Observed time between data transition and clock edge (ps). Negative for a
+   * setup violation whose data came after the edge; if it had not come by the
+   * next edge or the end of the run, it was at least this late.
+   */
   observedSkewPs: number;
   /** Required setup or hold window (ps). */
   requiredPs: number;
@@ -88,6 +95,7 @@ interface SimEvent {
   val: BitVal;
   /** Generation token for inertial cancellation on LUTs / MULs. */
   token: number;
+  cause: Cause;
 }
 
 class EventHeap {
@@ -291,6 +299,8 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
     () => [],
   );
 
+  const bramPins: string[][] = m.brams.map(() => []);
+
   comb.forEach(({ lut: l }, idx) => {
     for (const b of new Set(l.ins)) if (b > 1) lutsByIn[b].push(idx);
   });
@@ -306,7 +316,9 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
     if (r.clk > 1) bramsByClk[r.clk].push(idx);
     const base = `ram${idx}`;
     const regPin = (b: BitId, lbl: string) => {
-      if (b > 1) bramsByPin[b].push({ bramIdx: idx, pinLabel: `${base}.${lbl}` });
+      if (b <= 1) return;
+      bramsByPin[b].push({ bramIdx: idx, pinLabel: `${base}.${lbl}` });
+      bramPins[idx].push(`${base}.${lbl}`);
     };
     regPin(r.we, 'we');
     regPin(r.re, 're');
@@ -353,6 +365,8 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
 
   const lastChangePs = new Float64Array(m.nBits).fill(-Infinity);
   const ffLastClkEdgePs = new Float64Array(m.ffs.length).fill(-Infinity);
+  const ffLastCause: Cause[] = [];
+  const bramLastCause: Cause[] = [];
   const bramLastClkEdgePs = new Float64Array(m.brams.length).fill(-Infinity);
   const bramMem: Uint32Array[] = m.brams.map((r) => {
     const words = 1 << r.ra.length;
@@ -417,7 +431,8 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
       if (timePs <= 0) {
         vals[b] = bv;
       } else if (timePs <= maxTimePs) {
-        heap.push({ timePs, seq: seq++, kind: 'bit', bit: b, val: bv, token: 0 });
+        const cause = { timePs, input: b };
+        heap.push({ timePs, seq: seq++, kind: 'bit', bit: b, val: bv, token: 0, cause });
       }
     }
   };
@@ -434,6 +449,7 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
     Math.floor(periodPs / 2),
   );
   const primaryInputBits = new Set<BitId>();
+  const inputBits = new Set(inputPorts.flatMap((p) => m.portBits.get(p.name) ?? []));
   for (const p of inputPorts) {
     if (p.name === clkPort?.name) continue;
     for (const b of m.portBits.get(p.name) ?? []) if (b > 1) primaryInputBits.add(b);
@@ -516,6 +532,28 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
     if (!changed) break;
   }
 
+  // What D should be at each edge, per clock net (D34).
+  const order = new CombOrder(
+    [
+      ...comb.map(({ lut }): CombFn => ({
+        ins: lut.ins,
+        outs: [lut.out],
+        eval: (v) => [evalLut4State(lut, v)],
+      })),
+      ...m.muls.map((u): CombFn => ({
+        ins: [...u.a, ...u.b],
+        outs: u.p,
+        eval: (v) => evalMul4State(u, v),
+      })),
+    ],
+    m.nBits,
+  );
+  const oneClock = [...clockBits].filter((b) => inputBits.has(b)).length <= 1;
+  const settled = new Map([...clockBits].map((b) => [b, new SettledView(order, vals, oneClock)]));
+  const launch = (bit: BitId, val: BitVal, cause: Cause, by: 'clock' | 'reset' | 'input'): void => {
+    for (const view of settled.values()) view.launch({ bit, val, cause, by });
+  };
+
   // Seed t=0 waveform change entries for every tracked RTL signal
   const changes = new Map<string, Change[]>();
   const readChange = (timePs: number, bits: BitId[]): Change => {
@@ -560,7 +598,28 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
     if (violations.length < maxViolations) violations.push(v);
   };
 
-  const scheduleInertialBit = (bit: BitId, nextVal: BitVal, duePs: number): void => {
+  // Setup violations whose data has yet to arrive, by flop index or RAM pin.
+  const late = new Map<number | string, { v: TimingViolation; want: BitVal; arrived: boolean }>();
+  const setLateness = (v: TimingViolation, arrivalPs: number): void => {
+    v.observedSkewPs = v.timePs - arrivalPs;
+    v.slackPs = v.observedSkewPs - v.requiredPs;
+  };
+  const dropLate = (key: number | string, nowPs: number): void => {
+    const l = late.get(key);
+    if (l && !l.arrived) setLateness(l.v, nowPs);
+    late.delete(key);
+  };
+  /** Whether `key` missed its data at the edge before; notes when the data turns up. */
+  const wasLate = (key: number | string, val: BitVal, nowPs: number): boolean => {
+    const l = late.get(key);
+    if (l && !l.arrived && l.want === val) {
+      setLateness(l.v, nowPs);
+      l.arrived = true;
+    }
+    return l !== undefined;
+  };
+
+  const scheduleInertialBit = (bit: BitId, nextVal: BitVal, duePs: number, cause: Cause): void => {
     if (bit <= 1 || duePs > maxTimePs) return;
     if (nextVal === vals[bit]) {
       // Pulse narrower than gate inertial delay reverted back to current output: cancel pending!
@@ -578,14 +637,21 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
     const tok = ++bitToken[bit];
     pendingBitVal[bit] = nextVal;
     pendingBitDue[bit] = duePs;
-    heap.push({ timePs: duePs, seq: seq++, kind: 'bit', bit, val: nextVal, token: tok });
+    heap.push({ timePs: duePs, seq: seq++, kind: 'bit', bit, val: nextVal, token: tok, cause });
   };
 
   // F210: register/BRAM clock-to-output propagation is pure transport delay (token: 0),
   // so a new clock edge never cancels an in-flight output transition whose delay exceeds periodPs.
-  const scheduleTransportBit = (bit: BitId, nextVal: BitVal, duePs: number): void => {
+  const scheduleTransportBit = (
+    bit: BitId,
+    nextVal: BitVal,
+    duePs: number,
+    cause: Cause,
+    by: 'clock' | 'reset' = 'clock',
+  ): void => {
+    launch(bit, nextVal, cause, by);
     if (bit <= 1 || duePs > maxTimePs) return;
-    heap.push({ timePs: duePs, seq: seq++, kind: 'bit', bit, val: nextVal, token: 0 });
+    heap.push({ timePs: duePs, seq: seq++, kind: 'bit', bit, val: nextVal, token: 0, cause });
   };
 
   const readAddrOrX = (bits: BitId[]): number | null => {
@@ -598,7 +664,13 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
     return addr;
   };
 
-  const onClockEdge = (clkBit: BitId, oldVal: BitVal, newVal: BitVal, nowPs: number): void => {
+  const onClockEdge = (
+    clkBit: BitId,
+    oldVal: BitVal,
+    newVal: BitVal,
+    nowPs: number,
+    cause: Cause,
+  ): void => {
     const isPos = oldVal === 0 && newVal === 1;
     const isNeg = oldVal === 1 && newVal === 0;
     const isUnknownEdge = oldVal === BIT_X || newVal === BIT_X;
@@ -608,6 +680,8 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
     if (isPos || isNeg) {
       combTransitionCount.fill(0);
     }
+    const due = settled.get(clkBit)!;
+    due.advance(cause);
 
     for (const ffIdx of ffsByClk[clkBit]) {
       const ff = m.ffs[ffIdx];
@@ -623,16 +697,20 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
       if (rstState === 1) continue; // held in async reset/set
 
       ffLastClkEdgePs[ffIdx] = nowPs;
+      ffLastCause[ffIdx] = cause;
+      dropLate(ffIdx, nowPs);
       const outDelay = model.ffClkToQPs + wireDelayPs(fanout[ff.q], model);
 
       if (isUnknownEdge || rstState === BIT_X) {
-        scheduleTransportBit(ff.q, BIT_X, nowPs + outDelay);
+        scheduleTransportBit(ff.q, BIT_X, nowPs + outDelay, cause);
         continue;
       }
 
       const elapsed = nowPs - lastChangePs[ff.d];
-      if (elapsed < model.ffSetupPs) {
-        recordViolation({
+      const inWindow = elapsed < model.ffSetupPs;
+      const want = due.missing(ff.d, vals[ff.d] as BitVal);
+      if (inWindow || want !== null) {
+        const v: TimingViolation = {
           kind: 'setup',
           timePs: nowPs,
           target: labelOf(ff.q),
@@ -641,10 +719,12 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
           observedSkewPs: elapsed,
           requiredPs: model.ffSetupPs,
           slackPs: elapsed - model.ffSetupPs,
-        });
-        scheduleTransportBit(ff.q, BIT_X, nowPs + outDelay);
+        };
+        recordViolation(v);
+        if (want !== null) late.set(ffIdx, { v, want, arrived: false });
+        scheduleTransportBit(ff.q, BIT_X, nowPs + outDelay, cause);
       } else {
-        scheduleTransportBit(ff.q, vals[ff.d] as BitVal, nowPs + outDelay);
+        scheduleTransportBit(ff.q, vals[ff.d] as BitVal, nowPs + outDelay, cause);
       }
     }
 
@@ -654,14 +734,17 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
       if (!match) continue;
 
       bramLastClkEdgePs[bramIdx] = nowPs;
+      bramLastCause[bramIdx] = cause;
+      for (const pin of bramPins[bramIdx]) dropLate(pin, nowPs);
       const outDelay = model.bramClkToOutPs;
 
       // Check setup on active BRAM pins
       const checkPin = (b: BitId, pinLbl: string): boolean => {
         if (b <= 1) return false;
         const elapsed = nowPs - lastChangePs[b];
-        if (elapsed < model.bramSetupPs) {
-          recordViolation({
+        const want = due.missing(b, vals[b] as BitVal);
+        if (elapsed < model.bramSetupPs || want !== null) {
+          const v: TimingViolation = {
             kind: 'setup',
             timePs: nowPs,
             target: `ram${bramIdx}.${pinLbl}`,
@@ -670,7 +753,9 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
             observedSkewPs: elapsed,
             requiredPs: model.bramSetupPs,
             slackPs: elapsed - model.bramSetupPs,
-          });
+          };
+          recordViolation(v);
+          if (want !== null) late.set(v.target, { v, want, arrived: false });
           return true;
         }
         return false;
@@ -709,19 +794,24 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
         const writeCollision = (weVal !== 0 || weViol) && (wa === null || waViol || wa === ra);
         if (readViolated || ra === null || writeCollision) {
           for (const b of r.do) {
-            scheduleTransportBit(b, BIT_X, nowPs + outDelay + wireDelayPs(fanout[b], model));
+            scheduleTransportBit(b, BIT_X, nowPs + outDelay + wireDelayPs(fanout[b], model), cause);
           }
         } else {
           const word = mem[ra] ?? 0;
           const wx = memX[ra] ?? 0;
           r.do.forEach((b, i) => {
             const bitVal: BitVal = (wx >>> i) & 1 ? BIT_X : (((word >>> i) & 1) as 0 | 1);
-            scheduleTransportBit(b, bitVal, nowPs + outDelay + wireDelayPs(fanout[b], model));
+            scheduleTransportBit(
+              b,
+              bitVal,
+              nowPs + outDelay + wireDelayPs(fanout[b], model),
+              cause,
+            );
           });
         }
       } else if (reVal === BIT_X || reViol) {
         for (const b of r.do) {
-          scheduleTransportBit(b, BIT_X, nowPs + outDelay + wireDelayPs(fanout[b], model));
+          scheduleTransportBit(b, BIT_X, nowPs + outDelay + wireDelayPs(fanout[b], model), cause);
         }
       }
 
@@ -783,6 +873,8 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
       if (oldVal === ev.val) continue;
       vals[b] = ev.val;
       lastChangePs[b] = nowPs;
+      const cause = ev.cause;
+      if (inputBits.has(b)) launch(b, ev.val, cause, 'input');
 
       // F213: purely combinational designs have no clock edges, so reset per-vector
       // combinational bounce counters whenever a primary input port transitions.
@@ -801,7 +893,8 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
       // 1. Hold checks on flops whose D input is `b`
       for (const ffIdx of ffsByD[b]) {
         const ff = m.ffs[ffIdx];
-        if (isResetActive(ff, vals) !== 0) continue;
+        // data the last edge missed is late, not early
+        if (wasLate(ffIdx, ev.val, nowPs) || isResetActive(ff, vals) !== 0) continue;
         const sinceClk = nowPs - ffLastClkEdgePs[ffIdx];
         if (sinceClk >= 0 && sinceClk < model.ffHoldPs) {
           recordViolation({
@@ -816,12 +909,13 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
           });
           const outDelay = model.ffClkToQPs + wireDelayPs(fanout[ff.q], model);
           const due = Math.max(nowPs + 1, ffLastClkEdgePs[ffIdx] + outDelay);
-          scheduleTransportBit(ff.q, BIT_X, due);
+          scheduleTransportBit(ff.q, BIT_X, due, ffLastCause[ffIdx]);
         }
       }
 
       // 2. Hold checks on BRAM synchronous inputs
       for (const { bramIdx, pinLabel } of bramsByPin[b]) {
+        if (wasLate(pinLabel, ev.val, nowPs)) continue;
         const r = m.brams[bramIdx];
         const sinceClk = nowPs - bramLastClkEdgePs[bramIdx];
         if (sinceClk >= 0 && sinceClk < model.bramHoldPs) {
@@ -861,7 +955,7 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
                     model.bramClkToOutPs +
                     wireDelayPs(fanout[outB], model),
                 );
-                scheduleTransportBit(outB, BIT_X, due);
+                scheduleTransportBit(outB, BIT_X, due, bramLastCause[bramIdx]);
               }
             }
           }
@@ -874,15 +968,15 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
         const rstState = isResetActive(ff, vals);
         const outDelay = model.ffClkToQPs + wireDelayPs(fanout[ff.q], model);
         if (rstState === 1 && ff.arst) {
-          scheduleTransportBit(ff.q, ff.arst.value, nowPs + outDelay);
+          scheduleTransportBit(ff.q, ff.arst.value, nowPs + outDelay, cause, 'reset');
         } else if (rstState === BIT_X) {
-          scheduleTransportBit(ff.q, BIT_X, nowPs + outDelay);
+          scheduleTransportBit(ff.q, BIT_X, nowPs + outDelay, cause, 'reset');
         }
       }
 
       // 4. Clock edges on flops and BRAMs
       if (ffsByClk[b].length > 0 || bramsByClk[b].length > 0) {
-        onClockEdge(b, oldVal as BitVal, ev.val, nowPs);
+        onClockEdge(b, oldVal as BitVal, ev.val, nowPs, cause);
       }
 
       // 5. Re-evaluate downstream LUT4s and carry bits with inertial delay
@@ -894,7 +988,7 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
         const ready = nowPs + (isFast ? fast!.delayPs : cell.delayPs);
         if (fast && !isFast) cell.slowUntil = ready;
         const wire = wireDelayPs(fanout[lut.out], model);
-        scheduleInertialBit(lut.out, nv, Math.max(ready, cell.slowUntil) + wire);
+        scheduleInertialBit(lut.out, nv, Math.max(ready, cell.slowUntil) + wire, cause);
       }
 
       // 6. Re-evaluate downstream combinational MULT18X18Ds with inertial delay
@@ -905,7 +999,7 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
           const pb = mul.p[i];
           if (pb <= 1) continue;
           const delay = model.mulDelayPs + wireDelayPs(fanout[pb], model);
-          scheduleInertialBit(pb, pVals[i], nowPs + delay);
+          scheduleInertialBit(pb, pVals[i], nowPs + delay, cause);
         }
       }
     }
@@ -920,6 +1014,8 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
       }
     }
   }
+
+  for (const key of [...late.keys()]) dropLate(key, maxTimePs);
 
   return {
     changes,

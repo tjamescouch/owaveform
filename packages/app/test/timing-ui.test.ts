@@ -69,9 +69,8 @@ describe('app static timing & gate-delay simulation UI', () => {
 
     const timingBefore = (window as any).__owaveformGetLastTiming();
     const fmaxMhz: number = timingBefore.sta.fmaxMhz;
-    // just past fmax, so the longest path lands inside the setup window: the
-    // simulator does not report data that arrives after the edge altogether
-    const overclockMhz = Math.ceil(fmaxMhz + 10);
+    // well past fmax: the longest path arrives after the edge altogether (D34)
+    const overclockMhz = Math.ceil(fmaxMhz + 80);
 
     const mhzInput = document.getElementById('timingMhz') as HTMLInputElement;
     mhzInput.value = String(overclockMhz);

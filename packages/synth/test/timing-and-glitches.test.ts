@@ -315,7 +315,10 @@ describe('Timed gate-level simulation: glitches ("bouncing"), inertial filtering
       endmodule
     `);
     const sim = simulateTimedMapped(m, { periodPs: 500, cycles: 96, resetCycles: 2 });
-    expect(sim.violations).toEqual([]);
+    // rst goes at 1000 ps and is not through the LUT by the 1250 ps edge (D34)
+    expect(sim.violations.map((v) => [v.kind, v.timePs, v.observedSkewPs])).toEqual([
+      ['setup', 1_250, -150],
+    ]);
     const qRise = sim.changes.get('q')!.find(([, v, x]) => v === 1 && (x ?? 0) === 0);
     // rst releases at 1000 ps -> !rst rises at 1400 ps -> captured at 1750 ps -> q rises at 2250 ps
     expect(qRise?.[0]).toBe(2_250);
