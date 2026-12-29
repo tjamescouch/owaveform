@@ -22,11 +22,13 @@ browser workbench uniting the source editor, multi-file project loader, simulato
 ## interfaces
 
 exposes:
+
 - web application UI (`index.html`, `#src=<lz>`, `#proj=<lz>`)
 - `pnpm dev` / `pnpm --filter @owaveform/app build` - standard web bundle and PWA assets
 - `pnpm build:single` - self-contained single-file `dist/waveform.html`
 
 depends on:
+
 - [grammar](grammar.md) - preprocesses and parses single-file editor buffers
 - [kernel](kernel.md) - elaborates and simulates single-file designs
 - [project](project.md) - compiles, simulates, and bundles multi-file projects

@@ -20,12 +20,14 @@ zero-dependency jtag programmer for lattice ecp5 sram and spi nor flash, paired 
 ## interfaces
 
 exposes:
+
 - `WebHidTransport`, `CmsisDapJtag`, `HidTransport` - pluggable WebHID and mockable JTAG transport stack
 - `parseLatticeBitstream(bytes)` - validate and slice `.bit` files
 - `probeFpgaBoard(jtag)`, `programEcp5Sram(jtag, bytes, onProgress?)`, `programIcelinkSpiFlash(transport, bytes, baseAddr?, onProgress?)` - ECP5 identification and programming APIs
 - `generateJtagLaVerilog(options)`, `captureOwlaTraceToVcd(jtag, signals, depth, options?)`, `pollEr1RegisterToVcd(jtag, fields?, options?)` - silicon logic-analyzer generation and VCD capture APIs
 
 depends on:
+
 - [vcd](vcd.md) - serializes captured `'OWLA'` ring buffers and polled `ER1` snapshots via `writeVcd`
 
 ## invariants

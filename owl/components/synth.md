@@ -24,6 +24,7 @@ rtl-to-netlist synthesizer, word-level optimizer, lattice ecp5 technology mapper
 ## interfaces
 
 exposes:
+
 - `synthesize(design)` -> `Netlist` (or throws `SynthError`)
 - `constFold(nl)`, `cse(nl)`, `dce(nl)`, `optimize(nl)` -> `Netlist`
 - `techmap(nl, options?)` -> `MappedNetlist` (`options`: `dsp`, `carry`, `keepNames`)
@@ -33,6 +34,7 @@ exposes:
 - `extractTestbenchDut(ast, design, sim, options?)`, `simulateExtractedDutTimed(...)`
 
 depends on:
+
 - [grammar](grammar.md) - reads expression and case AST node structures
 - [kernel](kernel.md) - consumes elaborated `Design` and single-sourced width/constant/operator functions (`ops.ts`, `selfWidth`, `selfSigned`, `assignCtx`, `caseCtx`, `cmpCtx`)
 

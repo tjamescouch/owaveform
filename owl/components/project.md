@@ -20,6 +20,7 @@ multi-file verilog and systemverilog project compiler, manifest and folder auto-
 ## interfaces
 
 exposes:
+
 - `parseManifest(jsonText)` - validate and normalize an `owaveform.json` string
 - `compileProject(input, options?)` - preprocess, parse, and elaborate a multi-file `ProjectInput`
 - `simulateProject(input, options?)` - compile and simulate a project, returning `{ compiled, sim }`
@@ -28,6 +29,7 @@ exposes:
 - `pnpm project <owaveform.json|dir> [--top <mod>] [--diff-icarus] [--synth] [--dut <inst>] [--mhz <n>] [--merge-names] [--emit-verilog <f|->] [--emit-mapped <f|->] [--emit-json <f|->]` - Node CLI entry point
 
 depends on:
+
 - [grammar](grammar.md) - runs `preprocess` and `parse` across project files
 - [kernel](kernel.md) - elaborates and simulates combined compilation units
 - [synth](synth.md) - extracts testbench DUTs, lowers netlists, maps ECP5 primitives, and analyzes timing

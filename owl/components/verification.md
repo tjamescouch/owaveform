@@ -21,6 +21,7 @@ differential fuzzing harnesses, third-party open-source rtl ratchets, formal equ
 ## interfaces
 
 exposes:
+
 - `pnpm test` / `pnpm test:sem` - unit, semantics, frozen corpus, and `sv-gaps` ratchet suites
 - `pnpm diffuzz -n <count>` / `pnpm diffuzz:params` - random differential fuzzing CLI against `iverilog` `v13_0`
 - `pnpm corpus [-- --filter <pat>] [-- --offline] [-- --update-baseline]` - third-party open-source differential stress runner
@@ -28,6 +29,7 @@ exposes:
 - `pnpm smoke:dist` - built-package Node execution check
 
 depends on:
+
 - [grammar](grammar.md) - parses generated and corpus RTL
 - [kernel](kernel.md) - runs compiled and interpreted simulations and exhaustive 1–4 bit / 31–33 bit operator parity checks
 - [project](project.md) - compiles multi-file corpus targets and `sv-gaps` probes

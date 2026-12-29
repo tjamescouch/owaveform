@@ -19,6 +19,7 @@ chunk-streaming value change dump parser and 4-state writer with zero dom depend
 ## interfaces
 
 exposes:
+
 - `VcdParser` (`push(chunk)`, `end()`) - chunk-streaming VCD reader
 - `parseVcd(text)` - convenience full-string VCD parser returning `VcdDoc`
 - `writeVcd({ signals, changes, endTime, timescale? })` - 4-state VCD serializer

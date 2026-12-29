@@ -31,12 +31,14 @@ two-pass lexical elaborator, unified 4-state width calculus, and event-driven si
 ## interfaces
 
 exposes:
+
 - `elaborate(ast, topName?)` - elaborate a parsed `Design` syntax tree into an executable `Design`
 - `simulate(design, options?)` - run event-driven simulation (`cycles`, `resetCycles`, `maxTime`, `interpret`) returning `SimResult` (`signals`, `changes`, `trace`, `steps`, `endTime`, `finished`, `output`, `warnings`)
 - `Kernel` - step-by-step event-driven simulation class (`runTimeStep`, `step`)
 - shared width, constant, and operator primitives (`ops.ts`, `constant.ts`, `selfWidth`, `selfSigned`, `assignCtx`, `caseCtx`, `cmpCtx`, `lvalueWidth`, `evalConst`, `collectReads`, `collectWrites`)
 
 depends on:
+
 - [grammar](grammar.md) - consumes parsed `Design` syntax trees and expression/statement node types
 
 ## invariants

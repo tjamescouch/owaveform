@@ -20,6 +20,7 @@ framework-free embeddable waveform logic-analyzer component with windowed level-
 ## interfaces
 
 exposes:
+
 - `WaveView` (`setData`, `addSignals`, `getSession`, `setSession`, `fit`, `resize`, `destroy`, `onSessionChange`, `stretchLanes`) - embeddable viewer class mounted on a container `HTMLElement`
 - pure geometry builders (`bitLaneGeom`, `busLaneGeom`, `nextChange`, `prevChange`)
 - pure 4-state formatters and time queries (`fmtVal`, `fmtT`, `fmtDelta`, `fmtPs`, `valueAt`, `xmaskAt`, `wideValueAt`, `wideXmaskAt`, `entryAt`, `gridSpacing`)

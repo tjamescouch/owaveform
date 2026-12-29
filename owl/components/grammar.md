@@ -10,7 +10,7 @@ preprocessor, parser, and syntax tree definitions for the supported verilog-2005
 
 ## capabilities
 
-- expand object-like and function-like `` `define `` macros with default arguments, comments inside formal and actual argument lists, line continuations, nested calls, `` `" `` stringification, and `` `` `` token pasting
+- expand object-like and function-like `` `define `` macros with default arguments, comments inside formal and actual argument lists, line continuations, nested calls, `` `" `` stringification, and ` ` `` token pasting
 - resolve `` `include `` directives through a caller-supplied callback while preventing recursive include cycles and recording unresolved includes as non-fatal warnings when requested
 - evaluate `` `ifdef ``, `` `ifndef ``, `` `elsif ``, `` `else ``, and `` `endif `` directives both on dedicated lines and inline mid-line by replacing skipped spans with spaces so kept tokens retain exact line and column coordinates
 - strip `` `timescale ``, `` `default_nettype ``, `` `celldefine ``, and `` `resetall `` compiler directives [partial: `timeunit`, `timeprecision`, and fractional `#1.5` real delays are not parsed]
@@ -22,6 +22,7 @@ preprocessor, parser, and syntax tree definitions for the supported verilog-2005
 ## interfaces
 
 exposes:
+
 - `preprocess(source, options?)` - expand macros, conditionals, and includes into `{ code, defines, warnings, includedFiles, lineMap }`
 - `parse(source)` - parse preprocessed verilog/systemverilog text into a `Design` syntax tree or throw `SyntaxError` with line and column metadata
 - syntax tree types (`Design`, `Module`, `PackageDecl`, `Stmt`, `Expr`, `TypeSpec`, `SyntaxError`)
