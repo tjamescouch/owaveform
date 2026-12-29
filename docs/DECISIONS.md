@@ -644,3 +644,23 @@ To support direct plug-and-play FPGA bring-up from the standalone single-file
   2. `pollEr1RegisterToVcd` samples existing 128-bit `ER1` debug shift registers
      (including `sel2rtl` bring-up `dtop2.v`) across live snapshots with zero RTL
      rebuild required, rendering immediately into `WaveView`.
+
+## D31 — A flop that can only hold its configured value is a constant (2026-12-28)
+
+A fixed-point design keeps a one-bit value in a full word: sel2rtl's
+spin-glass annealer has sixteen spins in 20-bit registers. The mapper kept
+every flop, and every LUT that added, multiplied and compared bits that are
+always 0.
+
+`techmap` now maps once, finds the constant flops, and maps again with them
+as constants. Every flop powers up at its reset value (D18), so the search
+starts from "every flop holds", evaluates the mapped network in three values,
+and gives a flop up the first time its D could be anything else. What is left
+holds by induction. A synchronous reset to 1 is part of D, not of the
+power-up value, so such a flop is never dropped on the strength of it. A
+network with a combinational loop is left as it was.
+
+The 4x4 annealer goes from 28,133 LUTs and 640 flops to 15,821 and 320, and
+yosys proves the result equal to the source (`sat -tempinduct` on a miter).
+yosys itself reaches about 5,000 LUTs and 1,084 carry cells: it also packs
+small LUTs together and uses `CCU2C`, which this mapper does not.
