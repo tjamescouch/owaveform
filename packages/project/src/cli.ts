@@ -1,7 +1,7 @@
 /*
  * CLI entry point for multi-file owaveform projects:
  *   pnpm project <owaveform.json|dir> [--top <mod>] [--tb <mod>] [--max-time <n>] [--diff-icarus]
- *   pnpm project <owaveform.json|dir> --synth [--top <mod>] [--dut <inst>] [--mhz <n>]
+ *   pnpm project <owaveform.json|dir> --synth [--top <mod>] [--dut <inst>] [--mhz <n>] [--merge-names]
  *                                     [--emit-verilog <file|->] [--emit-mapped <file|->] [--emit-json <file|->]
  */
 import { writeFileSync } from 'node:fs';
@@ -13,7 +13,7 @@ import { simulateProject, synthesizeProject } from './index.js';
 function usage(): never {
   console.error(
     'Usage: pnpm project <owaveform.json|dir> [--top <module>] [--tb <module>] [--max-time <n>] [--diff-icarus]\n' +
-      '       pnpm project <owaveform.json|dir> --synth [--top <module>] [--dut <inst>] [--mhz <n>]\n' +
+      '       pnpm project <owaveform.json|dir> --synth [--top <module>] [--dut <inst>] [--mhz <n>] [--merge-names]\n' +
       '                                         [--emit-verilog <file|->] [--emit-mapped <file|->] [--emit-json <file|->]',
   );
   process.exit(2);
@@ -37,6 +37,7 @@ function main(): void {
   let targetMhz = 100;
   let diffIcarus = false;
   let doSynth = false;
+  let keepNames = true;
   let emitVerilogPath: string | undefined;
   let emitMappedPath: string | undefined;
   let emitJsonPath: string | undefined;
@@ -62,6 +63,10 @@ function main(): void {
     } else if (a === '--diff-icarus') {
       diffIcarus = true;
     } else if (a === '--synth') {
+      doSynth = true;
+    } else if (a === '--merge-names') {
+      // smallest netlist: named wires may be merged away
+      keepNames = false;
       doSynth = true;
     } else if (a === '--emit-verilog') {
       emitVerilogPath = args[++i];
@@ -92,7 +97,7 @@ function main(): void {
   const disk = loadProjectFromDisk(resolvedTarget);
 
   if (doSynth) {
-    const res = synthesizeProject(disk, { top, dutInst, targetMhz });
+    const res = synthesizeProject(disk, { top, dutInst, targetMhz, techmap: { keepNames } });
     const r = res.sta.resources;
     const stdoutBusy = emitVerilogPath === '-' || emitMappedPath === '-' || emitJsonPath === '-';
     const log = stdoutBusy ? console.error : console.log;

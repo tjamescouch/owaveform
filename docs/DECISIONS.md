@@ -664,3 +664,28 @@ The 4x4 annealer goes from 28,133 LUTs and 640 flops to 15,821 and 320, and
 yosys proves the result equal to the source (`sat -tempinduct` on a miter).
 yosys itself reaches about 5,000 LUTs and 1,084 carry cells: it also packs
 small LUTs together and uses `CCU2C`, which this mapper does not.
+
+## D32 — A LUT moves into its only reader; named signals stay unless given up (2026-12-29)
+
+The mapper emits one LUT per operator per bit, most of them with two or
+three inputs. `mergeLuts` runs after mapping: a LUT read by exactly one other
+LUT is composed into it when the two read at most four distinct bits, inputs
+the merged table does not depend on are dropped, and LUTs nothing reads are
+removed. A bit that a flop, block or port reads is never merged away.
+
+Merging removes the wire in between, and the gate-timing view shows wires by
+name. So by default every bit of every named signal keeps its LUT.
+`techmap(nl, { keepNames: false })`, or `--merge-names` on the project CLI,
+merges across names too; a signal that loses a bit then leaves `sigBits`, so
+no view can show a wire that is not there. The app keeps names. In either
+mode the netlist simulated is the netlist placed (D18).
+
+| 4x4 annealer        | LUTs                               |
+| ------------------- | ---------------------------------- |
+| D31                 | 15,821                             |
+| merged, names kept  | 7,492                              |
+| merged across names | 5,455                              |
+| Yosys               | about 5,000, and 1,084 carry cells |
+
+Yosys proves both netlists equal to the source and refutes a copy of each
+with one LUT inverted. The mapped fuzz corpora match in both modes.
