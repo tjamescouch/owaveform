@@ -22,7 +22,7 @@ _An unmodified third-party single-cycle CPU ([jaywonchung/Verilog-Harvard-CPU](h
 - **Viewer built for scale**: windowed LOD rendering (1M transitions / 500 signals under 16ms), `WAVE` / `CODE` / `SPLIT` views, hierarchy search, five radices, named markers with a Δ table, keyboard navigation, and `ps`/`ns`/`us` axes.
 - **VCD in and out**: streaming quirk-tolerant reader (drag a Verilator/Icarus dump onto the wave pane) and writer.
 - **Synthesis, STA & gate-delay glitches**: RTL → word netlist → optimize → ECP5 `LUT4` / `TRELLIS_FF` / `MULT18X18D` / `DP16KD`, live $f_{\max}$ and critical-path slack beside the waveforms, plus an optional picosecond `GATE TIMING` simulator that surfaces combinational bounces and setup/hold `X`-injection.
-- **Shareable**: `#src=` and `#proj=` URLs (with `.owave-project.json` bundle fallback past 8,192 chars), session sidecar JSON, offline-capable PWA, and dependency-free single-file build.
+- **Shareable**: `#src=`, `#proj=` (with `.owave-project.json` bundle fallback past 8,192 chars), and one-click `?vcd=<url>` / `#vcd=<url>` waveform links, session sidecar JSON, offline-capable PWA, and dependency-free single-file build.
 
 ## Synthesis: the netlist you can check
 

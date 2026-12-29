@@ -14,7 +14,7 @@ browser workbench uniting the source editor, multi-file project loader, simulato
 - edit Verilog/SystemVerilog source with live parse-error diagnostics (`#parseErr`), textarea fallback in headless environments, `$display` console output (`#console`), and `Ctrl+Enter` / `Cmd+Enter` instant re-simulation [partial: the single-file editor buffer has no backing directory and skips unresolved `` `include `` directives with a warning; multi-file project mode resolves project includes]
 - open local project folders, `.zip` archives (with an in-memory RFC 1951 `deflate-raw` decompressor fallback when native stream decompression is unavailable), `.owave-project.json` bundles, multi-file selections, `.vcd` dumps, or `.owave.json` session sidecars via `Open` or drag-and-drop, and switch top/testbench roots live
 - compute and display live ECP5 static timing (`LUT4`/`FF`/`CCU2C`/`DSP`/`BRAM` counts, `fmax`, critical-path delay, and setup/hold slack) in `#timingBar` beside the waveforms, export structural `.v` and ECP5 `.json` netlists, and toggle `Gate timing` to render picosecond inertial glitches and setup/hold `X`-injection
-- share single-file designs via compressed `#src=` URL fragments and multi-file projects via pruned `#proj=` URL fragments up to `8,192` characters, automatically downloading a self-verifying `.owave-project.json` bundle when a `#proj=` URL exceeds `8,192` characters, and hot-reloading on `hashchange` in an already-open tab
+- share single-file designs via compressed `#src=` URL fragments, multi-file projects via pruned `#proj=` URL fragments up to `8,192` characters (automatically downloading a self-verifying `.owave-project.json` bundle when a `#proj=` URL exceeds `8,192` characters), and public `.vcd` captures via `?vcd=<https-url>` / `#vcd=<https-url>` links (restricted to `https://` or local `http://localhost` / `http://127.0.0.1`, auto-selecting and fitting all signals with optional `&signed=<sig>` radix hints), hot-reloading `#src=`, `#proj=`, and `#vcd=` on `hashchange` in an already-open tab
 - persist and restore source, cycle bounds, and `WaveSession` state across reloads without clobbering saved viewer state during initial boot autosave, and cache the application offline via a service worker (`sw.js`)
 - connect to an ECP5 board from the `Board` menu to probe `IDCODE`/status, load volatile SRAM `.bit` files, flash persistent 4 KB SPI NOR sectors (gated by explicit user confirmation), export `owave_jtag_la.v`, capture multi-cycle `'OWLA'` traces, or poll 32 live `ER1` register snapshots directly into the waveform pane
 - build a zero-dependency standalone `dist/waveform.html` file with pre-generated parser and all assets inlined (`pnpm build:single`), superseding `docs/waveform.html` [deprecated: `docs/waveform.html` is kept frozen as a historical v0 prototype; `pnpm build:single` produces `dist/waveform.html`]
@@ -23,7 +23,7 @@ browser workbench uniting the source editor, multi-file project loader, simulato
 
 exposes:
 
-- web application UI (`index.html`, `#src=<lz>`, `#proj=<lz>`)
+- web application UI (`index.html`, `?vcd=<url>`, `#vcd=<url>`, `#src=<lz>`, `#proj=<lz>`)
 - `pnpm dev` / `pnpm --filter @owaveform/app build` - standard web bundle and PWA assets
 - `pnpm build:single` - self-contained single-file `dist/waveform.html`
 

@@ -192,6 +192,11 @@ const editor = createEditor(document.getElementById('editor')!, initialSource(),
 // without this listener the previous design stays on screen no matter
 // what the new URL carries.
 window.addEventListener('hashchange', () => {
+  const hashVcd = parseVcdUrlParams(location.search, location.hash);
+  if (hashVcd && location.hash.replace(/^#/, '').match(/(?:^|&)vcd=/)) {
+    void loadRemoteVcd(hashVcd);
+    return;
+  }
   const projMatch = location.hash.match(/^#proj=(.+)$/);
   if (projMatch) {
     const raw = decompressFromEncodedURIComponent(projMatch[1]);
@@ -1481,12 +1486,110 @@ async function flashBitstreamToSpi(
   return true;
 }
 
-function openHardwareVcdAndSelectAll(label: string, vcdText: string): void {
+function openHardwareVcdAndSelectAll(label: string, vcdText: string): VcdDoc {
   const parser = new VcdParser();
   parser.push(vcdText);
   const doc = parser.end();
   displayVcd(label, doc);
   waveView.addSignals(doc.vars.map((v) => v.path));
+  return doc;
+}
+
+interface VcdUrlSpec {
+  url: string;
+  signed: string[];
+}
+
+function parseVcdUrlParams(search: string, hash: string): VcdUrlSpec | null {
+  const hashBody = hash.startsWith('#') ? hash.slice(1) : hash;
+  const hashParams =
+    hashBody.startsWith('vcd=') || hashBody.includes('&vcd=')
+      ? new URLSearchParams(hashBody)
+      : null;
+  const searchParams = search ? new URLSearchParams(search) : null;
+  const rawUrl = hashParams?.get('vcd') ?? searchParams?.get('vcd');
+  if (rawUrl === null || rawUrl === undefined) return null;
+  const signedRaw = [
+    ...(searchParams?.getAll('signed') ?? []),
+    ...(hashParams?.getAll('signed') ?? []),
+  ];
+  const signed = signedRaw
+    .flatMap((s) => s.split(','))
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return { url: rawUrl.trim(), signed };
+}
+
+function validateRemoteVcdUrl(rawUrl: string): URL {
+  if (!rawUrl) {
+    throw new Error('empty ?vcd= URL parameter');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`invalid ?vcd= URL: ${rawUrl}`);
+  }
+  const isHttps = parsed.protocol === 'https:';
+  const isLocalHttp =
+    parsed.protocol === 'http:' &&
+    (parsed.hostname === 'localhost' ||
+      parsed.hostname === '127.0.0.1' ||
+      parsed.hostname === '[::1]');
+  if (!isHttps && !isLocalHttp) {
+    throw new Error(
+      `blocked ?vcd= URL scheme "${parsed.protocol}" (only https:// or http://localhost allowed)`,
+    );
+  }
+  return parsed;
+}
+
+function deriveVcdLabelFromUrl(parsed: URL): string {
+  const segs = parsed.pathname.split('/').filter(Boolean);
+  const last = segs.length > 0 ? decodeURIComponent(segs[segs.length - 1]) : '';
+  const clean = last.replace(/[^a-zA-Z0-9._-]+/g, '_');
+  return clean || 'remote.vcd';
+}
+
+function applySignedRadixes(doc: VcdDoc, signedTargets: readonly string[]): void {
+  const radix: Record<string, 'signed'> = {};
+  for (const v of doc.vars) {
+    if (v.width <= 1) continue;
+    const leaf = v.name;
+    const matchesExplicit = signedTargets.some(
+      (t) => t === v.path || t === leaf || v.path.endsWith(`.${t}`),
+    );
+    const matchesHeuristic = signedTargets.length === 0 && /(^|_)(energy|err|delta)$/i.test(leaf);
+    if (matchesExplicit || matchesHeuristic) {
+      radix[v.path] = 'signed';
+    }
+  }
+  if (Object.keys(radix).length > 0) {
+    const cur = waveView.getSession();
+    waveView.setSession({ radix: { ...cur.radix, ...radix } });
+  }
+}
+
+async function loadRemoteVcd(spec: VcdUrlSpec): Promise<void> {
+  try {
+    const parsed = validateRemoteVcdUrl(spec.url);
+    const label = deriveVcdLabelFromUrl(parsed);
+    setStatus(`loading ${label}…`);
+    const res = await fetch(parsed.toString());
+    if (!res.ok) {
+      throw new Error(`failed to fetch ${label} (HTTP ${res.status})`);
+    }
+    const vcdText = await res.text();
+    closeProject(false);
+    const doc = openHardwareVcdAndSelectAll(label, vcdText);
+    if (doc.vars.length > 0) {
+      applySignedRadixes(doc, spec.signed);
+      waveView.fit();
+      setStatus(`loaded ${label} (${doc.vars.length} sigs, ${doc.endTime} ticks)`, 'ok');
+    }
+  } catch (err) {
+    showLoadError(err);
+  }
 }
 
 document.getElementById('boardConnect')?.addEventListener('click', () => {
@@ -1587,6 +1690,8 @@ hooks.__owaveformLoadSramBytes = (bytes: Uint8Array, label = 'test.bit') =>
 hooks.__owaveformFlashSpiBytes = (bytes: Uint8Array, label = 'test.bit', skipConfirm = false) =>
   flashBitstreamToSpi(bytes, label, skipConfirm);
 hooks.__owaveformGetBoardInfo = () => activeBoardInfo;
+hooks.__owaveformLoadRemoteVcd = (url: string, signed: string[] = []) =>
+  loadRemoteVcd({ url, signed });
 
 /* ---------- pane resize ---------- */
 const dragbar = document.getElementById('dragbar')!,
@@ -1624,8 +1729,11 @@ if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
 }
 
 /* ---------- boot ---------- */
+const bootVcdSpec = parseVcdUrlParams(location.search, location.hash);
 const bootProjMatch = location.hash.match(/^#proj=(.+)$/);
-if (bootProjMatch) {
+if (bootVcdSpec) {
+  void loadRemoteVcd(bootVcdSpec);
+} else if (bootProjMatch) {
   const raw = decompressFromEncodedURIComponent(bootProjMatch[1]);
   if (raw) {
     openBundlePayload(raw);
