@@ -10,11 +10,12 @@ import {
   SynthError,
   techmap,
   type MappedNetlist,
+  type TechmapOptions,
 } from '../src/index.js';
 
-function mapSource(src: string, top?: string): MappedNetlist {
+function mapSource(src: string, top?: string, opts?: TechmapOptions): MappedNetlist {
   const design = elaborate(parse(src), top);
-  return techmap(optimize(synthesize(design)));
+  return techmap(optimize(synthesize(design)), opts);
 }
 
 function sampleAt(changes: [number, number, number?][], timePs: number): { v: number; x: number } {
@@ -53,7 +54,8 @@ describe('Static Timing Analysis (ROADMAP stage 5)', () => {
     expect(r4.resources.ffs).toBe(4);
     expect(r16.resources.ffs).toBe(16);
     expect(r16.resources.luts).toBeGreaterThan(r4.resources.luts);
-    expect(r16.resources.maxLogicLevels).toBeGreaterThan(r4.resources.maxLogicLevels);
+    expect(r16.resources.carries).toBe(8); // a chain is one level however long (D33)
+    expect(r16.resources.maxLogicLevels).toBeLessThanOrEqual(r4.resources.maxLogicLevels);
 
     expect(r4.fmaxMhz).not.toBeNull();
     expect(r16.fmaxMhz).not.toBeNull();
@@ -97,6 +99,7 @@ describe('Static Timing Analysis (ROADMAP stage 5)', () => {
         { init: 0b01, ins: [3], out: 2 },
         { init: 0b01, ins: [2], out: 3 },
       ],
+      carries: [],
       ffs: [],
       muls: [],
       brams: [],
@@ -107,19 +110,24 @@ describe('Static Timing Analysis (ROADMAP stage 5)', () => {
   });
 
   it('gives posedge <-> negedge half-cycle paths half the clock period in fmax and slack (F211)', () => {
-    const halfCyc = mapSource(`
+    // the adder in LUTs, for a path long enough to miss half a clock
+    const halfCyc = mapSource(
+      `
       module half_cyc(input clk, input rst, output reg [15:0] q);
-        reg s;
-        always @(posedge clk) if (rst) s <= 1'b0; else s <= ~s;
-        always @(negedge clk) q <= {16{s}} + 16'd1;
+        reg [15:0] s;
+        always @(posedge clk) if (rst) s <= 16'd0; else s <= ~s;
+        always @(negedge clk) q <= s + 16'd1;
       endmodule
-    `);
+    `,
+      undefined,
+      { carry: false },
+    );
     const rep = analyzeTiming(halfCyc, { periodPs: 10_000 });
     expect(rep.criticalClockedPath).not.toBeNull();
     expect(rep.criticalClockedPath!.halfCycle).toBe(true);
     expect(rep.criticalClockedPath!.slackPs).toBeLessThan(0);
-    // ~8.3 ns half-cycle path requires ~16.7 ns full clock period (~60 MHz, not 120 MHz)
-    expect(rep.fmaxMhz!).toBeLessThan(70);
+    // ~6.8 ns half-cycle path requires ~13.6 ns full clock period (~73 MHz, not 147 MHz)
+    expect(rep.fmaxMhz!).toBeLessThan(80);
     expect(rep.fmaxMhz!).toBeGreaterThan(50);
 
     // At 20 ns (50 MHz), slack is positive and Gate Timing captures clean 1, 0, 1, 0

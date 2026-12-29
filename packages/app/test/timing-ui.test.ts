@@ -91,12 +91,9 @@ describe('app static timing & gate-delay simulation UI', () => {
     expect(timingAfter.timed.violations[0].kind).toBe('setup');
 
     // Violating register receives non-zero xmask (`X` metastability rendered red in viewer)
-    const countChanges = (timingAfter.timed.changes.get('count') ?? []) as [
-      number,
-      number,
-      number?,
-    ][];
-    expect(countChanges.some(([, , x]) => (x ?? 0) !== 0)).toBe(true);
+    const hit = timingAfter.timed.violations[0].target.replace(/\[.*/, '');
+    const hitChanges = (timingAfter.timed.changes.get(hit) ?? []) as [number, number, number?][];
+    expect(hitChanges.some(([, , x]) => (x ?? 0) !== 0)).toBe(true);
 
     expect(document.getElementById('gateStats')!.classList.contains('bad')).toBe(true);
     expect(document.getElementById('console')!.textContent).toContain('[SETUP @');
@@ -240,7 +237,7 @@ describe('app static timing & gate-delay simulation UI', () => {
 
     expect(document.getElementById('timingBar')!.hidden).toBe(false);
     expect(document.getElementById('staResources')!.textContent).toMatch(
-      /^u_inc\+u_xor: \d+ LUT4 · 16 FF$/,
+      /^u_inc\+u_xor: \d+ LUT4 · 16 FF · 4 CCU2C$/,
     );
 
     const synthSnap = w.__owaveformGetLastSynth();

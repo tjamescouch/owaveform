@@ -689,3 +689,42 @@ mode the netlist simulated is the netlist placed (D18).
 
 Yosys proves both netlists equal to the source and refutes a copy of each
 with one LUT inverted. The mapped fuzz corpora match in both modes.
+
+## D33 — Adders and comparators go on CCU2C carry chains (2026-12-29)
+
+`addVec` puts a run of five or more bits (the threshold Yosys uses) on a
+carry chain; shorter runs stay in LUTs, and `techmap(nl, { carry: false })`
+keeps all of them there. A run ends where both operand bits are the same
+constant, because the carry out is then known. Sign extension repeats a sum
+bit and is not built twice.
+
+- **What fits inside a bit.** A `CCU2C` bit is a LUT4 for propagate, an XOR
+  with the carry, and a LUT2 for the carry out where the bit does not
+  propagate. With pin D high, one bit adds `a` and any function of two more
+  inputs: where they are equal the carry out is `a`. The merge of D32 moves
+  a subtraction's inverters and a partial product's ANDs in there.
+- **A carry out** is read as the sum one bit past the top, not from `COUT`,
+  which only reaches the next block.
+- **Comparisons with a constant stay in LUTs.** Only the carry is wanted, a
+  LUT takes about three bits of it, and a `CCU2C` fills both LUT sites of a
+  slice. On the annealer this rule is smaller and faster than chains.
+- **Constant flops (D31)** are searched for on a LUT-only map.
+- **Timing.** Each chain bit is two tables, sum and carry, with a fast delay
+  from the carry in and a slow one from the pins, taken from Yosys's
+  `cells_sim.v`. A chain is one logic level and its carries have no routing
+  delay. Static and simulated timing use the same numbers.
+
+| 4x4 annealer      | LUTs  | CCU2C | LUT sites | fmax (our model) |
+| ----------------- | ----- | ----- | --------- | ---------------- |
+| D32, names kept   | 7,492 | 0     | 7,492     | 29.7 MHz         |
+| D33, names kept   | 5,350 | 577   | 6,504     | 36.3 MHz         |
+| D32, across names | 5,455 | 0     | 5,455     | 35.8 MHz         |
+| D33, across names | 3,789 | 562   | 4,913     | 43.3 MHz         |
+| Yosys 0.72        | 4,948 | 1,084 | 7,116     |                  |
+
+LUT sites are LUTs plus two for each `CCU2C`. Yosys keeps 576 flops here and
+this mapper 320 (D31), so part of the difference is logic D31 removed.
+
+Yosys proves both netlists equal to the source, using its own `CCU2C`, and
+refutes a copy of each with one LUT inverted. `OWF_CCU2` is proved equal to
+that cell for five pairs of tables. Not placed and routed.

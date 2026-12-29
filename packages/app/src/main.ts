@@ -546,6 +546,7 @@ function displaySimResult(
   if (sta && mapped) {
     timingBarEl.hidden = false;
     const resParts = [`${sta.resources.luts} LUT4`, `${sta.resources.ffs} FF`];
+    if (sta.resources.carries > 0) resParts.push(`${sta.resources.carries} CCU2C`);
     if (sta.resources.muls > 0) resParts.push(`${sta.resources.muls} DSP`);
     if (sta.resources.brams > 0) resParts.push(`${sta.resources.brams} BRAM`);
     const prefix = dutLabel ? `${dutLabel}: ` : '';

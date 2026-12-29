@@ -12,6 +12,7 @@
  *     diagnostics and inject `X` (metastability) onto the violating register
  */
 import type { Change } from '@owaveform/kernel';
+import { carryPins, carryTables } from './carry.js';
 import type { BitId, Lut, MappedBram, MappedFf, MappedMul, MappedNetlist } from './techmap.js';
 import { buildBitLabels, ECP5_TIMING_MODEL, wireDelayPs, type TimingModel } from './timing.js';
 
@@ -216,12 +217,49 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
   );
   const rstActiveLow = rstPort ? /n$/i.test(rstPort.name) : false;
 
+  // LUTs, and each carry-chain bit as its two tables (sum, carry out). The
+  // carry input is faster than the other pins, which `slowUntil` keeps honest:
+  // a carry cannot reveal the effect of a slower pin that is still on its way.
+  interface CombCell {
+    lut: Lut;
+    delayPs: number;
+    fast?: { bit: BitId; delayPs: number };
+    slowUntil: number;
+  }
+  const comb: CombCell[] = m.luts.map((lut) => ({
+    lut,
+    delayPs: model.lutDelayPs,
+    slowUntil: 0,
+  }));
+  for (const c of m.carries) {
+    let bit = c.cin;
+    for (const b of c.bits) {
+      const { sum, carry } = carryTables(b, bit);
+      comb.push(
+        {
+          lut: sum,
+          delayPs: model.carrySumPs,
+          fast: { bit, delayPs: model.carryEndPs },
+          slowUntil: 0,
+        },
+        {
+          lut: carry,
+          delayPs: model.carryStartPs,
+          fast: { bit, delayPs: model.carryBitPs },
+          slowUntil: 0,
+        },
+      );
+      bit = b.co;
+    }
+  }
+
   // Compute fanout per bit for wire-delay calculation.
   const fanout = new Int32Array(m.nBits);
   const addLoad = (b: BitId): void => {
     if (b > 1 && b < m.nBits) fanout[b]++;
   };
   for (const l of m.luts) l.ins.forEach(addLoad);
+  for (const c of m.carries) for (const b of c.bits) carryPins(b).forEach(addLoad);
   for (const u of m.muls) {
     u.a.forEach(addLoad);
     u.b.forEach(addLoad);
@@ -253,7 +291,7 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
     () => [],
   );
 
-  m.luts.forEach((l, idx) => {
+  comb.forEach(({ lut: l }, idx) => {
     for (const b of new Set(l.ins)) if (b > 1) lutsByIn[b].push(idx);
   });
   m.muls.forEach((u, idx) => {
@@ -456,9 +494,9 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
   }
 
   // Settle initial t=0 DC combinational state (bounded topological/relaxation sweep)
-  for (let pass = 0; pass < m.luts.length + m.muls.length + 2; pass++) {
+  for (let pass = 0; pass < comb.length + m.muls.length + 2; pass++) {
     let changed = false;
-    for (const l of m.luts) {
+    for (const { lut: l } of comb) {
       const nv = evalLut4State(l, vals);
       if (vals[l.out] !== nv) {
         vals[l.out] = nv;
@@ -511,6 +549,7 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
 
   const combDrivenBits = new Set<BitId>();
   for (const l of m.luts) combDrivenBits.add(l.out);
+  for (const c of m.carries) for (const b of c.bits) combDrivenBits.add(b.s);
   for (const u of m.muls) for (const b of u.p) if (b > 1) combDrivenBits.add(b);
 
   const combTransitionCount = new Int32Array(m.nBits);
@@ -846,12 +885,16 @@ export function simulateTimedMapped(m: MappedNetlist, opts: TimedSimOptions = {}
         onClockEdge(b, oldVal as BitVal, ev.val, nowPs);
       }
 
-      // 5. Re-evaluate downstream LUT4s with inertial delay
+      // 5. Re-evaluate downstream LUT4s and carry bits with inertial delay
       for (const lutIdx of lutsByIn[b]) {
-        const lut = m.luts[lutIdx];
+        const cell = comb[lutIdx];
+        const { lut, fast } = cell;
         const nv = evalLut4State(lut, vals);
-        const delay = model.lutDelayPs + wireDelayPs(fanout[lut.out], model);
-        scheduleInertialBit(lut.out, nv, nowPs + delay);
+        const isFast = fast?.bit === b;
+        const ready = nowPs + (isFast ? fast!.delayPs : cell.delayPs);
+        if (fast && !isFast) cell.slowUntil = ready;
+        const wire = wireDelayPs(fanout[lut.out], model);
+        scheduleInertialBit(lut.out, nv, Math.max(ready, cell.slowUntil) + wire);
       }
 
       // 6. Re-evaluate downstream combinational MULT18X18Ds with inertial delay
