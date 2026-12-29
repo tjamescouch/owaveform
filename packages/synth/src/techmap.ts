@@ -26,6 +26,7 @@ import {
   type Netlist,
   type PortDecl,
 } from './ir.js';
+import { mergeLuts } from './lut-merge.js';
 import { cellIns } from './passes.js';
 
 /** Bit node ids: 0 and 1 are the constants; ids >= 2 are ports bits, flop
@@ -93,6 +94,10 @@ export interface TechmapOptions {
   /** map multiplies to MULT18X18D blocks (default true); false keeps every
    * product in LUTs, for a part or a budget without blocks to spare */
   dsp?: boolean;
+  /** keep a LUT output for every bit of every named signal (default true),
+   * so the gate-timing view can show it; false merges across names, which
+   * is smaller, and drops the signals that lose a bit */
+  keepNames?: boolean;
 }
 
 export interface MappedNetlist {
@@ -1118,5 +1123,6 @@ export function techmap(nl: Netlist, opts: TechmapOptions = {}): MappedNetlist {
     const bits = first.sigBits!.get(d.q)!.map((b) => held.get(b) ?? null);
     if (bits.some((b) => b !== null)) stuck.set(d.q, bits);
   }
-  return stuck.size === 0 ? first : new Mapper(nl, opts, stuck).map();
+  const mapped = stuck.size === 0 ? first : new Mapper(nl, opts, stuck).map();
+  return mergeLuts(mapped, opts.keepNames !== false);
 }
