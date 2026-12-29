@@ -728,3 +728,38 @@ this mapper 320 (D31), so part of the difference is logic D31 removed.
 Yosys proves both netlists equal to the source, using its own `CCU2C`, and
 refutes a copy of each with one LUT inverted. `OWF_CCU2` is proved equal to
 that cell for five pairs of tables. Not placed and routed.
+
+## D34 — Data that misses the edge altogether is a setup violation (2026-12-28)
+
+The timed simulator (D26) reported a setup violation only when D moved in the
+190 ps before the edge. On a path slower than that D moves after the edge, so
+nothing was reported and the flop kept the old value. A clock sweep of the
+demo counter went quiet at 85% of its minimum period.
+
+At a capturing edge the simulator now also asks what D would be if everything
+launched before that edge had arrived. `settled.ts` keeps that value for every
+net by evaluating the network without delays, from the values the registers
+and inputs were last given. If D differs, the edge is a setup violation and
+the register, or what the block RAM reads or writes, goes to X. The reported
+skew is negative: how long after the edge the data came.
+
+- **"Before the edge"** compares causes, not arrival times. A change goes back
+  to the input transition that set it off, so data and a divided clock
+  launched by one edge are not late for each other, and an input that moves
+  with or after the edge is due at the next one. Opposite edges of a clock get
+  the half period they have.
+- **No timing relation, one edge of grace.** An asynchronous reset, a register
+  on another clock input, and any input of a design with several clock inputs
+  may move just before an edge. What they reach is not checked at that edge,
+  only at the one after. A real miss there goes unreported for one edge.
+- **A late pulse is not reported.** If D is already right at the edge and only
+  glitches later, the captured value is right.
+- **Inputs count from when they move.** Static timing assumes they move with
+  the edge, and `fmax` leaves them out when there is a register-to-register
+  path. A slow input path can therefore be reported below `fmax`.
+- **Combinational loops** have no settled value and are not checked.
+
+The tests judge this from outside. Widening the setup window on a slow clock
+finds the same slow arrivals with the old check alone; the two agree at every
+clock of the sweeps. No definite register bit differs from the zero-delay
+simulation. On a 128-flop design the simulator went from 78 to 91 ms.
