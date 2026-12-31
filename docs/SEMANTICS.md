@@ -525,8 +525,15 @@ What still rejects at HEAD:
   the module boundary become implicit 1-bit wires in the current scope. A later
   declaration may widen a port; conflicting widths are not diagnosed
   (widest-so-far wins).
-- `casez`/`casex` don't-care masks come only from literal constants in case items;
-  a non-literal case item compares exactly.
+- `casez`/`casex` follow IEEE 1364 §9.5.1, matching Icarus 13.0: `z`/`?` bits
+  (and `x` bits under `casex`) in a literal case item are don't-cares, and those
+  bits sign-extend when the case context is signed. `casez` also treats `z` bits
+  of a z-transparent subject (signal, select, concat, or `z` literal) as
+  don't-cares; `casex` treats subject `x` and `z` bits as don't-cares. A
+  non-literal case item compares exactly. `x` in a `casez` subject is not a
+  don't-care. Because `z` folds to `x` inside expressions (D11), a `casez`
+  subject that is not z-transparent — including a function argument that arrived
+  as `z` — sees `x` and does not treat those bits as don't-cares.
 
 ## Execution modes (D5)
 

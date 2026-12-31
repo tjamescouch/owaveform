@@ -38,6 +38,9 @@
   reference; the compiled one (D5, Phase 1) must match it in tests.
 - `packages/vcd` — streaming VCD reader/writer, no DOM.
 - `packages/wave-view` — three.js viewer as a framework-free embeddable component.
+- `packages/synth` — word netlist, optimize passes, ECP5 techmap, STA, timed gate sim.
+- `packages/project` — multi-file project compiler, manifests, bundles, and CLI.
+- `packages/fpga` — WebHID CMSIS-DAP JTAG programmer and ECP5 logic-analyzer capture.
 - `packages/app` — thin web shell over the packages.
 - `docs/DECISIONS.md` — append-only decision log. `docs/SEMANTICS.md` — LRM deviations.
 - `docs/waveform.html` is the frozen original prototype; don't edit it.

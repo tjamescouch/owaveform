@@ -9,7 +9,7 @@ import type {
   RtStmt,
   SignalTable,
 } from './types.js';
-import { evalPow2, evalPow4 } from './ops.js';
+import { evalPow2, evalPow4, truthB } from './ops.js';
 import {
   clog2BigInt,
   constSignedValue,
@@ -1111,6 +1111,150 @@ export function evalExpr(e: RtExpr, ctx: EvalCtx, W?: number, S?: boolean): numb
   throw new Error('cannot evaluate: ' + (e as { type?: string })?.type);
 }
 
+/** Sign- or zero-extend a don't-care mask from `fromW` into case width `cw`. */
+function extendDc(dc: bigint, fromW: number, cw: number, signExt: boolean): bigint {
+  const m = maskB(cw);
+  if (fromW <= 0) return 0n;
+  dc &= maskB(fromW);
+  if (fromW >= cw) return dc & m;
+  if (signExt && (dc & (1n << BigInt(fromW - 1))) !== 0n) dc |= m ^ maskB(fromW);
+  return dc & m;
+}
+
+function numPlanes(n: Num): { z: bigint; x: bigint } {
+  const wide = n as Num & { wideX?: number[]; wideZ?: number[] };
+  return {
+    z: wide.wideZ ? wordsToBig(wide.wideZ) : BigInt((n.zmask ?? 0) >>> 0),
+    x: wide.wideX ? wordsToBig(wide.wideX) : BigInt((n.xmask ?? 0) >>> 0),
+  };
+}
+
+/** Don't-care bits from a literal case item (`z`/`?`, and `x` under casex). */
+export function caseItemDontCare(
+  kind: Case['kind'],
+  item: RtExpr,
+  ctx: EvalCtx,
+  cw: number,
+  cs: boolean,
+): bigint {
+  if (kind === 'case' || item.type !== 'num') return 0n;
+  const n = item as Num & { fill?: string };
+  if (n.fill === 'z' || (kind === 'casex' && n.fill === 'x')) return maskB(cw);
+  const { z, x } = numPlanes(n);
+  let dc = z | (kind === 'casex' ? x : 0n);
+  dc = extendDc(dc, selfWidth(item, ctx), cw, numSignExtends(n, cs));
+  // IEEE 1364-2005 §3.5.1: an unsized based literal whose leading digit is
+  // x/z/? pads those don't-cares across a wider case context (F170).
+  if (n.unsized && !n.fromConst && n.based && n.based !== 10) {
+    const ownW = Math.max(32, n.basedWidth ?? n.uwidth ?? 32);
+    if (cw > ownW) {
+      const top = 1n << BigInt(ownW - 1);
+      const pad = maskB(cw) ^ maskB(ownW);
+      if (dc & top) dc |= pad;
+    }
+  }
+  return dc & maskB(cw);
+}
+
+function signalZBits(s: {
+  wide: Uint32Array | null;
+  wideZ?: Uint32Array | null;
+  zmask: number;
+}): bigint {
+  if (s.wide) return s.wideZ ? wordsToBig(s.wideZ) : 0n;
+  return BigInt(s.zmask >>> 0);
+}
+
+/** Raw z plane of a z-transparent subject, at the subject's own width. */
+function subjectZRaw(e: RtExpr, ctx: EvalCtx): { z: bigint; w: number } {
+  switch (e.type) {
+    case 'num': {
+      const f = (e as Num & { fill?: string }).fill;
+      const w = selfWidth(e, ctx);
+      if (f === 'z') return { z: maskB(w), w };
+      if (f) return { z: 0n, w };
+      return { z: numPlanes(e).z & maskB(e.width), w: e.width };
+    }
+    case 'id': {
+      if ((ctx.LVX && e.name in ctx.LVX) || (ctx.L && e.name in ctx.L)) {
+        return { z: 0n, w: ctx.LW?.[e.name] ?? 32 };
+      }
+      const s = ctx.S[e.name];
+      if (!s) return { z: 0n, w: 32 };
+      return { z: signalZBits(s), w: s.width };
+    }
+    case 'sel': {
+      const local = (ctx.LVX && e.name in ctx.LVX) || (ctx.L && e.name in ctx.L);
+      const s = local ? undefined : ctx.S[e.name];
+      const w = selfWidth(e, ctx);
+      if (!s) return { z: 0n, w };
+      const at = selBounds(e.sel as FnSel, ctx);
+      if (!at) return { z: 0n, w };
+      const [lo, sw] = at;
+      const zs = signalZBits(s);
+      if (lo >= BigInt(s.width) || lo + BigInt(sw) <= 0n) return { z: 0n, w };
+      const shifted = lo >= 0n ? zs >> lo : zs << -lo;
+      return { z: shifted & maskB(sw), w: sw };
+    }
+    case 'concat': {
+      let z = 0n;
+      let w = 0;
+      for (const p of e.parts) {
+        const pw = selfWidth(p, ctx);
+        z = (z << BigInt(pw)) | (subjectZRaw(p, ctx).z & maskB(pw));
+        w += pw;
+      }
+      return { z, w };
+    }
+    case 'cast': {
+      const c = resolvedCastInfo(e, ctx);
+      if (c.twoState) return { z: 0n, w: c.tw };
+      const inner = subjectZRaw(e.expr, ctx);
+      return { z: inner.z & maskB(c.tw), w: c.tw };
+    }
+    case 'cond': {
+      const c = evalBig(e.c, ctx);
+      const t = truthB(c);
+      if (t === true) return subjectZRaw(e.t, ctx);
+      if (t === false) return subjectZRaw(e.f, ctx);
+      const a = subjectZRaw(e.t, ctx);
+      const b = subjectZRaw(e.f, ctx);
+      const w = Math.max(a.w, b.w);
+      return { z: a.z & b.z, w };
+    }
+    case 'sys':
+      if ((e.name === 'signed' || e.name === 'unsigned') && e.args?.length === 1) {
+        return subjectZRaw(e.args[0], ctx);
+      }
+      return { z: 0n, w: selfWidth(e, ctx) };
+    default:
+      return { z: 0n, w: selfWidth(e, ctx) };
+  }
+}
+
+/** Z bits of a casez subject, extended into the case context. */
+export function caseSubjectZ(e: RtExpr, ctx: EvalCtx, cw: number, cs: boolean): bigint {
+  const raw = subjectZRaw(e, ctx);
+  const signExt = e.type === 'num' ? numSignExtends(e, cs) : cs && selfSigned(e, ctx);
+  return extendDc(raw.z, raw.w, cw, signExt);
+}
+
+/** Combined don't-care mask for one casez/casex arm. */
+export function caseArmDontCare(
+  kind: Case['kind'],
+  subjectExpr: RtExpr,
+  subjectX: bigint,
+  item: RtExpr,
+  ctx: EvalCtx,
+  cw: number,
+  cs: boolean,
+): bigint {
+  let dc = caseItemDontCare(kind, item, ctx, cw, cs);
+  if (kind === 'casex') dc |= subjectX & maskB(cw);
+  else if (kind === 'casez') dc |= caseSubjectZ(subjectExpr, ctx, cw, cs);
+  return dc & maskB(cw);
+}
+
 /** Does `subject` match this case item expression under case/casez/casex rules? */
 export function caseMatches(
   kind: Case['kind'],
@@ -1120,11 +1264,11 @@ export function caseMatches(
   cw?: number,
   cs?: boolean,
 ): boolean {
-  const v = evalExpr(item, ctx, cw, cs);
+  const W = cw ?? 32;
+  const S = cs === true;
+  const v = evalExpr(item, ctx, W, S);
   if (kind === 'case' || item.type !== 'num') return subject === v;
-  const n = item as Num;
-  let dc = (n.zmask ?? 0) >>> 0;
-  if (kind === 'casex') dc = (dc | (n.xmask ?? 0)) >>> 0;
+  const dc = Number(caseItemDontCare(kind, item, ctx, W, S) & 0xffffffffn) >>> 0;
   return (subject & ~dc) >>> 0 === (v & ~dc) >>> 0;
 }
 
@@ -1248,7 +1392,9 @@ function execFnStmt(s: RtStmt, ctx: EvalCtx, fnName: string): FnFlow {
       const big = wide ? evalBig(s.subject, ctx, cw, cs) : null;
       const subj = wide ? 0 : evalExpr(s.subject, ctx, cw, cs);
       const hit = (e: RtExpr): boolean =>
-        big ? caseMatchBig(s.kind, big, e, ctx, cw, cs) : caseMatches(s.kind, subj, e, ctx, cw, cs);
+        big
+          ? caseMatchBig(s.kind, big, e, ctx, cw, cs, s.subject)
+          : caseMatches(s.kind, subj, e, ctx, cw, cs);
       let dflt: RtStmt | null = null;
       for (const item of s.items) {
         if (item.exprs === null) {
@@ -1570,7 +1716,7 @@ function execFnStmt4(s: RtStmt, ctx: EvalCtx, fnName: string): FnFlow {
     case 'case': {
       const [cw, cs] = caseCtx(s, ctx);
       const subj = evalBig(s.subject, ctx, cw, cs);
-      const hit = (e: RtExpr): boolean => caseMatchBig(s.kind, subj, e, ctx, cw, cs);
+      const hit = (e: RtExpr): boolean => caseMatchBig(s.kind, subj, e, ctx, cw, cs, s.subject);
       let dflt: RtStmt | null = null;
       for (const item of s.items) {
         if (item.exprs === null) {

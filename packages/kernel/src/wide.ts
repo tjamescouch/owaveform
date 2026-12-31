@@ -10,6 +10,7 @@
 import type { MemoryTable, RtExpr, Signal } from './types.js';
 import { clog2BigInt, strToNum } from './constant.js';
 import {
+  caseArmDontCare,
   caseCtx,
   CMP_OPS,
   cmpCtx,
@@ -387,30 +388,10 @@ export function caseMatchBig(
   ctx: EvalCtx,
   cw: number,
   cs: boolean,
+  subjectExpr: RtExpr,
 ): boolean {
   const it = evalBig(item, ctx, cw, cs);
-  let dc = 0n;
-  if (kind !== 'case' && item.type === 'num') {
-    const n = item as typeof item & { fill?: string; wideX?: number[]; wideZ?: number[] };
-    const plane = (words: number[] | undefined, mask: number | undefined): bigint =>
-      words ? wordsToBig(words) : BigInt((mask ?? 0) >>> 0);
-    if (n.fill === 'z' || (kind === 'casex' && n.fill === 'x')) {
-      dc = maskB(cw);
-    } else {
-      let zPlane = plane(n.wideZ, n.zmask);
-      let xPlane = plane(n.wideX, n.xmask);
-      if (n.unsized && !n.fromConst && n.based && n.based !== 10) {
-        const ownW = Math.max(32, n.basedWidth ?? n.uwidth ?? 32);
-        if (cw > ownW) {
-          const top = 1n << BigInt(ownW - 1);
-          const pad = maskB(cw) ^ maskB(ownW);
-          if (zPlane & top) zPlane |= pad;
-          if (xPlane & top) xPlane |= pad;
-        }
-      }
-      dc = (zPlane | (kind === 'casex' ? xPlane : 0n)) & maskB(cw);
-    }
-  }
+  const dc = caseArmDontCare(kind, subjectExpr, subj.x, item, ctx, cw, cs);
   return (subj.v & ~dc) === (it.v & ~dc) && (subj.x & ~dc) === (it.x & ~dc);
 }
 

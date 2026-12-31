@@ -29,3 +29,6 @@ brew install icarus-verilog   # (or apt) enables the differential suites
 `docs/DECISIONS.md` is the append-only architecture log — read D1–D11 before
 relitigating anything. The language subset boundary lives in `docs/SEMANTICS.md`;
 features outside it wait for v2 no matter how small they look.
+
+The workspace packages are `grammar`, `kernel`, `project`, `synth`, `vcd`,
+`wave-view`, `fpga`, and `app`.
