@@ -831,6 +831,18 @@ function runProject(cycles: number, resetDisplayed: boolean): void {
  */
 const MAX_CYCLES = 100_000;
 
+/**
+ * What the app itself brought (the demo, a built-in example) opens with its
+ * waves drawn, so that a first visitor sees some. A design the user opens still
+ * starts empty: it can have thousands of signals, and which to show is theirs.
+ */
+function showTopSignals(): void {
+  if (!lastSim || waveView.getDisplayedSignals().length > 0) return;
+  waveView.addTopSignals();
+  // on a phone the signal list covers the waves
+  if (phone.matches) waveView.setPickerOpen(false);
+}
+
 function run(): void {
   const resetDisplayed = resetDisplayedOnNextRun;
   resetDisplayedOnNextRun = false;
@@ -962,6 +974,7 @@ examplesEl.addEventListener('change', () => {
   editor.setValue(ex.source);
   resetDisplayedOnNextRun = true;
   run();
+  showTopSignals();
   examplesEl.value = '';
 });
 
@@ -1756,4 +1769,5 @@ if (bootVcdSpec) {
     waveView.setSession(bootSession.session);
     autosave();
   }
+  if (editor.getValue() === DEMO) showTopSignals();
 }
