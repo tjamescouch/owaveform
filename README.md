@@ -73,6 +73,8 @@ Differential tests pin **Icarus Verilog 13.0 (`v13_0`)** (`brew install icarus-v
 
 Further docs: [SEMANTICS.md](docs/SEMANTICS.md) (language subset & IEEE 1364/1800 deviations), [DECISIONS.md](docs/DECISIONS.md), [ROADMAP.md](docs/ROADMAP.md) (and historical [plan.md](docs/plan.md)), [CONTRIBUTING.md](CONTRIBUTING.md), and the frozen prototype [docs/waveform.html](docs/waveform.html).
 
+An idea: [the stackification of silicon](docs/STACKIFICATION.md), a name for chips growing upwards.
+
 ## Specification (`owl/`)
 
 Product architecture, component contracts, and behavior specifications live in [`owl/product.md`](owl/product.md) (part of the [omnicompile](https://github.com/tjamescouch/omnicompile) ecosystem).
