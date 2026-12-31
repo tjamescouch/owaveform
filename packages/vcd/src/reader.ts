@@ -1,14 +1,16 @@
 /*
  * Streaming VCD reader. Feed chunks with push(); call end() for the document.
- * Tolerant of real-world output (Icarus, Verilator, GTKWave re-saves):
+ * Tolerant of real-world output (Icarus, Yosys, Verilator, GTKWave re-saves):
  * arbitrary whitespace/CRLF, multi-char id codes, id aliases, `name [7:0]`
- * var-name suffixes, values before the first #time, non-monotonic timestamps,
- * $dumpall/$dumpon/$dumpoff blocks, real-valued vars (skipped).
+ * (and negative `[5:-2]`) var-name suffixes, values before the first #time,
+ * non-monotonic timestamps, $dumpall/$dumpon/$dumpoff blocks, real-valued vars.
  *
- * 4-state mapping (D13): x and z bits land in the change entry's xmask (value
- * bits are 0 there); signals that ever carried x/z are also listed in sawXZ.
- * Vectors wider than 32 bits keep their low 32 bits at entry[1..2] AND their
- * full `'0x...'` hex value/xmask at entry[3..4] (up to MAX_VCD_WIDTH = 4096 bits).
+ * 4-state mapping (D13 & D30):
+ * - `changes` keeps `[time, value, xmask?, wideVal?, wideX?]` for full viewer
+ *   and kernel trace compatibility (where `xmask` marks `x | z`).
+ * - `fourState` preserves exact 4-state bitvectors (`value`, `xmask` for `x`
+ *   only, `zmask` for `z` only) across all widths up to MAX_VCD_WIDTH = 4096,
+ *   and `sawZ` records signals that ever carried high-impedance `z` bits.
  */
 
 export type VcdChange = [
@@ -18,6 +20,16 @@ export type VcdChange = [
   wideVal?: string | bigint,
   wideX?: string | bigint,
 ];
+
+export interface Vcd4StateChange {
+  time: number;
+  /** Bit-1 plane (0 where bit is 0, x, or z). */
+  value: bigint;
+  /** Unknown `x` plane (1 only where bit is `x`/`X`). */
+  xmask: bigint;
+  /** High-impedance `z` plane (1 only where bit is `z`/`Z`). */
+  zmask: bigint;
+}
 
 export const MAX_VCD_WIDTH = 4096;
 
@@ -29,6 +41,10 @@ export interface VcdVar {
   width: number;
   type: string;
   scope: string[];
+  /** declared MSB index when `$var` included `[msb:lsb]` or `[bit]` */
+  msb?: number;
+  /** declared LSB index when `$var` included `[msb:lsb]` or `[bit]` */
+  lsb?: number;
 }
 
 export interface VcdTimescale {
@@ -44,7 +60,10 @@ export interface VcdDoc {
   /** change lists keyed by var path (aliases each get a copy by reference);
    *  entries are [time, value, xmask?, wideVal?, wideX?] */
   changes: Map<string, VcdChange[]>;
+  /** exact 4-state (`0`/`1`/`x`/`z`) change lists keyed by var path */
+  fourState: Map<string, Vcd4StateChange[]>;
   sawXZ: Set<string>;
+  sawZ: Set<string>;
   truncated: Set<string>;
   endTime: number;
   warnings: string[];
@@ -61,8 +80,10 @@ export class VcdParser {
   private pendingVector: { kind: 'b' | 'r'; digits: string } | null = null;
   private time = 0;
   private idChanges = new Map<string, VcdChange[]>();
+  private idFourState = new Map<string, Vcd4StateChange[]>();
   private idInfo = new Map<string, { width: number; paths: string[] }>();
   private idSawXZ = new Set<string>();
+  private idSawZ = new Set<string>();
 
   readonly doc: VcdDoc = {
     date: null,
@@ -70,7 +91,9 @@ export class VcdParser {
     timescale: null,
     vars: [],
     changes: new Map(),
+    fourState: new Map(),
     sawXZ: new Set(),
+    sawZ: new Set(),
     truncated: new Set(),
     endTime: 0,
     warnings: [],
@@ -96,6 +119,12 @@ export class VcdParser {
       if (!info) continue;
       for (const p of info.paths) this.doc.changes.set(p, list);
       if (this.idSawXZ.has(id)) for (const p of info.paths) this.doc.sawXZ.add(p);
+      if (this.idSawZ.has(id)) for (const p of info.paths) this.doc.sawZ.add(p);
+    }
+    for (const [id, list4] of this.idFourState) {
+      const info = this.idInfo.get(id);
+      if (!info) continue;
+      for (const p of info.paths) this.doc.fourState.set(p, list4);
     }
     return this.doc;
   }
@@ -164,17 +193,24 @@ export class VcdParser {
         this.scopeStack.pop();
         break;
       case 'var': {
-        // $var <type> <width> <id> <name...> $end  (name may include "[7:0]")
+        // $var <type> <width> <id> <name...> $end  (name may include "[7:0]" or "[5:-2]")
         const [type, widthStr, id, ...nameToks] = toks;
         if (!id || !nameToks.length) {
           this.doc.warnings.push(`malformed $var: ${toks.join(' ')}`);
           break;
         }
-        let name = nameToks.join(' ');
-        name = name.replace(/\s*\[\d+(:\d+)?\]$/, '');
+        const rawName = nameToks.join(' ');
+        const rangeMatch = /\s*\[(-?\d+)(?::(-?\d+))?\]$/.exec(rawName);
+        const name = rangeMatch ? rawName.slice(0, rangeMatch.index) : rawName;
         const width = parseInt(widthStr, 10) || 1;
         const path = [...this.scopeStack, name].join('.');
         const v: VcdVar = { id, name, path, width, type, scope: [...this.scopeStack] };
+        if (rangeMatch) {
+          const left = parseInt(rangeMatch[1], 10);
+          const right = rangeMatch[2] !== undefined ? parseInt(rangeMatch[2], 10) : left;
+          v.msb = left;
+          v.lsb = right;
+        }
         this.doc.vars.push(v);
         if (width > MAX_VCD_WIDTH) this.doc.truncated.add(path);
         const info = this.idInfo.get(id);
@@ -193,8 +229,9 @@ export class VcdParser {
       const { kind, digits } = this.pendingVector;
       this.pendingVector = null;
       if (kind === 'r') return; // real values: skipped (id consumed)
-      const [v, x, wv, wx] = this.parseBits(tok, digits);
-      this.record(tok, v, x, wv, wx);
+      const parsed = this.parseBits(tok, digits);
+      this.record(tok, parsed.v, parsed.xz, parsed.wv, parsed.wxz);
+      this.record4State(tok, parsed.bv, parsed.bxOnly, parsed.bzOnly);
       return;
     }
     const c = tok[0];
@@ -220,16 +257,32 @@ export class VcdParser {
         this.doc.warnings.push(`scalar change without id: ${tok}`);
         return;
       }
-      const isXZ = c !== '0' && c !== '1';
+      const low = c.toLowerCase();
+      const isZ = low === 'z';
+      const isX = low === 'x';
+      const isXZ = isX || isZ;
       if (isXZ) this.idSawXZ.add(id);
-      this.record(id, c === '1' ? 1 : 0, isXZ ? 1 : 0);
+      if (isZ) this.idSawZ.add(id);
+      const bitVal = c === '1' ? 1 : 0;
+      this.record(id, bitVal, isXZ ? 1 : 0);
+      this.record4State(id, BigInt(bitVal), isX ? 1n : 0n, isZ ? 1n : 0n);
       return;
     }
     this.doc.warnings.push(`unrecognized token: ${tok.slice(0, 20)}`);
   }
 
-  /** returns [value, xmask, wideVal?, wideX?]; x/z digits set xmask bits (value bits 0) */
-  private parseBits(id: string, digits: string): [number, number, bigint?, bigint?] {
+  private parseBits(
+    id: string,
+    digits: string,
+  ): {
+    v: number;
+    xz: number;
+    wv?: bigint;
+    wxz?: bigint;
+    bv: bigint;
+    bxOnly: bigint;
+    bzOnly: bigint;
+  } {
     const declW = this.idInfo.get(id)?.width ?? digits.length;
     const effW = Math.min(MAX_VCD_WIDTH, declW);
     const lead = digits[0]?.toLowerCase();
@@ -238,39 +291,66 @@ export class VcdParser {
     if (digits.length < effW && (lead === 'x' || lead === 'z')) {
       digits = digits[0].repeat(effW - digits.length) + digits;
     }
-    if (effW <= 32) {
-      let sawXZ = false;
-      let v = 0,
-        x = 0;
-      const start = Math.max(0, digits.length - effW);
-      for (let i = start; i < digits.length; i++) {
-        const ch = digits[i];
-        const unknown = ch !== '0' && ch !== '1';
-        v = ((v << 1) | (ch === '1' ? 1 : 0)) >>> 0;
-        x = ((x << 1) | (unknown ? 1 : 0)) >>> 0;
-        if (unknown) sawXZ = true;
-      }
-      for (let i = 0; i < start; i++) if (digits[i] !== '0' && digits[i] !== '1') sawXZ = true;
-      if (sawXZ) this.idSawXZ.add(id);
-      return [v, x];
-    }
 
     let sawXZ = false;
-    let bv = 0n,
-      bx = 0n;
+    let sawZ = false;
+    let bv = 0n;
+    let bxOnly = 0n;
+    let bzOnly = 0n;
     const start = Math.max(0, digits.length - effW);
     for (let i = start; i < digits.length; i++) {
       const ch = digits[i];
-      const unknown = ch !== '0' && ch !== '1';
-      bv = (bv << 1n) | (ch === '1' ? 1n : 0n);
-      bx = (bx << 1n) | (unknown ? 1n : 0n);
-      if (unknown) sawXZ = true;
+      bv <<= 1n;
+      bxOnly <<= 1n;
+      bzOnly <<= 1n;
+      if (ch === '1') {
+        bv |= 1n;
+      } else if (ch === 'z' || ch === 'Z') {
+        bzOnly |= 1n;
+        sawXZ = true;
+        sawZ = true;
+      } else if (ch !== '0') {
+        bxOnly |= 1n;
+        sawXZ = true;
+      }
     }
-    for (let i = 0; i < start; i++) if (digits[i] !== '0' && digits[i] !== '1') sawXZ = true;
+    for (let i = 0; i < start; i++) {
+      const ch = digits[i];
+      if (ch === 'z' || ch === 'Z') {
+        sawXZ = true;
+        sawZ = true;
+      } else if (ch !== '0' && ch !== '1') {
+        sawXZ = true;
+      }
+    }
     if (sawXZ) this.idSawXZ.add(id);
+    if (sawZ) this.idSawZ.add(id);
+
+    const bxz = bxOnly | bzOnly;
     const lowV = Number(bv & 0xffffffffn) >>> 0;
-    const lowX = Number(bx & 0xffffffffn) >>> 0;
-    return [lowV, lowX, bv, bx];
+    const lowXZ = Number(bxz & 0xffffffffn) >>> 0;
+    if (effW <= 32) {
+      return { v: lowV, xz: lowXZ, bv, bxOnly, bzOnly };
+    }
+    return { v: lowV, xz: lowXZ, wv: bv, wxz: bxz, bv, bxOnly, bzOnly };
+  }
+
+  private record4State(id: string, value: bigint, xmask: bigint, zmask: bigint): void {
+    let list = this.idFourState.get(id);
+    if (!list) {
+      list = [];
+      this.idFourState.set(id, list);
+    }
+    const same = (e: Vcd4StateChange): boolean =>
+      e.value === value && e.xmask === xmask && e.zmask === zmask;
+    const last = list[list.length - 1];
+    if (last && last.time === this.time) {
+      list[list.length - 1] = { time: this.time, value, xmask, zmask };
+      const prev = list[list.length - 2];
+      if (prev && same(prev)) list.pop();
+    } else if (!last || !same(last)) {
+      list.push({ time: this.time, value, xmask, zmask });
+    }
   }
 
   private record(id: string, value: number, xmask = 0, wideVal?: bigint, wideX?: bigint): void {

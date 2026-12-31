@@ -1,18 +1,21 @@
 /*
  * CLI entry point for multi-file owaveform projects:
- *   pnpm project <owaveform.json|dir> [--top <mod>] [--tb <mod>] [--max-time <n>] [--diff-icarus]
+ *   pnpm project <owaveform.json|dir> [--top <mod>] [--tb <mod>] [--max-time <n>]
+ *                                     [--dump-vcd <file|->] [--diff-vcd <ref.vcd>] [--clock <sig>] [--diff-icarus]
  *   pnpm project <owaveform.json|dir> --synth [--top <mod>] [--dut <inst>] [--mhz <n>]
  *                                     [--emit-verilog <file|->] [--emit-mapped <file|->] [--emit-json <file|->]
  */
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { diffVcd, formatVcdDiffReport, parseVcd, writeVcd } from '@owaveform/vcd';
 import { loadProjectFromDisk } from './fs.js';
 import { diffProjectWithIcarus } from './icarus.js';
 import { simulateProject, synthesizeProject } from './index.js';
 
 function usage(): never {
   console.error(
-    'Usage: pnpm project <owaveform.json|dir> [--top <module>] [--tb <module>] [--max-time <n>] [--diff-icarus]\n' +
+    'Usage: pnpm project <owaveform.json|dir> [--top <module>] [--tb <module>] [--max-time <n>]\n' +
+      '                                         [--dump-vcd <file|->] [--diff-vcd <ref.vcd>] [--clock <sig>] [--diff-icarus]\n' +
       '       pnpm project <owaveform.json|dir> --synth [--top <module>] [--dut <inst>] [--mhz <n>]\n' +
       '                                         [--emit-verilog <file|->] [--emit-mapped <file|->] [--emit-json <file|->]',
   );
@@ -37,6 +40,9 @@ function main(): void {
   let targetMhz = 100;
   let diffIcarus = false;
   let doSynth = false;
+  let dumpVcdPath: string | undefined;
+  let diffVcdPath: string | undefined;
+  let clockSig: string | undefined;
   let emitVerilogPath: string | undefined;
   let emitMappedPath: string | undefined;
   let emitJsonPath: string | undefined;
@@ -61,6 +67,15 @@ function main(): void {
       targetMhz = n;
     } else if (a === '--diff-icarus') {
       diffIcarus = true;
+    } else if (a === '--dump-vcd') {
+      dumpVcdPath = args[++i];
+      if (!dumpVcdPath) usage();
+    } else if (a === '--diff-vcd') {
+      diffVcdPath = args[++i];
+      if (!diffVcdPath) usage();
+    } else if (a === '--clock') {
+      clockSig = args[++i];
+      if (!clockSig) usage();
     } else if (a === '--synth') {
       doSynth = true;
     } else if (a === '--emit-verilog') {
@@ -138,6 +153,32 @@ function main(): void {
   }
 
   const { compiled, sim } = simulateProject(disk, { top, sim: { maxTime } });
+  const vcdText =
+    dumpVcdPath || diffVcdPath
+      ? writeVcd({
+          signals: sim.signals,
+          changes: sim.changes,
+          endTime: sim.endTime,
+          topScope: compiled.rootModule,
+        })
+      : null;
+
+  if (dumpVcdPath && vcdText !== null) {
+    writeOut(dumpVcdPath, vcdText, baseCwd);
+    if (dumpVcdPath === '-') return;
+  }
+
+  if (diffVcdPath && vcdText !== null) {
+    const refDoc = parseVcd(readFileSync(resolve(baseCwd, diffVcdPath), 'utf8'));
+    const report = diffVcd(parseVcd(vcdText), refDoc, {
+      clock: clockSig ?? sim.clkName,
+      semantics: 'xz-equivalent',
+    });
+    console.log(formatVcdDiffReport(report));
+    if (!report.ok) process.exit(1);
+    return;
+  }
+
   for (const line of sim.output) console.log(line);
   if (!sim.output.length) {
     console.log(

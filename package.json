@@ -17,6 +17,7 @@
     "diffuzz:params": "pnpm --filter @owaveform/diffuzz exec node --import tsx src/report-params.ts",
     "corpus": "pnpm --filter @owaveform/corpus exec node --import tsx src/cli.ts",
     "project": "pnpm --filter @owaveform/project exec node --import tsx src/cli.ts",
+    "vcd": "pnpm --filter @owaveform/project exec node --import tsx ../vcd/src/cli.ts",
     "typecheck": "tsc -b",
     "lint": "prettier --check .",
     "format": "prettier --write .",

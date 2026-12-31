@@ -1,11 +1,18 @@
 {
   "name": "@owaveform/vcd",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
+  "bin": {
+    "owaveform-vcd": "./dist/cli.js"
+  },
   "exports": {
     ".": {
       "owaveform-dist": "./dist/index.js",
       "default": "./src/index.ts"
+    },
+    "./cli": {
+      "owaveform-dist": "./dist/cli.js",
+      "default": "./src/cli.ts"
     }
   },
   "scripts": {
@@ -16,7 +23,7 @@
     "typescript": "^5.6.3",
     "vitest": "^2.1.9"
   },
-  "description": "Streaming, quirk-tolerant VCD reader and writer",
+  "description": "Streaming 4-state VCD reader/writer, differential VCD equivalence oracle, temporal assertion checker, and UART/handshake/ULPI protocol analyzer",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -27,6 +34,9 @@
     "simulator",
     "waveform",
     "vcd",
+    "assertions",
+    "uart",
+    "ulpi",
     "eda",
     "rtl"
   ],
@@ -39,10 +49,17 @@
     "access": "public",
     "main": "./dist/index.js",
     "types": "./dist/index.d.ts",
+    "bin": {
+      "owaveform-vcd": "./dist/cli.js"
+    },
     "exports": {
       ".": {
         "types": "./dist/index.d.ts",
         "default": "./dist/index.js"
+      },
+      "./cli": {
+        "types": "./dist/cli.d.ts",
+        "default": "./dist/cli.js"
       }
     }
   }
