@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **The demo and the built-in examples open with their waves drawn.** The page
+  used to start on "No signals in waveform display". A design you open yourself
+  still starts empty, with the signal list open.
+
 - **Full-width (`>32`-bit) traces, VCD round-trip, hierarchical synthesis, and
   testbench Gate Timing** (G3.2–G3.4, F215). Signals wider than 32 bits now
   carry all bits across `sim.changes`, VCD import/export (up to `4,096` bits),

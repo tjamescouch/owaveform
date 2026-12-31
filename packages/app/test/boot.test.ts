@@ -25,10 +25,14 @@ describe('app boot', () => {
     expect(document.getElementById('parseErr')!.className).not.toContain('show');
   });
 
-  it('builds the viewer DOM with an opt-in empty display and open signal browser on load', () => {
+  it('opens the demo with its waves drawn, and Clear leaves the opt-in empty display', () => {
     expect(document.querySelector('#wavePane #canvasWrap canvas')).toBeTruthy();
     expect(document.getElementById('sigBrowser')!.hidden).toBe(false);
-    // Zero signals are loaded into the waveform display by default
+    expect(document.getElementById('gutter')!.hidden).toBe(false);
+    expect((document.getElementById('emptyMsg') as HTMLElement).style.display).toBe('none');
+    expect(document.getElementById('sigCountBadge')!.textContent).toBe('9/9');
+
+    (document.getElementById('sigClearAll') as HTMLButtonElement).click();
     expect(document.querySelectorAll('#gutterScroll .sigRow')).toHaveLength(0);
     expect(document.getElementById('gutter')!.hidden).toBe(true);
     expect((document.getElementById('emptyMsg') as HTMLElement).style.display).toBe('flex');
@@ -68,6 +72,17 @@ describe('app boot', () => {
     (document.getElementById('sigClearAll') as HTMLButtonElement).click();
     expect(document.querySelectorAll('#gutterScroll .sigRow')).toHaveLength(0);
     expect(document.getElementById('sigCountBadge')!.textContent).toBe('0/9');
+  });
+
+  it('opens a built-in example with its waves drawn', () => {
+    const pick = document.getElementById('examples') as HTMLSelectElement;
+    for (let i = 0; i < pick.options.length - 1; i++) {
+      pick.value = String(i);
+      pick.dispatchEvent(new Event('change'));
+      expect(document.getElementById('status')!.className).not.toBe('');
+      expect(document.querySelectorAll('#gutterScroll .sigRow').length).toBeGreaterThan(0);
+    }
+    (document.getElementById('sigClearAll') as HTMLButtonElement).click();
   });
 
   it('re-runs when RUN is clicked after editing the source while keeping selected signals', () => {
