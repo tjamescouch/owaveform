@@ -24,6 +24,7 @@ import {
 } from './types.js';
 import {
   assignCtx,
+  caseArmDontCare,
   caseCtx,
   computeFnNeeds4,
   eval4,
@@ -1157,8 +1158,8 @@ export class Kernel {
         const subj = big ? null : this.eval4(s.subject, cw, cs);
         const hit = (e: RtExpr): boolean =>
           big
-            ? caseMatchBig(s.kind, big, e, this.ctx, cw, cs)
-            : this.caseMatch(s.kind, subj!, e, cw, cs);
+            ? caseMatchBig(s.kind, big, e, this.ctx, cw, cs, s.subject)
+            : this.caseMatch(s.kind, subj!, e, cw, cs, s.subject);
         let dflt: RtStmt | null = null;
         for (const item of s.items) {
           if (item.exprs === null) {
@@ -1327,22 +1328,20 @@ export class Kernel {
     kind: 'case' | 'casez' | 'casex',
     subj: VX,
     item: RtExpr,
-    cw?: number,
-    cs?: boolean,
+    cw: number | undefined,
+    cs: boolean | undefined,
+    subject: RtExpr,
   ): boolean {
-    const it = this.eval4(item, cw, cs);
-    // plain case is case equality (x must match x); casez/casex widen the
-    // item's literal z (and x) bits into don't-cares
-    let dc = 0;
-    if (kind !== 'case' && item.type === 'num') {
-      const f = (item as { fill?: string }).fill;
-      if (f === 'z' || (kind === 'casex' && f === 'x')) {
-        // a fill literal replicates across the subject's width (F119)
-        dc = maskOf(cw ?? 32);
-      } else {
-        dc = ((item.zmask ?? 0) | (kind === 'casex' ? (item.xmask ?? 0) : 0)) >>> 0;
-      }
-    }
+    const W = cw ?? 32;
+    const S = cs === true;
+    const it = this.eval4(item, W, S);
+    // plain case is case equality (x must match x); casez/casex treat literal
+    // z/? (and x under casex) as don't-cares, including sign-extended item
+    // bits, and treat subject z (casez) or x/z (casex) as don't-cares too.
+    const dc =
+      Number(
+        caseArmDontCare(kind, subject, BigInt(subj.x >>> 0), item, this.ctx, W, S) & 0xffffffffn,
+      ) >>> 0;
     return (
       (subj.v & ~dc) >>> 0 === (it.v & ~dc) >>> 0 && (subj.x & ~dc) >>> 0 === (it.x & ~dc) >>> 0
     );

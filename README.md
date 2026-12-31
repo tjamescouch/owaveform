@@ -69,6 +69,7 @@ Differential tests pin **Icarus Verilog 13.0 (`v13_0`)** (`brew install icarus-v
 | `@owaveform/synth`     | word netlist, optimize passes, ECP5 techmap, STA & timed gate sim   |
 | `@owaveform/vcd`       | streaming VCD reader/writer                                         |
 | `@owaveform/wave-view` | three.js waveform viewer component, framework-free                  |
+| `@owaveform/fpga`      | WebHID CMSIS-DAP JTAG programmer and ECP5 logic-analyzer capture    |
 | `@owaveform/app`       | the web app, a thin shell over the packages                         |
 
 Further docs: [SEMANTICS.md](docs/SEMANTICS.md) (language subset & IEEE 1364/1800 deviations), [DECISIONS.md](docs/DECISIONS.md), [ROADMAP.md](docs/ROADMAP.md) (and historical [plan.md](docs/plan.md)), [CONTRIBUTING.md](CONTRIBUTING.md), and the frozen prototype [docs/waveform.html](docs/waveform.html).
